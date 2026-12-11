@@ -1509,13 +1509,7 @@ impl Level {
         match self {
             Level::File => matches!(
                 kind,
-                b"ftyp"
-                    | b"mdat"
-                    | b"moof"
-                    | b"sidx"
-                    | b"mfra"
-                    | b"styp"
-                    | b"ssix"
+                b"ftyp" | b"mdat" | b"moof" | b"sidx" | b"mfra" | b"styp" | b"ssix"
             ),
             Level::Moov => matches!(kind, b"mvhd" | b"mvex"),
             Level::Trak => matches!(kind, b"tkhd" | b"edts" | b"tapt"),
