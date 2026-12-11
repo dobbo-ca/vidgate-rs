@@ -90,6 +90,13 @@ pub struct Tracks {
     /// The paths of the boxes `metadata` found not equal (missing, added or different), source
     /// order first.
     pub unequal: Vec<BoxPath>,
+    /// The metadata items inside the unequal `udta` and `meta` boxes (`docs/tracks.md`, Items):
+    /// each child of an `ilst`, `keys`, `meta` or `udta` that is not equal or is in one file
+    /// only, or a whole box whose children cannot be read. Not a pass input.
+    pub items: Vec<BoxPath>,
+    /// The copy's metadata items: the children of each `ilst` in a `meta` of the copy's `moov`,
+    /// of a `trak` in it, or of a `udta` of either.
+    pub item_count: u64,
 }
 
 /// Where a box is: its type and its index among the boxes of that type before it, at each level
@@ -178,9 +185,10 @@ struct Source<'m> {
 /// Checks the tracks and boxes of `copy` against `source` (`docs/tracks.md`).
 ///
 /// Memory: what isobmff-rs charges for the two movies, the child lists of the two video sample
-/// entries, the per-level child lists of the metadata walk (32 bytes a box), the `unequal` paths
-/// and the isobmff-rs walk windows, all within `limits.max_alloc`; the source and copy sample
-/// walks run side by side and each gets half of what is left. Two 4 KiB stack buffers compare
+/// entries, the per-level child lists of the metadata walk and its item walk (32 bytes a box),
+/// the `unequal` and `items` paths and the isobmff-rs walk windows, all within
+/// `limits.max_alloc`; the source and copy sample walks run side by side and each gets half of
+/// what is left. Counting the copy's items allocates nothing. Two 4 KiB stack buffers compare
 /// bytes. Nothing grows with the number of samples or fragments. The cancel flag is checked at
 /// every box of the own reader, every 4 KiB of a compare, every sample and in every isobmff-rs
 /// walk.
@@ -378,11 +386,13 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         budget,
         compared: 0,
         unequal: Vec::new(),
+        items: Vec::new(),
     };
     let slen = boxes::len(&mut sr)?;
     let files = (Children::file(slen), Children::file(end));
     meta.level(Level::File, files, BoxPath::ROOT, false)?;
     let unequal = i64::try_from(meta.unequal.len()).unwrap_or(i64::MAX);
+    let item_count = item_count(&mut cr, end, cancel)?;
 
     Ok(Tracks {
         tracks: tr.check(0),
@@ -404,6 +414,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         sidx,
         dolby,
         unequal: meta.unequal,
+        items: meta.items,
+        item_count,
     })
 }
 
@@ -1484,6 +1496,8 @@ enum Level {
     Mdia,
     Minf,
     Stbl,
+    /// The children of a `udta`, `meta`, `ilst` or `keys` in the item walk: none skipped.
+    Item,
 }
 
 impl Level {
@@ -1510,6 +1524,7 @@ impl Level {
                 matches!(kind, b"vmhd" | b"smhd" | b"dinf") || (video && kind == b"stbl")
             }
             Level::Stbl => !matches!(kind, b"stsd" | b"sgpd"),
+            Level::Item => false,
         }
     }
 
@@ -1561,6 +1576,15 @@ impl Node {
         })
     }
 
+    fn head(&self) -> Header {
+        Header {
+            kind: self.kind,
+            start: self.start,
+            body: self.body,
+            end: self.end,
+        }
+    }
+
     fn whole(&self) -> Extent {
         Extent {
             offset: self.start,
@@ -1579,6 +1603,7 @@ struct Meta<'a, S, C> {
     budget: usize,
     compared: i64,
     unequal: Vec<BoxPath>,
+    items: Vec<BoxPath>,
 }
 
 impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
@@ -1625,6 +1650,9 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
                 )?;
                 if !same {
                     self.note(p)?;
+                    if matches!(&n.kind, b"udta" | b"meta") {
+                        self.items(p, n, m)?;
+                    }
                 }
             }
         }
@@ -1641,6 +1669,170 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
     fn note(&mut self, p: BoxPath) -> Result<(), Error> {
         boxes::push(&mut self.unequal, p, &mut self.budget)
     }
+
+    /// The item walk of `n` (source) and `m` (copy), unequal boxes at `path`
+    /// (`docs/tracks.md`, Items): their children paired by type and index, each child that is
+    /// not equal or is in one file only kept in `items`, except a `meta` in a `udta` and an
+    /// `ilst` or `keys` in a `meta`, which are walked the same way. A box whose children cannot
+    /// be read in either file ([`item_kids`]), or whose children would be past the 6 steps of a
+    /// path, is kept whole.
+    fn items(&mut self, path: BoxPath, n: &Node, m: &Node) -> Result<(), Error> {
+        let room = usize::from(path.depth) < path.steps.len();
+        let kids = if room {
+            (
+                item_kids(&mut self.src, &n.head(), self.cancel)?,
+                item_kids(&mut self.copy, &m.head(), self.cancel)?,
+            )
+        } else {
+            (None, None)
+        };
+        let (Some(s), Some(c)) = kids else {
+            return boxes::push(&mut self.items, path, &mut self.budget);
+        };
+        let lv = (Level::Item, false, false);
+        let a = list(&mut self.src, s, lv, &mut self.budget, self.cancel)?;
+        let b = list(&mut self.copy, c, lv, &mut self.budget, self.cancel)?;
+        for x in &a {
+            let p = path.with(x.kind, x.key);
+            let Some(y) = b.iter().find(|y| (y.kind, y.key) == (x.kind, x.key)) else {
+                boxes::push(&mut self.items, p, &mut self.budget)?;
+                continue;
+            };
+            if same_box(
+                &mut self.src,
+                x.whole(),
+                &mut self.copy,
+                y.whole(),
+                self.cancel,
+            )? {
+                continue;
+            }
+            let walked = (&n.kind, &x.kind);
+            if matches!(walked, (b"udta", b"meta") | (b"meta", b"ilst" | b"keys")) {
+                self.items(p, x, y)?;
+            } else {
+                boxes::push(&mut self.items, p, &mut self.budget)?;
+            }
+        }
+        for y in &b {
+            if !a.iter().any(|x| (x.kind, x.key) == (y.kind, y.key)) {
+                let p = path.with(y.kind, y.key);
+                boxes::push(&mut self.items, p, &mut self.budget)?;
+            }
+        }
+        let freed = a
+            .capacity()
+            .saturating_add(b.capacity())
+            .saturating_mul(size_of::<Node>());
+        self.budget = self.budget.saturating_add(freed);
+        Ok(())
+    }
+}
+
+/// The children of a box of the item walk: a `udta` or `ilst` from its payload, `keys` after
+/// its version, flags and `entry_count`, a `meta` after a zero FullBox word or else at its
+/// payload (the QuickTime form; isobmff-rs's `MetaForm` rule). `None` for any other type, a
+/// `meta` whose first word is 1 to 7 or whose payload is under 4 bytes, and children that do not
+/// tile the rest of the box (a `meta` of unknown form included), but for a `udta` the 4 zero
+/// bytes of a QuickTime terminator after its children.
+fn item_kids<R: Read + Seek>(
+    r: &mut R,
+    h: &Header,
+    cancel: &AtomicBool,
+) -> Result<Option<Children>, Error> {
+    let start = match &h.kind {
+        b"udta" | b"ilst" => h.body,
+        b"keys" => h.body.saturating_add(8),
+        b"meta" => match boxes::bytes::<_, 4>(r, h.body, h.end) {
+            Ok([0, 0, 0, 0]) => h.body.saturating_add(4),
+            Ok(w) if u32::from_be_bytes(w) >= 8 => h.body,
+            Ok(_) | Err(Error::Malformed) => return Ok(None),
+            Err(e) => return Err(e),
+        },
+        _ => return Ok(None),
+    };
+    if start > h.end {
+        return Ok(None);
+    }
+    let within = |end| {
+        Children::of(&Header {
+            body: start,
+            end,
+            ..*h
+        })
+    };
+    let (mut c, mut at) = (within(h.end), start);
+    loop {
+        match c.next(r, cancel) {
+            Ok(Some(k)) => at = k.end,
+            Ok(None) => return Ok(Some(within(h.end))),
+            Err(Error::Malformed) if h.kind == *b"udta" && h.end.checked_sub(at) == Some(4) => {
+                let zero = boxes::bytes::<_, 4>(r, at, h.end)? == [0; 4];
+                return Ok(zero.then(|| within(at)));
+            }
+            Err(Error::Malformed) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The metadata items of a file up to `end` (`docs/tracks.md`, Items): the children of each
+/// `ilst` in a `meta` of its `moov`, of a `trak` in it, or of a `udta` of either. Allocates
+/// nothing.
+fn item_count<R: Read + Seek>(r: &mut R, end: u64, cancel: &AtomicBool) -> Result<u64, Error> {
+    let mut n = 0u64;
+    let mut top = Children::file(end);
+    while let Some(moov) = top.next(r, cancel)? {
+        if moov.kind != *b"moov" {
+            continue;
+        }
+        n = n.saturating_add(metas(r, &moov, cancel)?);
+        let mut c = Children::of(&moov);
+        while let Some(t) = c.next(r, cancel)? {
+            if t.kind == *b"trak" {
+                n = n.saturating_add(metas(r, &t, cancel)?);
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// The items of the `meta` children of `h` and of the `meta` children of its `udta` children.
+fn metas<R: Read + Seek>(r: &mut R, h: &Header, cancel: &AtomicBool) -> Result<u64, Error> {
+    let mut n = 0u64;
+    let mut c = Children::of(h);
+    while let Some(k) = c.next(r, cancel)? {
+        if k.kind == *b"meta" {
+            n = n.saturating_add(ilst_items(r, &k, cancel)?);
+        } else if k.kind == *b"udta"
+            && let Some(mut u) = item_kids(r, &k, cancel)?
+        {
+            while let Some(m) = u.next(r, cancel)? {
+                if m.kind == *b"meta" {
+                    n = n.saturating_add(ilst_items(r, &m, cancel)?);
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// The children of the `ilst` boxes of the `meta` `h`.
+fn ilst_items<R: Read + Seek>(r: &mut R, h: &Header, cancel: &AtomicBool) -> Result<u64, Error> {
+    let mut n = 0u64;
+    let Some(mut c) = item_kids(r, h, cancel)? else {
+        return Ok(0);
+    };
+    while let Some(k) = c.next(r, cancel)? {
+        if k.kind == *b"ilst"
+            && let Some(mut i) = item_kids(r, &k, cancel)?
+        {
+            while i.next(r, cancel)?.is_some() {
+                n = n.saturating_add(1);
+            }
+        }
+    }
+    Ok(n)
 }
 
 /// The boxes `a` and `b` are equal byte for byte, a size field of 0 (the box runs to the end of
@@ -1721,6 +1913,7 @@ mod tests {
         mp4a, mvex, nclc, nclx, sbgp_box, sgpd, t35, tapt, trak_extra, udta_meta,
     };
     use std::io::Cursor;
+    use std::slice::from_ref;
 
     static GO: AtomicBool = AtomicBool::new(false);
 
@@ -2023,6 +2216,9 @@ mod tests {
             sidx: ok(2, 0),
             dolby: ok(4, 0),
             unequal: Vec::new(),
+            items: Vec::new(),
+            // The `udta` `meta` of the source, copied, has an empty `ilst`.
+            item_count: 0,
         };
         assert_eq!(go(&src, &copy(&src)), Ok(want));
     }
@@ -2662,6 +2858,151 @@ mod tests {
         let mut src = source();
         grow_moov(&mut src, &bx(b"skip", &[0; 4]));
         assert_eq!(go(&src, &copy(&src)).unwrap().metadata, ok(6, 0));
+    }
+
+    /// An `ilst` item of type `kind` whose `data` box holds `value` (UTF-8).
+    fn item(kind: &[u8; 4], value: &[u8]) -> Vec<u8> {
+        bx(
+            kind,
+            &bx(b"data", &cat(&[&[0, 0, 0, 1, 0, 0, 0, 0][..], value])),
+        )
+    }
+
+    /// A `udta` holding an iTunes `meta` (a FullBox) with an `ilst` of `items`.
+    fn itunes(items: &[Vec<u8>]) -> Vec<u8> {
+        let hdlr = fbx(b"hdlr", 0, &cat(&[&[0; 4][..], b"mdir", &[0; 13]]));
+        let ilst = bx(b"ilst", &items.concat());
+        bx(b"udta", &fbx(b"meta", 0, &[hdlr, ilst].concat()))
+    }
+
+    /// A QuickTime `meta` (no FullBox word) with one `mdta` key and its item, of type 1.
+    fn quicktime(key: &[u8], value: &[u8]) -> Vec<u8> {
+        let hdlr = fbx(b"hdlr", 0, &cat(&[&[0; 4][..], b"mdta", &[0; 13]]));
+        let keys = fbx(b"keys", 0, &[be(&[1]), bx(b"mdta", key)].concat());
+        let ilst = bx(b"ilst", &item(&[0, 0, 0, 1], value));
+        bx(b"meta", &[hdlr, keys, ilst].concat())
+    }
+
+    /// The source with `added` at the end of its `moov` in place of its `udta`, renamed `free`
+    /// (which the copy and the metadata walk leave out).
+    fn with_meta(added: &[Vec<u8>]) -> Vec<u8> {
+        let mut s = renamed(&source(), b"udta", 0, b"free");
+        grow_moov(&mut s, &added.concat());
+        s
+    }
+
+    fn paths(v: &[BoxPath]) -> Vec<String> {
+        v.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn metadata_items() {
+        let xyz = |v: &[u8]| item(b"\xa9xyz", v);
+        let nam = item(b"\xa9nam", b"a");
+        let src = with_meta(&[itunes(&[xyz(b"+1"), nam.clone()]), quicktime(b"k", b"v")]);
+        // The unequal and item paths of `src` against the copy of `other`.
+        let walk = |other: &[u8]| {
+            let t = go(&src, &copy(other)).unwrap();
+            assert!(!t.metadata.pass);
+            (paths(&t.unequal), paths(&t.items))
+        };
+        let one = |unequal: &str, item: &str| (vec![unequal.to_string()], vec![item.to_string()]);
+        // Equal: no items, and the copy's three `ilst` items counted.
+        let t = go(&src, &copy(&src)).unwrap();
+        assert_eq!((t.metadata.pass, t.items.len(), t.item_count), (true, 0, 3));
+        // The iTunes `©xyz` item changed, then missing in the copy: its type prints as hex.
+        let other = with_meta(&[itunes(&[xyz(b"-1"), nam.clone()]), quicktime(b"k", b"v")]);
+        let want = one("moov/udta#0", "moov/udta/meta/ilst/a978797a#0");
+        assert_eq!(walk(&other), want);
+        let other = with_meta(&[itunes(from_ref(&nam)), quicktime(b"k", b"v")]);
+        assert_eq!(walk(&other), want);
+        assert_eq!(go(&src, &copy(&other)).unwrap().item_count, 2);
+        // An item added in the copy.
+        let other = with_meta(&[
+            itunes(&[xyz(b"+1"), nam.clone(), nam.clone()]),
+            quicktime(b"k", b"v"),
+        ]);
+        assert_eq!(
+            walk(&other),
+            one("moov/udta#0", "moov/udta/meta/ilst/a96e616d#1")
+        );
+        // The QuickTime `meta`: an `mdta` item (type 1) changed, then its key.
+        let other = with_meta(&[itunes(&[xyz(b"+1"), nam.clone()]), quicktime(b"k", b"w")]);
+        assert_eq!(
+            walk(&other),
+            one("moov/meta#0", "moov/meta/ilst/00000001#0")
+        );
+        let other = with_meta(&[itunes(&[xyz(b"+1"), nam.clone()]), quicktime(b"j", b"v")]);
+        assert_eq!(walk(&other), one("moov/meta#0", "moov/meta/keys/mdta#0"));
+        // A `meta` of unknown form (first word 1) is kept whole, and its items not counted.
+        let odd = |v: &[u8]| {
+            bx(
+                b"udta",
+                &fbx(b"meta", 1, &bx(b"ilst", &item(b"\xa9nam", v))),
+            )
+        };
+        let s = with_meta(&[odd(b"a")]);
+        let t = go(&s, &copy(&with_meta(&[odd(b"b")]))).unwrap();
+        assert_eq!(paths(&t.items), ["moov/udta/meta#0"]);
+        assert_eq!(t.item_count, 0);
+        // A `udta` ending with a QuickTime terminator is walked.
+        let ended = |v: &[u8]| {
+            let mut u = itunes(&[xyz(v)]);
+            u.extend([0; 4]);
+            u[3] += 4;
+            u
+        };
+        let s = with_meta(&[ended(b"+1")]);
+        let t = go(&s, &copy(&with_meta(&[ended(b"-1")]))).unwrap();
+        assert_eq!(paths(&t.items), ["moov/udta/meta/ilst/a978797a#0"]);
+        assert_eq!(t.item_count, 1);
+    }
+
+    #[test]
+    fn metadata_items_in_a_trak() {
+        let with = |v: &[u8]| {
+            let x = Extra {
+                trak: vec![tapt(&DIMS), itunes(&[item(b"\xa9xyz", v)])],
+                ..video_extra()
+            };
+            src_of(&video(&kids()), &x, &audio(), &audio_extra())
+        };
+        let src = with(b"+1");
+        let t = go(&src, &copy(&with(b"-1"))).unwrap();
+        assert_eq!(paths(&t.unequal), ["moov/trak@1/udta#0"]);
+        // Six steps, the most a path holds.
+        let want = "moov/trak@1/udta/meta/ilst/a978797a#0";
+        assert_eq!(paths(&t.items), [want]);
+        assert_eq!(t.items[0].depth, 6);
+        assert_eq!(t.item_count, 1);
+        assert_eq!(go(&src, &copy(&src)).unwrap().items, Vec::new());
+    }
+
+    #[test]
+    fn items_charged_to_the_budget() {
+        let src = with_meta(&[itunes(&[item(b"\xa9xyz", b"+1")])]);
+        let c = copy(&with_meta(&[itunes(&[item(b"\xa9xyz", b"-1")])]));
+        let at = |max_alloc: usize| {
+            let limits = Limits { max_alloc };
+            check(
+                Cursor::new(src.as_slice()),
+                Cursor::new(c.as_slice()),
+                &limits,
+                &GO,
+            )
+        };
+        // `lo` fails and `hi` passes.
+        let (mut lo, mut hi) = (0, L.max_alloc);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if at(mid).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        assert_eq!(at(hi).unwrap().items.len(), 1);
+        assert_eq!(at(lo), Err(Error::LimitExceeded));
     }
 
     #[test]

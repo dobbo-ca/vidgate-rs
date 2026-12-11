@@ -16,6 +16,8 @@ pub struct Tracks {
     pub colour: Check, pub entry: Check, pub aperture: Check, pub metadata: Check,
     pub sidx: Check, pub dolby: Check,
     pub unequal: Vec<BoxPath>,
+    pub items: Vec<BoxPath>,         // the metadata items inside unequal `udta` and `meta`
+    pub item_count: u64,             // the copy's `ilst` items
 }
 
 pub struct BoxPath { pub track: Option<u32>, pub steps: [([u8; 4], u32); 6], pub depth: u8 }
@@ -187,6 +189,31 @@ and must be absent from the copy, where each one is unequal:
 So `udta`, `meta`, `uuid`, the `mdia` `hdlr`, the audio `stsd` and `sgpd` are compared. Any
 other box the walk does not list is compared too, so one in one file only is unequal.
 
+**Items.** A `udta` or `meta` found unequal is also walked, to say which metadata items differ;
+`unequal` and the `metadata` summary still count the whole box, so the result of the check does
+not change. The children of the two boxes are paired by type and index among same-type siblings
+and compared whole. Each child that differs or is in one file only goes into `items`, except a
+`meta` in a `udta` and an `ilst` or `keys` in a `meta`, which are walked the same way, so the
+children of an `ilst` (the items) and of a `keys` (the key entries) are what a path names:
+
+- `udta` and `ilst`: the children start at the payload. A `udta` may end with the 4 zero bytes
+  of a QuickTime terminator.
+- `keys`: after its version, flags and `entry_count`; each key entry reads as a box of its
+  namespace (`mdta`).
+- `meta`: after a zero FullBox word (ISO, iTunes), else at the payload when the first word is a
+  child size of 8 or more (the QuickTime form), as isobmff-rs's `MetaForm` rule. Any other first
+  word, a payload under 4 bytes, or children that do not tile the box make it of unknown form.
+
+A box whose children cannot be read this way in either file (a `meta` of unknown form included),
+or whose children would need a seventh step in a path, goes into `items` whole and is not walked.
+The deepest item path has the 6 steps a `BoxPath` holds: `moov/trak@1/udta/meta/ilst/a978797a#0`
+(`©xyz`, whose `©` byte makes the type print in hex). A QuickTime `mdta` item is named by its
+key index, as in `moov/meta/ilst/00000001#0`. The paths name boxes only; no item value is kept.
+
+`item_count` is the number of metadata items in the copy: the children of each `ilst` in a `meta`
+that is a child of `moov`, of a `trak` in it, or of a `udta` that is a child of either. A `meta`
+or `udta` whose children cannot be read as above adds none. It is a fact, not a pass input.
+
 **`sidx`**
 
 | Bit | Fails when |
@@ -206,9 +233,10 @@ passes with no signal and every sample read; a sample the scan cannot frame fail
 
 What isobmff-rs charges for the two movies, the child lists of the two video sample entries, the
 child list of each level of the metadata walk (32 bytes a box, kept only for boxes that are not
-skipped, given back after the level), and the `unequal` paths, all charged to
-`Limits::max_alloc`. The sample walks of source and copy run side by side and each gets half of
-what is left. Two 4 KiB stack buffers compare bytes. Nothing grows with the number of samples or
+skipped, given back after the level) and of each box of the item walk, and the `unequal` and
+`items` paths, all charged to `Limits::max_alloc`. The sample walks of source and copy run side
+by side and each gets half of what is left. Counting the copy's items allocates nothing. Two
+4 KiB stack buffers compare bytes. Nothing grows with the number of samples or
 fragments. The cancel flag is checked at every box of the crate's own reader, every 4 KiB of a
 compare, every sample, and in every isobmff-rs walk.
 
@@ -270,3 +298,10 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
 - The HEVC NAL and AV1 OBU scans; `BoxPath` printing (types with a NUL, `"`, `\`, `/`, `#` or
   `@` in hex); `max_alloc` 0, the budget one byte below what the check needs, and the cancel
   flag.
+- Items, each copy made from a source that differs from the one checked: an iTunes `©xyz` item
+  changed, missing in the copy and an item added (`moov/udta/meta/ilst/a978797a#0`,
+  `a96e616d#1`); the `mdta` item of a QuickTime `meta` in `moov` (`moov/meta/ilst/00000001#0`)
+  and its key (`moov/meta/keys/mdta#0`); a `meta` of unknown form, kept whole
+  (`moov/udta/meta#0`); a `udta` with a QuickTime terminator; the 6-step path of an item in the
+  video `trak` `udta`; the copy's item count in each case; and the budget one byte below what
+  the check needs with an item path.

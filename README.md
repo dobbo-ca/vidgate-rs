@@ -38,7 +38,8 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
   forces the scalar kernel); `sha256::kernel` names the kernel in use. It takes `&Limits` and a
   cancel flag, which it checks before every read.
 - `check_av1` runs every check above on one AV1 copy against its HEVC source, with the `ftyp`
-  brand check and the size and SHA-256 of both files, and returns a `Record` with a pass rule
+  brand check, the copy's RFC 6381 codecs strings, the paths and count of its metadata items
+  and the size and SHA-256 of both files, and returns a `Record` with a pass rule
   and a JSON form (`docs/record.md`). The reference checks (SSIMULACRA2 against the crate's own
   decode and scale of the source, the temporal check, the source picture hash and the copy
   decode) are not in this version; they report `ran: false`, so no record passes yet. A record
