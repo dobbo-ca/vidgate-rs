@@ -66,11 +66,11 @@ pub struct Av1 {
     /// copy size; 1 superres; 2 a render size differs from the frame size; 3 the sample entry
     /// size; 4 the sequence header's largest frame size.
     pub size: Check,
-    /// The frame structure. Bits: 0 the reader refuses a unit; 1 an inter frame; 2 a hidden key
-    /// frame; 3 a `show_existing_frame` of a key or intra-only frame; 4 a unit without exactly
-    /// one shown frame; 5 the own OBU walk fails; 6 the own walk's frame or metadata OBU count
-    /// differs from the reader's; 7 a metadata OBU not between the sequence header and the
-    /// frame.
+    /// The frame structure. Bits: 0 the reader refuses a unit; 1 an inter or switch frame;
+    /// 2 a hidden key frame; 3 a `show_existing_frame` of a key or intra-only frame; 4 a unit
+    /// without exactly one shown frame; 5 the own OBU walk fails; 6 the own walk's frame or
+    /// metadata OBU count differs from the reader's; 7 a metadata OBU not between the sequence
+    /// header and the frame.
     pub frames: Check,
     /// The sample flags. Bits: 0 no fragment flags; 1 the sync bit; 2 `sample_depends_on`;
     /// 3 `sample_is_depended_on`; 4 another flag bit set.
@@ -156,7 +156,8 @@ pub(crate) struct Source {
 /// sample and at every source NAL unit.
 ///
 /// A copy that breaks a rule fails a [`Check`]. With no single `av01` video track with an
-/// `av1C`, `config` fails and the other checks do not run. When the reader refuses a unit,
+/// `av1C`, `config` fails and the other checks do not run. When the reader refuses a unit or finds
+/// an inter or switch frame,
 /// `frames` fails, the bitstream walk stops there and `flags`, `limits` and `metadata` do not
 /// run. The source is read to its end in every case.
 ///
@@ -344,6 +345,11 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
                 w.frames.fail(7, at);
             }
             match reader.read_unit(&buf, ::av1::Format::Section5, cancel) {
+                // The reader takes inter and switch frames; a copy has none.
+                Ok(u) if !intra(&u) => {
+                    w.frames.fail(1, at);
+                    w.broken = true;
+                }
                 Ok(u) => {
                     let held = buf
                         .capacity()
@@ -363,8 +369,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
                 }
                 Err(e) => {
                     av1_fatal(e)?;
-                    let bit = if e == ::av1::Error::InterFrame { 1 } else { 0 };
-                    w.frames.fail(bit, at);
+                    w.frames.fail(0, at);
                     w.broken = true;
                 }
             }
@@ -759,7 +764,7 @@ struct Walk<'a> {
     limits: Fails,
     /// The sequence header of `configOBUs`, else of the first unit that has one.
     seq: Option<SequenceFacts>,
-    /// The reader refused a unit: the bitstream walk stopped there.
+    /// The reader refused a unit or found an inter or switch frame: the bitstream walk stopped.
     broken: bool,
     /// The `base_q_idx` of [`Params::q`].
     q: u8,
@@ -868,6 +873,13 @@ fn keyed(u: &UnitFacts) -> bool {
     key && after_seq
 }
 
+/// Every frame of `u` is a key or intra-only frame.
+fn intra(u: &UnitFacts) -> bool {
+    u.frames
+        .iter()
+        .all(|x| matches!(x.info.frame_type, KEY_FRAME | INTRA_ONLY_FRAME))
+}
+
 /// The `flags` bits of a sample with fragment flags `flags` and facts `u`. Sync: [`keyed`].
 fn flag_bits(flags: Option<u32>, u: &UnitFacts) -> i64 {
     let Some(f) = flags else {
@@ -877,11 +889,7 @@ fn flag_bits(flags: Option<u32>, u: &UnitFacts) -> i64 {
     if (f & NON_SYNC == 0) != keyed(u) {
         bits |= 1 << 1;
     }
-    let intra = u
-        .frames
-        .iter()
-        .all(|x| matches!(x.info.frame_type, KEY_FRAME | INTRA_ONLY_FRAME));
-    if (f >> 24) & 3 != if intra { 2 } else { 1 } {
+    if (f >> 24) & 3 != if intra(u) { 2 } else { 1 } {
         bits |= 1 << 2;
     }
     let unreferenced = u.frames.iter().all(|x| x.refresh_frame_flags == 0);
@@ -1713,6 +1721,48 @@ pub(crate) mod tests {
         obu(OBU_FRAME, &[w.align(), vec![1, 2, 3, 4]].concat())
     }
 
+    /// An `OBU_FRAME` of one tile that follows a shown key frame of a 32x24 [`toy_seq`], as in
+    /// av1-rs's facts tests: a shown inter frame that refreshes slot 1, or a shown switch frame.
+    /// Every reference is slot 0.
+    fn toy_inter(switch: bool) -> Vec<u8> {
+        let mut w = Bits::default();
+        w.put(1, 0); // show_existing_frame
+        w.put(2, if switch { 3 } else { 1 }); // frame_type
+        w.put(1, 1); // show_frame
+        if switch {
+            w.put(1, 0); // disable_cdf_update
+            w.put(21, 0); // ref_frame_idx
+            w.put(5, 31); // frame_width_minus_1
+            w.put(5, 23); // frame_height_minus_1
+        } else {
+            w.put(1, 0); // error_resilient_mode
+            w.put(1, 0); // disable_cdf_update
+            w.put(1, 0); // frame_size_override_flag
+            w.put(3, 7); // primary_ref_frame
+            w.put(8, 2); // refresh_frame_flags
+            w.put(21, 0); // ref_frame_idx
+        }
+        w.put(1, 0); // render_and_frame_size_different
+        w.put(1, 0); // allow_high_precision_mv
+        w.put(1, 1); // is_filter_switchable
+        w.put(1, 0); // is_motion_mode_switchable
+        w.put(1, 0); // disable_frame_end_update_cdf
+        w.put(1, 1); // uniform_tile_spacing_flag
+        w.put(8, 100); // base_q_idx
+        w.put(3, 0); // DeltaQYDc, DeltaQUDc, DeltaQUAc coded
+        w.put(1, 0); // using_qmatrix
+        w.put(1, 0); // segmentation_enabled
+        w.put(1, 0); // delta_q_present
+        w.put(12, 0); // loop_filter_level[0], loop_filter_level[1]
+        w.put(3, 0); // loop_filter_sharpness
+        w.put(1, 0); // loop_filter_delta_enabled
+        w.put(1, 1); // tx_mode_select
+        w.put(1, 0); // reference_select
+        w.put(1, 0); // reduced_tx_set
+        w.put(7, 0); // is_global
+        obu(OBU_FRAME, &[w.align(), vec![1, 2, 3, 4]].concat())
+    }
+
     /// An `OBU_FRAME_HEADER` with `show_existing_frame` of `slot`.
     fn show_existing(slot: u64) -> Vec<u8> {
         let mut w = Bits::default();
@@ -2166,16 +2216,22 @@ pub(crate) mod tests {
             assert_eq!(a.metadata, meta);
             pass_but(&a, &["frames", "metadata"]);
         }
-        // A unit the reader refuses (a truncated metadata OBU, bit 0) and an inter frame
-        // (bit 1): the walk stops, and `flags`, `limits` and `metadata` do not run.
-        for (tail, bits) in [
-            (obu(OBU_METADATA, &[]), 1),
-            (obu(OBU_FRAME_HEADER, &[0x30]), 2),
-        ] {
+        // A unit the reader refuses (a truncated metadata OBU, an inter frame header cut short,
+        // bit 0): the walk stops, and `flags`, `limits` and `metadata` do not run.
+        for tail in [obu(OBU_METADATA, &[]), obu(OBU_FRAME_HEADER, &[0x30])] {
             let mut c = spec(&e);
             c.samples[1].0 = [e.sequence_header.clone(), tail].concat();
             let a = run(&c);
-            assert_eq!(a.frames, fails(bits, 1));
+            assert_eq!(a.frames, fails(1, 1));
+            assert_eq!((a.flags, a.limits, a.metadata), (SKIPPED, SKIPPED, SKIPPED));
+            pass_but(&a, &["frames", "flags", "limits", "metadata"]);
+        }
+        // An inter and a switch frame whose headers read (bit 1) stop the walk too.
+        for switch in [false, true] {
+            let mut c = toy(&seq, 0, &key);
+            c.samples[1].0 = toy_inter(switch);
+            let a = run(&c);
+            assert_eq!(a.frames, fails(2, 1));
             assert_eq!((a.flags, a.limits, a.metadata), (SKIPPED, SKIPPED, SKIPPED));
             pass_but(&a, &["frames", "flags", "limits", "metadata"]);
         }

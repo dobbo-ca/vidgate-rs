@@ -186,7 +186,8 @@ pub enum Feature {
     /// differs from the VUI, or an SPS in the `hvcC` or a sample with another VUI colour, or an
     /// MDCV (CLL) SEI message whose payload differs from the source entry's `mdcv` (`clli`).
     Colour,
-    /// An edit list shape other than one edit, or one empty edit and one edit.
+    /// An edit list shape other than one edit, or one empty edit and one edit, or an edit of a
+    /// track that is not video that ends at least one movie tick after its media.
     EditList,
     /// An edit whose media rate is not 1.
     EditListRate,

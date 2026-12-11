@@ -139,7 +139,8 @@ const RING: usize = 18;
 /// any track in a movie of timescale 0, and the
 /// [`end`] and [`rate::plan`] rules; `Unsupported(EditListRate)` for an edit of any track
 /// with a media rate other than 1; `Unsupported(EditList)` for an edit list other than one
-/// edit, or one empty edit and one edit; `Unsupported(VideoTrackCount)` for no video track or
+/// edit, or one empty edit and one edit, or for a track that is not video whose media ends at
+/// least one movie tick before its edit; `Unsupported(VideoTrackCount)` for no video track or
 /// no video samples. For either file: [`Error::Container`], [`Error::Malformed`] (the own reader
 /// of the copy's fragments), [`Error::LimitExceeded`], [`Error::Cancelled`], [`Error::Io`].
 pub fn check<S: Read + Seek, C: Read + Seek>(
@@ -171,6 +172,12 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         let l = lead(e, t.timescale, src.timescale)?;
         if (t.id == video.id || is_audio(t)) && last.is_some_and(|l| l.media_time > 0) && l > 0 {
             return Err(TIMING);
+        }
+    }
+    // An edit of any other track that its media does not fill, to a movie tick, is `EditList`.
+    for t in src.tracks.iter().filter(|t| t.id != video.id) {
+        if !filled(t, src.timescale, &mut source, budget, cancel)? {
+            return Err(Error::Unsupported(Feature::EditList));
         }
     }
     let (e_v, src_edit) = shape(&video.edits)?;
@@ -351,19 +358,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         let Some(ct) = dst.track(t.id) else {
             continue;
         };
-        let ok = match (shape(&t.edits)?.1, ct.edits.as_slice()) {
-            (None, []) => true,
-            (Some(l), [e]) => {
-                *e == Edit {
-                    segment_duration: 0,
-                    media_time: l.media_time,
-                    rate_integer: 1,
-                    rate_fraction: 0,
-                }
-            }
-            _ => false,
-        };
-        if !ok {
+        if !edit_kept(&t.edits, &ct.edits)? {
             ed.fail(7, Some(i64::from(t.id)));
         }
     }
@@ -465,6 +460,47 @@ pub(crate) fn shape(edits: &[Edit]) -> Result<(u64, Option<Edit>), Error> {
         }
         _ => Err(Error::Unsupported(Feature::EditList)),
     }
+}
+
+/// The copy of a track that is not video has the edit of its source: none without one, else one
+/// edit of rate 1 at the source's `media_time`, whose `segment_duration` is the source's plus the
+/// source empty edit (0 stays 0).
+pub(crate) fn edit_kept(src: &[Edit], copy: &[Edit]) -> Result<bool, Error> {
+    let (e, last) = shape(src)?;
+    Ok(match (last, copy) {
+        (None, []) => true,
+        (Some(l), [c]) => {
+            let want = match l.segment_duration {
+                0 => Some(0),
+                d => d.checked_add(e),
+            };
+            rate_one(c) && c.media_time == l.media_time && want == Some(c.segment_duration)
+        }
+        _ => false,
+    })
+}
+
+/// The media of `t` reaches the last movie tick of its edit: with `sum` the media from the edit's
+/// `media_time` to the end of the last sample, `sum * mvhd_ts > (segment_duration - 1) * ts`.
+/// True without an edit and for a `segment_duration` of 0, which runs to the end of the media.
+fn filled<R: Read + Seek>(
+    t: &Track,
+    mvhd_ts: u32,
+    r: &mut R,
+    budget: usize,
+    cancel: &AtomicBool,
+) -> Result<bool, Error> {
+    let Some(e) = shape(&t.edits)?.1.filter(|e| e.segment_duration > 0) else {
+        return Ok(true);
+    };
+    let mut end = 0i128;
+    for s in t.samples(r, &boxes::iso_limits(budget), cancel) {
+        let s = s.map_err(boxes::iso_err)?;
+        end = i128::from(s.dts) + i128::from(s.duration);
+    }
+    // Each factor is below 2^65 and 2^32: no overflow.
+    let sum = (end - i128::from(e.media_time)).max(0);
+    Ok(sum * i128::from(mvhd_ts) > i128::from(e.segment_duration - 1) * i128::from(t.timescale))
 }
 
 /// The `media_time` of the last edit; 0 without edits.
@@ -954,6 +990,37 @@ mod tests {
         assert!(all_pass(&t), "{t:?}");
         let t = go(&src, &with_audio(1000, 100, &a, 1146), true).unwrap();
         assert_eq!(t.av_offset.summary, [2, 1]);
+    }
+
+    #[test]
+    fn audio_edit_lengths() {
+        // 2048 ticks of media after the priming are 25.6 ticks at 600.
+        let src = |sd| av_source(600, &audio(48000, &[(sd, 1024, R1)]));
+        let copy = |sd| with_audio(600, 60, &audio(48000, &[(sd, 1024, R1)]), 0);
+        // An end trim, and the media rounded up; a copy edit of another length fails.
+        for sd in [20, 26] {
+            let t = go(&src(sd), &copy(sd), true).unwrap();
+            assert!(all_pass(&t), "{t:?}");
+            for other in [0, sd - 1, sd + 1] {
+                let t = go(&src(sd), &copy(other), true).unwrap();
+                assert_eq!(t.edit_list.summary, [1 << 7, 2]);
+            }
+        }
+        // The media ends a tick before the edit: an error before the copy is read.
+        let short = Err(Error::Unsupported(Feature::EditList));
+        assert_eq!(go(&src(27), &[0; 16], true), short);
+        let text = Timed {
+            handler: *b"text",
+            ..audio(48000, &[(27, 1024, R1)])
+        };
+        assert_eq!(go(&av_source(600, &text), &[0; 16], true), short);
+        // After an empty edit of 26 (a shift of 1248) the copy's edit is 26 longer.
+        let src = av_source(1000, &audio(48000, &[(26, -1, R1), (50, 0, R1)]));
+        let copy = |sd| with_audio(1000, 100, &audio(48000, &[(sd, 0, R1)]), 1248);
+        let t = go(&src, &copy(76), true).unwrap();
+        assert!(all_pass(&t), "{t:?}");
+        let t = go(&src, &copy(50), true).unwrap();
+        assert_eq!(t.edit_list.summary, [1 << 7, 2]);
     }
 
     #[test]
