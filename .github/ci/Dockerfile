@@ -1,9 +1,12 @@
 # CI image: every check runs inside this Dockerfile, so CI and a local `docker buildx build` run the
-# same steps. The crate has no dependencies, so nothing is fetched and every cargo step runs
-# offline.
+# same steps. The one dependency, isobmff-rs, is a git dependency pinned by rev in a public GitHub
+# repo. It is fetched in its own layer from the manifest and lockfile alone, so only a change to
+# those fetches again; every later step runs offline.
 FROM rust:1.99.1-bookworm AS toolchain
 RUN rustup component add rustfmt clippy
 WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src tests && touch src/lib.rs tests/census.rs tests/entry.rs && cargo fetch --locked && rm -rf src tests
 ENV CARGO_NET_OFFLINE=true
 
 FROM toolchain AS src
@@ -17,9 +20,9 @@ COPY . .
 FROM src AS ci
 RUN cargo fmt --check
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
-    find src examples -type f -exec touch {} + && cargo clippy --locked --all-targets --all-features -- -D warnings
+    find src examples tests -type f -exec touch {} + && cargo clippy --locked --all-targets --all-features -- -D warnings
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
-    find src examples -type f -exec touch {} + && cargo test --locked
+    find src examples tests -type f -exec touch {} + && cargo test --locked
 
 # examples/score.rs in release, the crate's side of the oracle.
 FROM src AS score
@@ -28,13 +31,13 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     && cargo build --locked --release --example score && cp target/release/examples/score /usr/local/bin/vidgate-score
 
 # The image tools, pinned: the Debian 12.0 image with apt on the snapshot of the 12.0 release, so
-# ffmpeg (5.1.3) never moves (tests/oracle/run.sh).
+# ffmpeg (5.1.3) and x265 (3.5) never move (tests/oracle/run.sh and the fixtures).
 FROM debian:12.0-slim AS fixture-tools
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
         > /etc/apt/sources.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg=7:5.1.3-1 \
+    && apt-get install -y --no-install-recommends ffmpeg=7:5.1.3-1 libx265-199=3.5-2+b1 \
     && rm -rf /var/lib/apt/lists/*
 
 # ssimulacra2 from libjxl v0.11.2 (BSD-3-Clause, commit 332feb17d173), the oracle (CI only, never
@@ -74,3 +77,28 @@ RUN mkdir /report \
 
 FROM scratch AS oracle-report
 COPY --from=oracle /report /
+
+# The fixture recipe of vidcopy-rs (tests/fixtures/make.sh and SHA256SUMS), fetched at a pinned
+# commit: a file fetch, not a Cargo dependency. vidgate runs the same script and checks the same
+# sums, so there is one recipe.
+FROM rust:1.99.1-bookworm AS fixture-recipe
+RUN mkdir /recipe \
+    && for f in make.sh SHA256SUMS; do \
+         curl -fsSL -o "/recipe/$f" \
+           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/771abc8e401e3f5933b58d4c6e5f529612bc3e4d/tests/fixtures/$f"; \
+       done
+
+# The fixtures, made by that script with the tools of the fixture-tools stage and checked against
+# its SHA256SUMS.
+FROM fixture-tools AS fixtures
+COPY --from=fixture-recipe /recipe/ /work/
+RUN sh /work/make.sh /fixtures
+
+# The sample census and the sample-entry walk over every fixture (tests/census.rs,
+# tests/entry.rs).
+FROM src AS fixture-tests
+COPY --from=fixtures /fixtures /fixtures
+ENV VIDGATE_FIXTURES=/fixtures
+RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
+    find src examples tests -type f -exec touch {} + \
+    && cargo test --locked --features fixtures --test census --test entry

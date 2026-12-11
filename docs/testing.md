@@ -1,14 +1,18 @@
 # Testing
 
-CI (`.github/workflows/ci.yml`) has two jobs. Both run on GitHub-hosted `ubuntu-24.04` runners
+CI (`.github/workflows/ci.yml`) has three jobs. All run on GitHub-hosted `ubuntu-24.04` runners
 and are built from `.github/ci/Dockerfile`.
 
-- `test` runs `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and
-  `cargo test`.
+- `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
+  separately from the pipeline), then runs `cargo fmt --check`, `cargo clippy --all-targets
+  --all-features -- -D warnings` and `cargo test`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
+- `fixtures` makes the fixtures and runs the census and sample-entry tests over them (Fixtures,
+  below).
 
-The crate has no dependencies, so every cargo step runs offline. Non-test code forbids `unsafe`
-and denies `unwrap`, `expect`, `panic`, `todo` and `unimplemented` (`src/lib.rs`).
+The one dependency, isobmff-rs, is fetched by `cargo fetch --locked` in its own image layer; every
+cargo step after it runs offline. Non-test code forbids `unsafe` and denies `unwrap`, `expect`,
+`panic`, `todo` and `unimplemented` (`src/lib.rs`).
 
 ## Unit tests (`cargo test`)
 
@@ -35,6 +39,29 @@ In `src/ssimulacra2.rs`:
 - **8x8**, which scores with two scales.
 
 Symmetry is not asserted: SSIMULACRA2 is not symmetric.
+
+The box reader, the sample census and the sample-entry walk have byte-builder unit tests in
+`src/boxes.rs`, `src/census.rs` and `src/entry.rs`, listed in `docs/census.md`.
+
+## Fixtures (`tests/census.rs`, `tests/entry.rs`, job `fixtures`)
+
+There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
+`fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
+`771abc8e401e3f5933b58d4c6e5f529612bc3e4d` (a file fetch, not a Cargo dependency). The `fixtures`
+stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
+snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, the pins of vidcopy-rs's own fixture
+stage), and the script checks every file against `SHA256SUMS`, so a different file fails the job.
+The fixtures are small synthetic HEVC movies from ffmpeg's `testsrc2`: MOV files of video only,
+with PCM audio and with two video tracks, MP4 files with AAC audio and `udta`/`meta`, an HLG file
+and a file with a `tapt`.
+
+The `fixture-tests` stage puts them in `/fixtures` (`VIDGATE_FIXTURES`) and runs the two tests,
+which need the `fixtures` feature, so a plain `cargo test` skips them:
+
+- `tests/census.rs`: the census of every fixture passes, every track has samples, and the video
+  track of each video-only MOV has the recipe's frame count (120, 30, 3 or 480).
+- `tests/entry.rs`: every video sample entry of every fixture is `hvc1` with an `hvcC` and passes
+  the sample-entry walk (two entries for the file with two video tracks).
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

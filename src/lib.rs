@@ -1,4 +1,5 @@
-//! A quality gate for video copies, in pure Rust with no dependencies.
+//! A quality gate for video copies, in pure Rust. Its one dependency is isobmff-rs, the
+//! container parser it checks against.
 //!
 //! - [`Ssimulacra2`]: SSIMULACRA2 as computed by the `ssimulacra2` tool of libjxl v0.11.2, ported
 //!   operation for operation (`docs/ssimulacra2.md`). One value holds the buffers for one frame
@@ -11,6 +12,10 @@
 //!   (`docs/level.md`).
 //! - [`sha256::Digest`]: streaming SHA-256 (FIPS 180-4), ported from Go `crypto/sha256` with its
 //!   x86_64 SHA-NI and aarch64 SHA2 kernels; [`sha256::kernel`] names the kernel in use.
+//! - [`census::census`]: each track's sample count and sample bytes, read by the crate's own box
+//!   reader and by the isobmff-rs sample walk, which must agree; [`entry::source`] and
+//!   [`entry::check`]: the source video sample entry walked by the crate's own reader, against
+//!   the allow-list and isobmff-rs `children()` (`docs/census.md`).
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
@@ -27,6 +32,9 @@
     )
 )]
 
+mod boxes;
+pub mod census;
+pub mod entry;
 pub mod level;
 pub mod rate;
 pub mod scale;
@@ -56,6 +64,15 @@ pub enum Error {
     Cancelled,
     /// The source uses a feature the copy does not support.
     Unsupported(Feature),
+    /// The crate's own box reader cannot read the file: a box smaller than its header or past
+    /// its parent, a table whose entries do not fit its box, a fragment without a track header,
+    /// or a sample run with no size to use.
+    Malformed,
+    /// isobmff-rs cannot parse the file; the text is its error class (`truncated`, `malformed`,
+    /// `no-moov`, ...).
+    Container(&'static str),
+    /// The reader failed.
+    Io(std::io::ErrorKind),
 }
 
 /// The feature behind an [`Error::Unsupported`].
