@@ -224,7 +224,7 @@ the worst-frame crops (sign-off item S2):
 - **Split.** The base is `max_alloc` less what the record already holds (the `unequal` paths, as
   `check_av1` does for its other steps). It is split by the gate rows of the plan's budget
   table, in parts: source decode 352, scale 32, copy decode 160, SSIMULACRA2 160, walks and
-  buffers 64 (768 parts) at the default caps; with the full-resolution opt-in
+  buffers 96 (800 parts) at the default caps; with the full-resolution opt-in
   (`short_side_cap: None`) the plan's other column with changes, source decode 352, scale 8,
   copy decode 512, SSIMULACRA2 640, walks and buffers 192 (1704 parts; 128 left no room for the
   two RGB16 frames and the pulled picture of a 4K 10-bit source). The plan gives the
@@ -233,10 +233,13 @@ the worst-frame crops (sign-off item S2):
   4 MB at 4K). Each library gets its share as its own `max_alloc`; a library's alloc error is
   `LimitExceeded`. `Split::new` gives each part as `base * part / total`, rounded down, with
   checked arithmetic.
-- **What the caller gives.** One part is 1 MiB at 4K 10-bit: `max_alloc` 768 MiB at the default
-  caps and 1704 MiB at full resolution, 4096x2160 included (own buffers of 159 332 480 bytes
-  there, a unit test). The limit of the process must be above that. Less memory is
-  `LimitExceeded`, which is an `Err` and gives no record, never a check that passes.
+- **What the caller gives.** One part is 1 MiB at 4K 10-bit: `max_alloc` 800 MiB at the default
+  caps and 1704 MiB at full resolution, 4096x2160 included (own buffers of 59 799 680 and
+  159 332 480 bytes there, a unit test). What is left of the walks-and-buffers part holds a sample
+  of the whole Level 5.1 High tier CPB, 22 MB: the sample is read into the crate's own buffer before
+  the push, so 64 parts at the default caps were too few. The limit of the process must be above
+  that. Less memory is `LimitExceeded`, which is an `Err` and gives no record, never a check that
+  passes.
 - **The source decode part.** hevc-rs keeps two sets of planes: the references, and the output
   copies that wait for their turn. With `D = sps_max_dec_pic_buffering_minus1 + 1` and
   `R = sps_max_num_reorder_pics` it holds at most `D - 1` references, `R` waiting copies, the
@@ -260,7 +263,7 @@ the worst-frame crops (sign-off item S2):
   the case of `2 * D` pictures rests on the derivation alone.
 
   At Level 6 and above MaxDpbSize is 16 for a 4K picture. A stream that uses all of it needs 32
-  pictures, about 840 MiB, and is `LimitExceeded`: the budget does not cover it.
+  pictures, 780 to 840 MiB, and is `LimitExceeded`: the budget does not cover it.
 - **The crate's own buffers**, charged to the walks-and-buffers part: the uncropped pulled source
   picture (it leaves hevc-rs's ledger on `pull`; reserved up front from the coded size of the
   `hvcC`), the sample buffer for `push` (grown to the largest sample so far and charged as it

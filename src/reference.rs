@@ -35,7 +35,7 @@ const WALK_MAX: usize = 8 << 20;
 
 /// The memory parts at the default caps (`docs/reference.md`, Split): source decode, scale, copy
 /// decode, SSIMULACRA2, walks and buffers.
-const PARTS: [usize; 5] = [352, 32, 160, 160, 64];
+const PARTS: [usize; 5] = [352, 32, 160, 160, 96];
 
 /// The parts with the full-resolution opt-in (`short_side_cap: None`).
 const PARTS_FULL: [usize; 5] = [352, 8, 512, 640, 192];
@@ -671,12 +671,12 @@ mod tests {
     #[test]
     fn split_parts() {
         let parts = |s: Split| [s.source, s.scale, s.copy, s.score, s.walks];
-        assert_eq!(parts(Split::new(768, false).unwrap()), PARTS);
+        assert_eq!(parts(Split::new(800, false).unwrap()), PARTS);
         assert_eq!(parts(Split::new(1704, true).unwrap()), PARTS_FULL);
         for full in [false, true] {
             let want = if full { PARTS_FULL } else { PARTS };
             let total: u128 = want.iter().map(|&p| p as u128).sum();
-            for base in [0, 1, 767, 769, 1703, 64 << 20, 1 << 30, usize::MAX] {
+            for base in [0, 1, 799, 801, 1703, 64 << 20, 1 << 30, usize::MAX] {
                 let got = parts(Split::new(base, full).unwrap());
                 let exact = want.map(|p| (base as u128 * p as u128 / total) as usize);
                 assert_eq!(got, exact, "{base} {full}");
@@ -785,13 +785,17 @@ mod tests {
         );
     }
 
+    /// The CPB of H.265 Level 5.1, High tier (Table A.6, with the CpbNalFactor of Main 10).
+    const CPB: usize = 160_000 * 1100 / 8;
+
     /// The buffers before the first push for a 4K 10-bit source at the memory of the budget table,
-    /// in bytes, and what they leave the sample buffer and the SEI scan after the two walks.
+    /// in bytes, and what they leave the sample buffer and the SEI scan after the two walks. It is
+    /// enough for a coded picture of the whole Level 5.1 High tier CPB.
     #[test]
     fn four_k_fits_the_budget_table() {
         for (full, coded, size, mib, walks, need, least) in [
-            (false, (3840, 2160), (1920, 1080), 768, 64, 56_067_200, 5),
-            (false, (4096, 2160), (2048, 1080), 768, 64, 59_799_680, 3),
+            (false, (3840, 2160), (1920, 1080), 800, 96, 56_067_200, 26),
+            (false, (4096, 2160), (2048, 1080), 800, 96, 59_799_680, 22),
             (true, (3840, 2160), (3840, 2160), 1704, 192, 149_379_200, 33),
             (true, (4096, 2160), (4096, 2160), 1704, 192, 159_332_480, 24),
         ] {
@@ -807,6 +811,7 @@ mod tests {
             let share = (budget / 4).min(WALK_MAX);
             let room = budget - 2 * share;
             assert_eq!(room >> 20, least, "{coded:?}");
+            assert!(room >= CPB, "{coded:?}");
         }
     }
 
@@ -827,8 +832,8 @@ mod tests {
     }
 
     /// The source decode part holds the most pictures Levels 5.1 and 5.2 allow at 4K and 10 bits
-    /// (MaxDpbSize 6, H.265 A.4.2), with a coded picture of the whole Level 5.1 High tier CPB
-    /// (160 000 x 1100 bits). The 16 pictures of Level 6 do not fit.
+    /// (MaxDpbSize 6, H.265 A.4.2), with a coded picture of the whole Level 5.1 High tier CPB.
+    /// The 16 pictures of Level 6 do not fit.
     #[test]
     fn four_k_fits_the_source_part() {
         let part = PARTS[0] << 20;
@@ -839,7 +844,7 @@ mod tests {
             ((4096, 2176), 338_690_048),
         ] {
             assert_eq!(decoder_need(size, (6, 5), [2, 2]), need, "{size:?}");
-            assert!(need + 160_000 * 1100 / 8 + (1 << 20) <= part, "{size:?}");
+            assert!(need + CPB + (1 << 20) <= part, "{size:?}");
             assert!(decoder_need(size, (16, 15), [2, 2]) > 2 * part, "{size:?}");
         }
     }
