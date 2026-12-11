@@ -760,9 +760,7 @@ fn final_score(scales: &[Norms]) -> f64 {
 mod tests {
     use super::*;
 
-    const ROOMY: Limits = Limits {
-        max_alloc: usize::MAX,
-    };
+    const ROOMY: Limits = Limits::new(usize::MAX);
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
@@ -839,11 +837,9 @@ mod tests {
     fn limits_are_checked_before_allocating() {
         let bytes = alloc_bytes(64, 48).unwrap();
         assert_eq!(bytes, 72 * 64 * 48 + 24 * 64);
-        let tight = Limits { max_alloc: bytes };
+        let tight = Limits::new(bytes);
         assert!(Ssimulacra2::new(64, 48, &tight).is_ok());
-        let under = Limits {
-            max_alloc: bytes - 1,
-        };
+        let under = Limits::new(bytes - 1);
         assert_eq!(
             Ssimulacra2::new(64, 48, &under).err(),
             Some(Error::LimitExceeded)

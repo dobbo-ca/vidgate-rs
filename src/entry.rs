@@ -241,9 +241,7 @@ mod tests {
     use crate::boxes::build::*;
     use std::io::Cursor;
 
-    const L: Limits = Limits {
-        max_alloc: 64 << 20,
-    };
+    const L: Limits = Limits::new(64 << 20);
 
     fn av1c() -> Vec<u8> {
         bx(b"av1C", &[0x81, 0x00, 0x0c, 0x00])
@@ -371,7 +369,7 @@ mod tests {
             Err(Error::Malformed)
         );
         assert_eq!(
-            check(Cursor::new(&e), at(0, len), &Limits { max_alloc: 0 }, &go),
+            check(Cursor::new(&e), at(0, len), &Limits::new(0), &go),
             Err(Error::LimitExceeded)
         );
         assert_eq!(

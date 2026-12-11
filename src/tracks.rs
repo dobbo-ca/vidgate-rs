@@ -1916,9 +1916,7 @@ mod tests {
 
     static GO: AtomicBool = AtomicBool::new(false);
 
-    const L: Limits = Limits {
-        max_alloc: 64 << 20,
-    };
+    const L: Limits = Limits::new(64 << 20);
 
     /// A 90-degree rotation.
     const MATRIX: [i32; 9] = [0, 0x1_0000, 0, -0x1_0000, 0, 0, 0, 0, 0x4000_0000];
@@ -2380,7 +2378,7 @@ mod tests {
     fn limits_and_cancel() {
         let src = source();
         let c = copy(&src);
-        let none = Limits { max_alloc: 0 };
+        let none = Limits::new(0);
         let r = check(
             Cursor::new(src.as_slice()),
             Cursor::new(c.as_slice()),
@@ -2982,7 +2980,7 @@ mod tests {
         let src = with_meta(&[itunes(&[item(b"\xa9xyz", b"+1")])]);
         let c = copy(&with_meta(&[itunes(&[item(b"\xa9xyz", b"-1")])]));
         let at = |max_alloc: usize| {
-            let limits = Limits { max_alloc };
+            let limits = Limits::new(max_alloc);
             check(
                 Cursor::new(src.as_slice()),
                 Cursor::new(c.as_slice()),
@@ -3134,7 +3132,7 @@ mod tests {
         let src = source();
         let c = copy(&src);
         let at = |max_alloc: usize| {
-            let limits = Limits { max_alloc };
+            let limits = Limits::new(max_alloc);
             check(
                 Cursor::new(src.as_slice()),
                 Cursor::new(c.as_slice()),

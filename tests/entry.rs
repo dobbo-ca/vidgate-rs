@@ -40,14 +40,8 @@ fn open(name: &str) -> BufReader<File> {
 fn every_fixture_video_entry_passes() {
     let cancel = AtomicBool::new(false);
     for name in FIXTURES {
-        let checks = vidgate::entry::source(
-            open(name),
-            &Limits {
-                max_alloc: 64 << 20,
-            },
-            &cancel,
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let checks = vidgate::entry::source(open(name), &Limits::new(64 << 20), &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         let tracks = if name == "two_video.mov" { 2 } else { 1 };
         assert_eq!(checks.len(), tracks, "{name}");
         for c in &checks {

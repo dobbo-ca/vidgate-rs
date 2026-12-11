@@ -10,11 +10,13 @@ publish = false
 [dependencies]
 isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "28f0bfe6d298a929f3e0c0ae89dd1b1683a1adc3" }
 av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "0496c61dfa5cdd4e5e21df7a35f4403b8748889f" }
-hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "f8b8c7289aa520c88fcb8ddf60434fc864d1e4d7" }
+hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "8b41be75bc9cc4abe7b33fc057fe077b60fe06c2" }
+yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b91c7b71d3557f8c15af8a565249d81" }
 
 [features]
-# The fixture tests (tests/census.rs, tests/entry.rs, tests/copies.rs) need the files that the
-# fixtures and copies stages of .github/ci/Dockerfile make, so a plain `cargo test` skips them.
+# The fixture tests (tests/census.rs, tests/entry.rs, tests/copies.rs and the `fixture_` unit tests)
+# need the files that the fixtures, copies, hash-fixtures and conformance stages of
+# .github/ci/Dockerfile make, so a plain `cargo test` skips them.
 fixtures = []
 
 [[test]]
@@ -28,3 +30,11 @@ required-features = ["fixtures"]
 [[test]]
 name = "copies"
 required-features = ["fixtures"]
+
+# The `fixture_` tests decode and scale whole HEVC streams: the decoder and the scaler are
+# optimised in dev and test builds too, so those tests run in time.
+[profile.dev.package.hevc]
+opt-level = 3
+
+[profile.dev.package.yuvscale]
+opt-level = 3

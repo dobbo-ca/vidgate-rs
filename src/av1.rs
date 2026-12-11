@@ -125,14 +125,18 @@ fn q_idx(q: u8, depth: u8) -> u8 {
 }
 
 /// What the source checks keep.
-struct Source {
+pub(crate) struct Source {
     /// The SPS bit depth.
-    depth: u8,
-    vui: ::hevc::Vui,
+    pub(crate) depth: u8,
+    pub(crate) vui: ::hevc::Vui,
     /// The copy's `(width, height)`.
-    size: (u32, u32),
+    pub(crate) size: (u32, u32),
+    /// The source's cropped `(width, height)`, the sample entry's.
+    pub(crate) cropped: (u32, u32),
+    /// The source's uncropped `(width, height)`.
+    pub(crate) coded: (u32, u32),
     /// The copy's `chroma_sample_position`.
-    position: u8,
+    pub(crate) position: u8,
 }
 
 /// Checks the AV1 bitstream of `copy` against `source` (`docs/av1.md`). `params` are the copy's
@@ -194,11 +198,12 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let opt_in = params.full_frame_rate;
     let mut budget = limits.max_alloc;
     let src_movie = movie(&mut source, &mut budget, cancel)?;
-    let (src, scan) = source_checks(
+    let (src, scan, _) = source_checks(
         &mut source,
         &src_movie,
         params.short_side_cap,
         budget,
+        false,
         cancel,
     )?;
     rate::charge::<u8>(scan.held(), &mut budget)?;
@@ -481,14 +486,16 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
 }
 
 /// The source checks (`docs/av1.md`, Errors), in order, and the SEI scan of the source samples
-/// that its `hvcC` starts. `budget` is what is left of `max_alloc`.
-fn source_checks<R: Read + Seek>(
+/// that its `hvcC` starts (with `hashes`, see [`sei::Scan::new`]). `budget` is what is left of
+/// `max_alloc`. It also returns the `hvcC` payload.
+pub(crate) fn source_checks<R: Read + Seek>(
     r: &mut R,
     src: &Movie,
     cap: Option<u32>,
     budget: usize,
+    hashes: bool,
     cancel: &AtomicBool,
-) -> Result<(Source, sei::Scan), Error> {
+) -> Result<(Source, sei::Scan, Vec<u8>), Error> {
     let mut videos = src.tracks.iter().filter(|t| is_video(t));
     let (Some(video), None) = (videos.next(), videos.next()) else {
         return Err(Error::Unsupported(Feature::VideoTrackCount));
@@ -570,14 +577,17 @@ fn source_checks<R: Read + Seek>(
         size,
         colour: sei::colour(&vui),
     };
-    let scan = sei::Scan::new(&bytes, first, hdr, budget.saturating_sub(bytes.len()))?;
+    let cap = budget.saturating_sub(bytes.len());
+    let scan = sei::Scan::new(&bytes, first, hdr, hashes, cap)?;
     let s = Source {
+        coded: (info.coded_width, info.coded_height),
         depth: info.bit_depth_luma,
         vui,
         size: copy_size,
+        cropped: size,
         position,
     };
-    Ok((s, scan))
+    Ok((s, scan, bytes))
 }
 
 /// A hevc-rs error of an SPS probe as a crate error.
@@ -1332,9 +1342,7 @@ pub(crate) mod tests {
 
     static GO: AtomicBool = AtomicBool::new(false);
 
-    const L: Limits = Limits {
-        max_alloc: 64 << 20,
-    };
+    const L: Limits = Limits::new(64 << 20);
 
     /// The parameters of the test copies: a cap of 24, quality 85.
     const P24: Params = Params {
@@ -2497,7 +2505,7 @@ pub(crate) mod tests {
         let plain_copy = write(&plain, &spec(&enc()));
         for (src, c) in [(plain, plain_copy), (sei_src, sei_copy)] {
             let at = |max_alloc: usize| {
-                let limits = Limits { max_alloc };
+                let limits = Limits::new(max_alloc);
                 let (s, c) = (Cursor::new(src.as_slice()), Cursor::new(c.as_slice()));
                 check(s, c, &P24, &limits, &GO)
             };

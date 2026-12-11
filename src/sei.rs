@@ -38,6 +38,9 @@ const SUFFIX_SEI: u8 = 40;
 /// The samples whose SEI messages wait in [`Frames`] for the reorder: the 17 of [`Order`].
 pub(crate) const HELD: usize = 17;
 
+/// `payloadType` of the decoded picture hash (H.265 D.2.20).
+pub(crate) const HASH: u32 = 132;
+
 /// One SEI message: `payloadType` and its `sei_payload` bytes, emulation prevention removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Message {
@@ -88,8 +91,9 @@ fn meta_of(list: &[Message]) -> usize {
 }
 
 /// `from` moved to the end of `into`, as hevc-rs appends a prefix SEI that comes between two
-/// slice segments: a message that would take `into` past [`MAX_METADATA`] is dropped.
-fn append(into: &mut Vec<Message>, from: &mut Vec<Message>) -> Result<(), Error> {
+/// slice segments: a message that would take `into` past [`MAX_METADATA`] is dropped, except that
+/// with `hashes` a dropped decoded picture hash is `Unsupported(Sei)`.
+fn append(into: &mut Vec<Message>, from: &mut Vec<Message>, hashes: bool) -> Result<(), Error> {
     let mut used = meta_of(into);
     into.try_reserve_exact(from.len())
         .map_err(|_| Error::LimitExceeded)?;
@@ -98,6 +102,8 @@ fn append(into: &mut Vec<Message>, from: &mut Vec<Message>) -> Result<(), Error>
         if c <= MAX_METADATA {
             used = c;
             into.push(m);
+        } else if hashes && m.ty == HASH {
+            return Err(SEI);
         }
     }
     Ok(())
@@ -334,10 +340,17 @@ fn kept(rbsp: &[u8], mut used: usize) -> impl Iterator<Item = (u32, &[u8])> {
     })
 }
 
+/// Whether [`kept`] drops a decoded picture hash of `rbsp` after `used` bytes.
+fn dropped_hash(rbsp: &[u8], used: usize) -> bool {
+    let all = walk(rbsp).filter(|&(ty, _)| ty == HASH).count();
+    all != kept(rbsp, used).filter(|&(ty, _)| ty == HASH).count()
+}
+
 /// The messages of the SEI NAL unit `nal`, appended to `into` as hevc-rs keeps them: a message
-/// that would take `into` past [`MAX_METADATA`] is dropped. Its RBSP copy and the messages it
-/// adds may take `cap` bytes.
-fn sei(nal: &[u8], into: &mut Vec<Message>, cap: usize) -> Result<(), Error> {
+/// that would take `into` past [`MAX_METADATA`] is dropped, except that with `hashes` a dropped
+/// decoded picture hash is `Unsupported(Sei)`. Its RBSP copy and the messages it adds may take
+/// `cap` bytes.
+fn sei(nal: &[u8], into: &mut Vec<Message>, cap: usize, hashes: bool) -> Result<(), Error> {
     let payload = nal.get(2..).unwrap_or_default();
     let left = cap.checked_sub(payload.len()).ok_or(Error::LimitExceeded)?;
     let mut rbsp = Vec::new();
@@ -348,6 +361,9 @@ fn sei(nal: &[u8], into: &mut Vec<Message>, cap: usize) -> Result<(), Error> {
         return Err(Error::Malformed);
     }
     let start = meta_of(into);
+    if hashes && dropped_hash(&rbsp, start) {
+        return Err(SEI);
+    }
     let (n, bytes) = kept(&rbsp, start).fold((0usize, 0usize), |(n, b), (_, p)| {
         (n.saturating_add(1), b.saturating_add(p.len()))
     });
@@ -380,18 +396,22 @@ pub(crate) struct Scan {
     pps: [Option<u8>; 64],
     /// The payloads of the source entry's `mdcv` and `clli`, when it has them.
     hdr: [Option<Vec<u8>>; 2],
+    /// Refuse to drop a decoded picture hash (the reference path checks every one).
+    hashes: bool,
 }
 
 impl Scan {
     /// The scan of the samples of the `hvcC` payload `hvcc` (ISO/IEC 14496-15 8.3.3.1): its SPS
     /// and PPS NAL units are kept for the pictures that use them, and the messages of its prefix
     /// SEI NAL units wait for the first picture; a suffix SEI there has no picture and is left
-    /// out. `cap`: the bytes it may use. A record that does not parse, or a parameter set id
-    /// that does not, is `Malformed`.
+    /// out. `cap`: the bytes it may use. With `hashes`, a decoded picture hash (payloadType 132)
+    /// that the per-picture cap would drop is `Unsupported(Sei)`. A record that does not parse,
+    /// or a parameter set id that does not, is `Malformed`.
     pub(crate) fn new(
         hvcc: &[u8],
         first: First,
         hdr: [Option<Vec<u8>>; 2],
+        hashes: bool,
         cap: usize,
     ) -> Result<Scan, Error> {
         let (Some(&b21), Some(&arrays), Some(mut rest)) =
@@ -410,6 +430,7 @@ impl Scan {
             sps: Default::default(),
             pps: [None; 64],
             hdr,
+            hashes,
         };
         for _ in 0..arrays {
             let [_, n0, n1, tail @ ..] = rest else {
@@ -438,7 +459,7 @@ impl Scan {
                         v.extend_from_slice(nal);
                         s.param_set(kind, v)?;
                     }
-                    Some(PREFIX_SEI) => sei(nal, &mut s.pending, room)?,
+                    Some(PREFIX_SEI) => sei(nal, &mut s.pending, room, s.hashes)?,
                     _ => {}
                 }
             }
@@ -545,12 +566,12 @@ impl Scan {
                     if first {
                         self.active(&head(&nal), kind, room.saturating_sub(nal.capacity()))?;
                         match pic.as_mut() {
-                            Some(p) => append(p, &mut self.pending)?,
+                            Some(p) => append(p, &mut self.pending, self.hashes)?,
                             None => pic = Some(std::mem::take(&mut self.pending)),
                         }
                         open = true;
                     } else if let (true, Some(p)) = (open, pic.as_mut()) {
-                        append(p, &mut self.pending)?;
+                        append(p, &mut self.pending, self.hashes)?;
                     }
                 }
                 36 | 37 => open = false,
@@ -565,8 +586,8 @@ impl Scan {
                     let left = room.saturating_sub(nal.capacity());
                     match (kind, pic.as_mut()) {
                         (SPS_NUT | PPS_NUT, _) => self.param_set(kind, nal)?,
-                        (PREFIX_SEI, _) => sei(&nal, &mut self.pending, left)?,
-                        (_, Some(p)) => sei(&nal, p, left)?,
+                        (PREFIX_SEI, _) => sei(&nal, &mut self.pending, left, self.hashes)?,
+                        (_, Some(p)) => sei(&nal, p, left, self.hashes)?,
                         _ => {}
                     }
                 }
@@ -1003,12 +1024,18 @@ pub(crate) mod tests {
         // A payload of 0, 0, 1, 0, 0, 2, 0, 0 is sent as 0, 0, 3, 1, 0, 0, 3, 2, 0, 0.
         let nal = [0x4E, 0x01, 5, 8, 0, 0, 3, 1, 0, 0, 3, 2, 0, 0, 0x80];
         let mut out = Vec::new();
-        sei(&nal, &mut out, 1 << 10).unwrap();
+        sei(&nal, &mut out, 1 << 10, false).unwrap();
         assert_eq!(out, [msg(5, &[0, 0, 1, 0, 0, 2, 0, 0])]);
-        assert_eq!(sei(&nal, &mut out, 4), Err(Error::LimitExceeded));
+        assert_eq!(sei(&nal, &mut out, 4, false), Err(Error::LimitExceeded));
         // An extended type 256 becomes Sei.
         let mut out = Vec::new();
-        sei(&[0x4E, 0x01, 0xFF, 0x01, 1, 9, 0x80], &mut out, 1 << 10).unwrap();
+        sei(
+            &[0x4E, 0x01, 0xFF, 0x01, 1, 9, 0x80],
+            &mut out,
+            1 << 10,
+            false,
+        )
+        .unwrap();
         assert_eq!(out, [msg(256, &[9])]);
         assert_eq!(State::default().update(&out), Err(SEI));
     }
@@ -1036,7 +1063,11 @@ pub(crate) mod tests {
             assert!(!well_formed(b), "{b:?}");
             let nal = [&[0x4E, 0x01][..], b].concat();
             let mut out = Vec::new();
-            assert_eq!(sei(&nal, &mut out, 1 << 10), Err(Error::Malformed), "{b:?}");
+            assert_eq!(
+                sei(&nal, &mut out, 1 << 10, false),
+                Err(Error::Malformed),
+                "{b:?}"
+            );
             assert!(out.is_empty());
         }
     }
@@ -1045,9 +1076,12 @@ pub(crate) mod tests {
     fn message_memory_and_max_metadata() {
         // 64 empty messages (type 1, size 0) take 64 message slots: past 200 bytes.
         let nal = [vec![0x4E, 0x01], [1u8, 0].repeat(64), vec![0x80]].concat();
-        assert_eq!(sei(&nal, &mut Vec::new(), 200), Err(Error::LimitExceeded));
+        assert_eq!(
+            sei(&nal, &mut Vec::new(), 200, false),
+            Err(Error::LimitExceeded)
+        );
         let mut out = Vec::new();
-        sei(&nal, &mut out, 1 << 12).unwrap();
+        sei(&nal, &mut out, 1 << 12, false).unwrap();
         assert_eq!(out.len(), 64);
         // Two messages of 600 KiB: the second passes 1 MiB and is dropped, as by hevc-rs.
         let len = 600 << 10;
@@ -1057,11 +1091,31 @@ pub(crate) mod tests {
         one.extend(vec![0x11; len]);
         let nal = [vec![0x4E, 0x01, 5], one.clone(), vec![5], one, vec![0x80]].concat();
         let mut out = Vec::new();
-        sei(&nal, &mut out, 8 << 20).unwrap();
+        sei(&nal, &mut out, 8 << 20, false).unwrap();
         assert_eq!(out.len(), 1);
         let mut pending = out.clone();
-        append(&mut out, &mut pending).unwrap();
+        append(&mut out, &mut pending, false).unwrap();
         assert_eq!((out.len(), pending.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_dropped_hash_is_refused() {
+        // A picture whose messages already take the 1 MiB: the next message is dropped, as by
+        // hevc-rs, unless it is a hash and the scan keeps hashes.
+        let big = vec![0u8; MAX_METADATA];
+        let full = vec![msg(5, &big)];
+        let hash = [0x50, 0x01, 132, 1, 0, 0x80];
+        let other = [0x50, 0x01, 5, 1, 0, 0x80];
+        let mut out = full.clone();
+        sei(&hash, &mut out, 8 << 20, false).unwrap();
+        sei(&other, &mut out, 8 << 20, true).unwrap();
+        assert_eq!(out, full);
+        assert_eq!(sei(&hash, &mut out, 8 << 20, true), Err(SEI));
+        let mut h = vec![msg(HASH, &[0])];
+        assert_eq!(append(&mut out, &mut h, true), Err(SEI));
+        let mut o = vec![msg(5, &[0])];
+        assert_eq!(append(&mut out, &mut o, true), Ok(()));
+        assert_eq!(out, full);
     }
 
     #[test]

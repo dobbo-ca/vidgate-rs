@@ -703,9 +703,7 @@ mod tests {
     };
     use std::io::Cursor;
 
-    const L: Limits = Limits {
-        max_alloc: 64 << 20,
-    };
+    const L: Limits = Limits::new(64 << 20);
 
     static GO: AtomicBool = AtomicBool::new(false);
 
@@ -1211,9 +1209,7 @@ mod tests {
                 .alloc
         };
         // The fixed buffers are about 6 KiB.
-        let tight = Limits {
-            max_alloc: cost(&src) + cost(&copy) + 1024,
-        };
+        let tight = Limits::new(cost(&src) + cost(&copy) + 1024);
         let call = |limits: &Limits, cancel: &AtomicBool| {
             check(Cursor::new(&src), Cursor::new(&copy), true, limits, cancel)
         };

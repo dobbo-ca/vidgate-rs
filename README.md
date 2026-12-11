@@ -1,8 +1,9 @@
 # vidgate-rs
 
 A quality gate for video copies, in pure Rust. Its dependencies, each pinned by git rev, are
-isobmff-rs (the container parser it checks against) and av1-rs and hevc-rs (whose header readers
-give the bitstream facts of the copy and of the source). `unsafe` appears only in the SHA-256
+isobmff-rs (the container parser it checks against), av1-rs and hevc-rs (whose header readers
+give the bitstream facts of the copy and of the source), and yuvscale-rs (the scaler of the
+reference path, with rayon for its threads). `unsafe` appears only in the SHA-256
 kernel modules (`src/sha256.rs`), and each region is listed in `docs/safety.md`.
 
 Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjxl v0.11.2.
@@ -42,8 +43,9 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
   and the size and SHA-256 of both files, and returns a `Record` with a pass rule
   and a JSON form (`docs/record.md`). The reference checks (SSIMULACRA2 against the crate's own
   decode and scale of the source, the temporal check, the source picture hash and the copy
-  decode) are not in this version; they report `ran: false`, so no record passes yet. A record
-  covers one AV1 copy. Nothing in this crate deletes anything.
+  decode) are not in this version; they report `ran: false`, so no record passes yet. Their source
+  side (decode, picture hash, crop and scale, `docs/reference.md`) is in the crate but not run by
+  `check_av1` yet. A record covers one AV1 copy. Nothing in this crate deletes anything.
 
 ## API
 
@@ -52,7 +54,7 @@ use std::sync::atomic::AtomicBool;
 use vidgate::{Image, Limits, Ssimulacra2};
 
 // Buffers for one frame size, allocated once: 72·W·H + 24·W bytes (142 MiB at 1080p).
-let mut scorer = Ssimulacra2::new(1920, 1080, &Limits { max_alloc: 160 << 20 })?;
+let mut scorer = Ssimulacra2::new(1920, 1080, &Limits::new(160 << 20))?;
 let cancel = AtomicBool::new(false);
 // Interleaved sRGB RGB, 8-bit (Image::Rgb8) or 16-bit (Image::Rgb16); reused for every pair.
 let score: f64 = scorer.score(Image::Rgb8(&reference), Image::Rgb8(&distorted), &cancel)?;
@@ -63,6 +65,8 @@ reference goes first.
 
 The errors are the codes `TooSmall`, `SizeMismatch`, `LimitExceeded` and `Cancelled`.
 
+Every call runs on the calling thread; only the reference path will use `max_threads`.
+
 `examples/score.rs` scores two PPM files the way `ssimulacra2 a.ppm b.ppm` does.
 
 ```rust,ignore
@@ -70,7 +74,7 @@ use vidgate::{Limits, Params, check_av1};
 
 // The copy's parameters, the same values the encoder was given.
 let params = Params { short_side_cap: Some(360), ..Params::default() };
-let record = check_av1(source, copy, &params, &Limits { max_alloc: 64 << 20 }, &cancel)?;
+let record = check_av1(source, copy, &params, &Limits::new(64 << 20), &cancel)?;
 let json: String = record.to_json(); // one line, integers only, "v":1 first
 let pass: bool = record.pass();      // false until the reference checks land
 ```

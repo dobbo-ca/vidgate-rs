@@ -397,6 +397,7 @@ fn copy_steps<S: Read + Seek, C: Read + Seek>(
             .max_alloc
             .checked_sub(held)
             .ok_or(Error::LimitExceeded)?,
+        ..*limits
     };
     rec.tracks = Some(t);
     boxes::check(cancel)?;
@@ -717,9 +718,7 @@ mod tests {
 
     static GO: AtomicBool = AtomicBool::new(false);
 
-    const L: Limits = Limits {
-        max_alloc: 64 << 20,
-    };
+    const L: Limits = Limits::new(64 << 20);
 
     /// The parameters of the test copy: a cap of 24, quality 85.
     const P24: Params = Params {
@@ -1006,7 +1005,7 @@ mod tests {
             let r = check_av1(Cursor::new(&src), Cursor::new(&copy), &p, &L, &GO);
             assert_eq!(r.err(), Some(Error::InvalidParams));
         }
-        let none = Limits { max_alloc: 0 };
+        let none = Limits::new(0);
         let r = check_av1(Cursor::new(&src), Cursor::new(&copy), &P24, &none, &GO);
         assert_eq!(r.err(), Some(Error::LimitExceeded));
         let stop = AtomicBool::new(true);
