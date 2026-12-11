@@ -123,7 +123,9 @@ impl BoxPath {
 }
 
 /// `moov/trak@1/mdia/minf/hdlr#0`: the track id after `trak`, and the index after the last step
-/// and after any other step whose index is not 0.
+/// and after any other step whose index is not 0. A type with a byte other than an ASCII letter,
+/// digit or space prints as 8 hex digits (`u\0id` as `75006964`), so a path holds only those
+/// characters and `/`, `#` and `@`.
 impl std::fmt::Display for BoxPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let n = usize::from(self.depth);
@@ -131,13 +133,11 @@ impl std::fmt::Display for BoxPath {
             if i > 0 {
                 f.write_str("/")?;
             }
-            for &b in kind {
-                let c = if b.is_ascii_graphic() || b == b' ' {
-                    char::from(b)
-                } else {
-                    '?'
-                };
-                write!(f, "{c}")?;
+            if kind.iter().all(|&b| b.is_ascii_alphanumeric() || b == b' ') {
+                kind.iter()
+                    .try_for_each(|&b| write!(f, "{}", char::from(b)))?;
+            } else {
+                write!(f, "{:08x}", u32::from_be_bytes(*kind))?;
             }
             match self.track {
                 Some(t) if kind == b"trak" => write!(f, "@{t}")?,
@@ -2795,7 +2795,10 @@ mod tests {
         .with(*b"hdlr", 0);
         assert_eq!(hdlr.to_string(), "moov/trak@1/mdia/minf/hdlr#0");
         let odd = BoxPath::ROOT.with(*b"moov", 1).with(*b"u\0id", 2);
-        assert_eq!(odd.to_string(), "moov#1/u?id#2");
+        assert_eq!(odd.to_string(), "moov#1/75006964#2");
+        // A quote, a backslash, '/', '#' and '@' never reach the path.
+        let quote = BoxPath::ROOT.with(*b"a\"\\/", 0).with(*b"b#c@", 0);
+        assert_eq!(quote.to_string(), "61225c2f/62236340#0");
         let deep = (0..8).fold(BoxPath::ROOT, |p, i| p.with(*b"udta", i));
         assert_eq!(deep.depth, 6);
     }

@@ -12,8 +12,8 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
   natively on arm64 (the aarch64 SHA2 kernel), then again with `VIDGATE_SIMD=scalar`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
-  tests over both and the timing, track and AV1 checks over each copy (Fixtures and Copies,
-  below).
+  tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
+  and Copies, below).
 
 The dependencies, isobmff-rs, av1-rs and hevc-rs, are fetched by `cargo fetch --locked` in their
 own image layer; every cargo step of the crate after it runs offline. The crate root denies
@@ -55,7 +55,9 @@ checks and the track and box checks have them in `src/timing.rs`, `src/tracks.rs
 `docs/timing.md` and `docs/tracks.md`. The AV1 bitstream checks have them in `src/av1.rs`, with
 copies of av1-rs encodes and hand-written AV1 headers, the AV1 Annex A vectors, and the SEI
 and metadata vectors (with `src/sei.rs`: MDCV, CLL, the type table, dropped frames and
-presentation order), listed with every check bit in `docs/av1.md`.
+presentation order), listed with every check bit in `docs/av1.md`. The record has them in
+`src/record.rs` (`copy_readable`, the `ftyp` rule, the pass rule and the JSON form), listed in
+`docs/record.md`.
 
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
@@ -111,11 +113,18 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   `[1, 0]`, `[1, 0]`, `[1, 0]`, `[2, 0]`, `[2, 0]`, `[1, 0]` and `[1, 0]` (tracks compared), and
   the `dolby` summaries `[60, 0]`, `[60, 0]`, `[30, 0]`, `[120, 0]`, `[60, 0]`, `[3, 0]` and
   `[3, 0]` (samples scanned);
-- `av1::check` of each copy against its source fixture at the cap it was made with (360, and
-  180 for `tapt`, without the rate opt-in): every check runs and passes, `metadata` included
-  (the source SEI as metadata OBUs), and the `level` summary is `[0, 1]` (level 2.1)
-  for the six 640x360 copies and `[0, 0]` (level 2.0, the lowest level the level table allows
-  for the small `tapt` copy).
+- `av1::check` of each copy against its source fixture with the parameters it was made with
+  (cap 360, and 180 for `tapt`, without the rate opt-in, quality 85, first try): every check
+  runs and passes, `metadata` included (the source SEI as metadata OBUs), and the `level`
+  summary is `[0, 1]` (level 2.1) for the six 640x360 copies and `[0, 0]` (level 2.0, the lowest
+  level the level table allows for the small `tapt` copy);
+- `check_av1` of each copy against its source fixture with the same parameters: an `Ok` record
+  whose every check runs and passes, `copy_readable` and `ftyp` included, while the reference
+  checks do not run, so `pass()` is false. `ftyp` is `iso5` (`[0, 5]`) for the video-only copies
+  and `iso6` (`[0, 6]`) for the two `_full` copies, whose AAC `roll` group the copy carries as an
+  `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality ladder of the
+  copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the 10-bit `hdr` and
+  `hdr_boxes`), `lowered` is at most the frame count, and the sizes are the file lengths.
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

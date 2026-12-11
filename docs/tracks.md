@@ -30,7 +30,10 @@ without a video track fails `tracks`, and `colour`, `entry`, `aperture`, `sidx` 
 not run (`ran: false`).
 
 A `BoxPath` prints as `moov/trak@1/mdia/minf/hdlr#0`: the track id after `trak`, and the index
-among same-type siblings after the last step and after any other step whose index is not 0.
+among same-type siblings after the last step and after any other step whose index is not 0. A
+type with a byte other than an ASCII letter, digit or space prints as 8 hex digits (`u\0id` as
+`75006964`), so a path holds only those characters and `/`, `#` and `@`, and goes into the
+record's JSON as it is.
 
 | Check | `summary[0]` | `summary[1]` |
 |---|---|---|
@@ -264,5 +267,6 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
   a 21-byte child, an `mhlr` `minf` `hdlr`, an audio `traf` with an `sbgp` or an `sgpd` (a copy
   as the source), and an empty edit in a movie of timescale 0 against a copy that cannot be
   read: `Timing`, and `timing::check` says `Timing` too, with the edit at media time 0 and 10.
-- The HEVC NAL and AV1 OBU scans; `BoxPath` printing; `max_alloc` 0, the budget one byte below
-  what the check needs, and the cancel flag.
+- The HEVC NAL and AV1 OBU scans; `BoxPath` printing (types with a NUL, `"`, `\`, `/`, `#` or
+  `@` in hex); `max_alloc` 0, the budget one byte below what the check needs, and the cancel
+  flag.

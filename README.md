@@ -1,8 +1,9 @@
 # vidgate-rs
 
-A quality gate for video copies, in pure Rust, with one dependency, isobmff-rs (the container
-parser it checks against, pinned by git rev). `unsafe` appears only in the SHA-256 kernel modules
-(`src/sha256.rs`), and each region is listed in `docs/safety.md`.
+A quality gate for video copies, in pure Rust. Its dependencies, each pinned by git rev, are
+isobmff-rs (the container parser it checks against) and av1-rs and hevc-rs (whose header readers
+give the bitstream facts of the copy and of the source). `unsafe` appears only in the SHA-256
+kernel modules (`src/sha256.rs`), and each region is listed in `docs/safety.md`.
 
 Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjxl v0.11.2.
 
@@ -36,6 +37,12 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
   with its x86_64 SHA-NI and aarch64 SHA2 kernels, picked at run time (`VIDGATE_SIMD=scalar`
   forces the scalar kernel); `sha256::kernel` names the kernel in use. It takes `&Limits` and a
   cancel flag, which it checks before every read.
+- `check_av1` runs every check above on one AV1 copy against its HEVC source, with the `ftyp`
+  brand check and the size and SHA-256 of both files, and returns a `Record` with a pass rule
+  and a JSON form (`docs/record.md`). The reference checks (SSIMULACRA2 against the crate's own
+  decode and scale of the source, the temporal check, the source picture hash and the copy
+  decode) are not in this version; they report `ran: false`, so no record passes yet. A record
+  covers one AV1 copy. Nothing in this crate deletes anything.
 
 ## API
 
@@ -56,6 +63,19 @@ reference goes first.
 The errors are the codes `TooSmall`, `SizeMismatch`, `LimitExceeded` and `Cancelled`.
 
 `examples/score.rs` scores two PPM files the way `ssimulacra2 a.ppm b.ppm` does.
+
+```rust,ignore
+use vidgate::{Limits, Params, check_av1};
+
+// The copy's parameters, the same values the encoder was given.
+let params = Params { short_side_cap: Some(360), ..Params::default() };
+let record = check_av1(source, copy, &params, &Limits { max_alloc: 64 << 20 }, &cancel)?;
+let json: String = record.to_json(); // one line, integers only, "v":1 first
+let pass: bool = record.pass();      // false until the reference checks land
+```
+
+A problem in the source is an `Err`; a problem in the copy, an unreadable copy included, is a
+failed check in the record. The caller records the library revisions, lockfile hashes and time.
 
 ## Licence
 

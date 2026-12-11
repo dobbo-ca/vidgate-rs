@@ -1,0 +1,187 @@
+# The record of an AV1 copy
+
+`check_av1` runs every check of the crate on one AV1 copy against its HEVC source, adds the
+`ftyp` brand check and the size and SHA-256 of both files, and returns a `Record` with a fixed
+pass rule and a JSON form. A record covers one AV1 copy. Nothing in this crate deletes anything.
+
+The reference checks (SSIMULACRA2 against the crate's own decode and scale of the source, the
+temporal check, the source picture hash and the copy decode) are not in this version; they
+report `ran: false`, so no record passes yet.
+
+## API
+
+```rust,ignore
+pub struct Params {
+    pub short_side_cap: Option<u32>, // 16..=1080; None: the full-resolution opt-in
+    pub full_frame_rate: bool,       // the full-frame-rate opt-in
+    pub q: u8,                       // the AV1 quality the encoder started from, 0..=100
+    pub r: u32,                      // the gate retry number, 0..=2
+}
+impl Default for Params // Some(1080), false, 85, 0
+
+pub struct Record {
+    pub rendition: Rendition,        // Av1
+    pub params: Params,
+    pub source: Hashed, pub copy: Hashed, // { sha256: [u8; 32], size: u64 }
+    pub copy_readable: Check,
+    pub census: [Check; 2],          // source, copy
+    pub timing: Option<timing::Timing>,
+    pub tracks: Option<tracks::Tracks>,
+    pub av1: Option<av1::Av1>,
+    pub ftyp: Check,
+    pub reference: [Check; 4],       // ssimulacra2, temporal, source_hash, decode
+    pub simd: sha256::Kernel,
+}
+impl Record { pub fn pass(&self) -> bool; pub fn to_json(&self) -> String }
+
+vidgate::check_av1(src: impl Read + Seek, av1: impl Read + Seek, params: &Params,
+                   limits: &Limits, cancel: &AtomicBool) -> Result<Record, Error>
+```
+
+`Params` are the copy's parameters, the same values the encoder was given; the caller builds
+the encoder's and the gate's from the same values (the gate has no dependency on the
+pipeline). A `q` above 100 or an `r` above 2 is `InvalidParams`, so a record never holds a value
+no copy is made with; a cap outside 16..=1080 is `Unsupported(Size)` from `scale::size`.
+
+The caller records the library revisions, lockfile hashes and time. The record names only the
+SHA-256 kernel the crate used (`simd`).
+
+## Steps
+
+In this order; the first `Err` ends the call:
+
+1. `Params` (`InvalidParams`).
+2. `census::census` of the source; its `Census::pass` is `census[0]`.
+3. `census::census` of the copy (`census[1]`).
+4. `timing::check` with `params.full_frame_rate`.
+5. `tracks::check`.
+6. `av1::check` with `params`.
+7. The `ftyp` check of the copy.
+8. The size (a seek to the end) and SHA-256 of the source, then of the copy, each read from its
+   start.
+
+The census checks have `summary = [tracks of the own reader, index of the first tally that
+differs, or -1]`. Timing, tracks and AV1 are as in `docs/timing.md`, `docs/tracks.md` and
+`docs/av1.md`; their rate figures and `q_idx` are kept with them.
+
+## Errors and failed checks
+
+A problem in the source is an `Err` and no record is made: every source error of the steps, in
+step order, including a source that the census cannot read (`Malformed`, `Container`).
+`LimitExceeded`, `Cancelled` and `Io` are always an `Err`, for either file. Every other problem
+in the copy is a failed check in an `Ok(Record)`. The record holds no error text.
+
+**`copy_readable`.** The copy is the pipeline's own output, so a copy that cannot be read is a
+copy failure, not an `Err`. It fails when a step returns `Malformed` (the crate's own box reader)
+or `Container` (isobmff-rs) and the copy was the file read last when the error was raised. Each
+step reads the source first, and each read and seek marks its file, so an error raised while
+reading the copy is the copy's and one raised while reading the source is the source's. Then
+`copy_readable` is `[step, class]` (step 1 census, 2 timing, 3 tracks, 4 AV1, 5 `ftyp`, counted
+from the copy census, step 3 above; class 1 own reader, 2 isobmff-rs), and every other copy
+check has `ran: false`: `census[1]` and `ftyp` are not run, and `timing`, `tracks` and `av1` are
+`None`, even when a step before ran. On pass it is `[0, -1]`. The sizes and hashes are still taken.
+
+In practice the copy census (step 1) reads every box of the copy with both readers, so an
+unreadable copy fails there: a box smaller than its header or past its parent, a table that does
+not fit its box (class 1), or a file isobmff-rs cannot parse, such as one without `moov` (class
+2). This pre-walk is what makes the last-read rule sound: isobmff-rs serves sample tables from
+cached windows, so a copy table error in a later step could be raised with no copy read after a
+source read, but step 1 has already walked every copy sample with the same walk and limits.
+
+A unit the av1-rs reader refuses is not a `copy_readable` failure: it fails `frames` (or
+`config` for the configuration OBUs) in step 4, as in `docs/av1.md`.
+
+## Pass rule
+
+`pass()` is true when every check, `copy_readable`, both census checks, the 4 timing, 10 track
+and 9 AV1 checks, `ftyp` and the 4 reference checks, has `ran` and `pass`. A check that did not
+run fails the record. The rate figures, `q_idx`, the hashes and `simd` are facts, not inputs.
+Checks that do not apply to a copy (no audio, no `tapt`, ...) run and pass. A Dolby Vision
+source is an `Err` (`Unsupported(DolbyVision)`).
+
+## `ftyp`
+
+The writer's brand rule (isobmff-rs `docs/fmp4-writer.md`, Brands): while no `traf` has an
+`sbgp` or an `sgpd` and every `trun` is of version 0, the copy's `ftyp` is exactly the 28
+bytes `00 00 00 1c 'ftyp' 'iso5' 00 00 00 00 'iso5' 'iso6' 'av01'`; otherwise exactly the 24
+bytes `00 00 00 18 'ftyp' 'iso6' 00 00 00 00 'iso6' 'av01'`. The crate's own box reader walks
+the top-level boxes and the children of each `moof` `traf`, reading one byte of each `trun`;
+nothing is allocated.
+
+| Bit | Fails when |
+|---|---|
+| 0 | the first top-level box is not `ftyp`, or there is more than one |
+| 1 | the first `ftyp` is not the expected box byte for byte: another major or compatible brand (`isom`, `mp42`, `cmfc`, `dash`, ...), a minor version other than 0, another order, or `iso5` with a group box or a `trun` of version 1 |
+
+`summary = [bits, 5 or 6]`: the major brand the copy's boxes allow. The metadata walk of
+`tracks::check` skips `ftyp`, which the writer rebuilds.
+
+## JSON
+
+`to_json` writes one object on one line, with no whitespace, keys in a fixed order, integers,
+booleans, `null`, lowercase hex and ASCII strings. The first key is `"v":1`; adding or renaming
+a key changes `v`. Version 1 is not fixed until the reference checks land, which add their
+figures as integers.
+
+```text
+{"v":1,"rendition":"av1",
+ "params":{"short_side_cap":360|null,"full_frame_rate":false,"q":85,"r":0},
+ "source":{"sha256":"<64 hex>","size":N},"copy":{"sha256":"<64 hex>","size":N},
+ "pass":false,
+ "rate":{"class":"at-most-30"|"cfr"|"vfr-above-30","sn":N|null,"sd":N|null,
+         "target":[tn,td]|null,"kept":N,"short_gap":N,"g_min":N|null,"s_max":N}|null,
+ "q_idx":{"min":N,"max":N,"lowered":N}|null,
+ "checks":{"copy_readable":[ran,pass,s0,s1],"census.source":[...],"census.copy":[...],
+           "timing.frame_count",...,"timing.av_offset",
+           "tracks.tracks","tracks.samples","tracks.headers","tracks.rotation","tracks.colour",
+           "tracks.entry","tracks.aperture","tracks.metadata","tracks.sidx","tracks.dolby",
+           "av1.config","av1.colour","av1.size","av1.frames","av1.flags","av1.level",
+           "av1.limits","av1.btrt","av1.metadata","ftyp",
+           "reference.ssimulacra2","reference.temporal","reference.source_hash",
+           "reference.decode"},
+ "metadata_unequal":["moov/udta#0",...],
+ "simd":"scalar"|"sha-ni"|"armv8"}
+```
+
+(Shown on several lines here; every check is `[ran, pass, summary[0], summary[1]]`.) `rate` is
+`timing::Timing.rate`, `null` when timing did not run; `sn` and `sd` are the nominal rate of a
+`cfr` class. `metadata_unequal` holds the `tracks::Tracks.unequal` paths. A `BoxPath` prints only
+ASCII letters, digits, spaces, `/`, `#` and `@` (a type with any other byte prints as 8 hex
+digits, `docs/tracks.md`), so a path needs no escaping and a `"`, `\`, `/` or `#` in a box type
+can neither break the JSON nor make a path ambiguous.
+
+The record holds only numbers, hashes, enum names and box paths: no times, revisions, file
+names, titles, locations, key strings, metadata values or error text.
+
+## Memory and cancel
+
+The steps run one at a time and free their memory on return. Each gets `limits.max_alloc`; the
+AV1 step and the steps after it get it less the `unequal` paths the record already holds. The
+`ftyp` check and the hashes allocate nothing. The cancel flag is checked between the steps and
+inside every step.
+
+## Tests
+
+Unit tests in `src/record.rs`, on the 64x48 source and 32x24 copy of `src/av1.rs`:
+
+- The writer's copy: `copy_readable` and both census checks pass, every AV1 check passes,
+  `q_idx` `{45, 45, 0}`, `ftyp` `[0, 5]`, the reference checks do not run, `pass()` is false,
+  the sizes and hashes are those of the bytes, `simd` is `sha256::kernel`.
+- `copy_readable`: a copy with a box smaller than its header (`[1, 1]`) and a copy without
+  `moov` (`[1, 2]`), with every other copy check `ran: false` and the JSON `rate` and `q_idx`
+  `null`; the class of each error, `Malformed` and `Container` raised on the source (an `Err`),
+  and `Io`, `LimitExceeded`, `Cancelled` and `Unsupported` (never a copy failure).
+- Source errors from the census (`Malformed`, `Container`), `q` 101 and `r` 3, `max_alloc` 0
+  and the cancel flag.
+- `ftyp`: each form with and without a `traf` `sbgp` or `sgpd` and with a `trun` of version 1,
+  a group box outside a `traf`, `ftyp` not first, repeated and missing, each byte form built
+  field by field, and an added `isom` or `cmfc`, a minor version of 1, the compatible brands in
+  another order, another major brand and the other form, for each major; a `trun` with no
+  version byte is `Malformed`.
+- The pass rule: false with only the reference checks not run, true when they pass (with or
+  without `q_idx`, on any kernel), and false for each check failing or not run.
+- A golden JSON string with a metadata path whose box type holds `"`, `\` and `/`, the other rate
+  classes, a target, no `g_min`, no cap and each kernel.
+
+The real copies (`docs/testing.md`, Copies): every check but the reference checks runs and
+passes on each of the seven copies.

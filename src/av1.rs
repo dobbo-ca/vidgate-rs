@@ -19,7 +19,7 @@ use crate::level::{self, Av1Level, Codec};
 use crate::rate::{self, Gaps, Keep, Order};
 use crate::timing::{self, Fails, SKIPPED, int, movie};
 use crate::tracks::is_video;
-use crate::{Check, Error, Feature, Limits, scale, sei};
+use crate::{Check, Error, Feature, Limits, Params, scale, sei};
 
 const SAMPLE_ENTRY: Error = Error::Unsupported(Feature::SampleEntryBox);
 const CODEC: Error = Error::Unsupported(Feature::Codec);
@@ -92,6 +92,36 @@ pub struct Av1 {
     /// message changes on a sample that is not a sync key frame; 2 the copy sample count is not
     /// the kept frame count.
     pub metadata: Check,
+    /// The `base_q_idx` of the copy's frame headers, `show_existing_frame` left out; `None`
+    /// when no frame header was read. Report-only: no check reads it.
+    pub q_idx: Option<QIdx>,
+}
+
+/// The `base_q_idx` figures of a copy (AV1 5.9.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QIdx {
+    /// The lowest `base_q_idx`.
+    pub min: u8,
+    /// The highest `base_q_idx`.
+    pub max: u8,
+    /// The frames whose `base_q_idx` is not the one of [`Params::q`]: the frames the byte-rate
+    /// cap encoded at a lower quality (with [`Params::r`] above 0, every frame).
+    pub lowered: u64,
+}
+
+/// The `base_q_idx` av1-rs's encoder uses for quality `q` at bit depth `depth`, 4:2:0 (a copy
+/// of av1-rs's private mapping): 255 at 0, `k` at 85, 1 at 100, linear in between, `k` 45 at
+/// 8 bits and 51 at 10; `q` above 100 is taken as 100.
+fn q_idx(q: u8, depth: u8) -> u8 {
+    let q = u32::from(q.min(100));
+    let k: u32 = if depth > 8 { 51 } else { 45 };
+    // q <= 100 and k <= 51: every step stays in 0..=255.
+    let v = if q <= 85 {
+        255 - (255 - k) * q / 85
+    } else {
+        k - (k - 1) * (q - 85) / 15
+    };
+    u8::try_from(v).unwrap_or(u8::MAX)
 }
 
 /// What the source checks keep.
@@ -105,9 +135,10 @@ struct Source {
     position: u8,
 }
 
-/// Checks the AV1 bitstream of `copy` against `source` (`docs/av1.md`). `opt_in` is the
-/// full-frame-rate opt-in, as for [`timing::check`]; `cap` is the copy's short-side cap
-/// (`None`: the full-resolution opt-in).
+/// Checks the AV1 bitstream of `copy` against `source` (`docs/av1.md`). `params` are the copy's
+/// parameters: [`Params::full_frame_rate`] is the opt-in of [`timing::check`],
+/// [`Params::short_side_cap`] the copy's short-side cap and [`Params::q`] the quality that
+/// [`Av1::q_idx`] counts `lowered` against.
 ///
 /// Memory: what isobmff-rs charges for the two movies, the reorder heap of 17, the 17 entries
 /// of held SEI messages, the `s_max` window of 301 and the window ring of 301 entries (about
@@ -125,8 +156,9 @@ struct Source {
 /// `frames` fails, the bitstream walk stops there and `flags`, `limits` and `metadata` do not
 /// run. The source is read to its end in every case.
 ///
-/// Errors, for the source, in this order: `Unsupported(VideoTrackCount)` for not exactly one
-/// video track; `Unsupported(SampleEntryBox)` for other than one sample entry;
+/// Errors: first [`Error::InvalidParams`] for `params`; then, for the source, in this order:
+/// `Unsupported(VideoTrackCount)` for not exactly one video track;
+/// `Unsupported(SampleEntryBox)` for other than one sample entry;
 /// `Unsupported(Codec)` for an entry other than `hvc1` or `hev1` or without a parsed `hvcC`; the
 /// hevc-rs probe of the `hvcC` (`Unsupported(ChromaOrDepth)` for 4:2:2, 4:4:4, a depth above 12
 /// or a range extension tool, [`Error::Malformed`] for invalid data, `Unsupported(Size)` for
@@ -152,14 +184,15 @@ struct Source {
 pub fn check<S: Read + Seek, C: Read + Seek>(
     mut source: S,
     copy: C,
-    opt_in: bool,
-    cap: Option<u32>,
+    params: &Params,
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Av1, Error> {
+    params.check()?;
+    let opt_in = params.full_frame_rate;
     let mut budget = limits.max_alloc;
     let src_movie = movie(&mut source, &mut budget, cancel)?;
-    let (src, scan) = source_checks(&mut source, &src_movie, cap, budget)?;
+    let (src, scan) = source_checks(&mut source, &src_movie, params.short_side_cap, budget)?;
     rate::charge::<u8>(scan.held(), &mut budget)?;
     let video = src_movie
         .tracks
@@ -198,6 +231,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
             limits: SKIPPED,
             btrt: SKIPPED,
             metadata: SKIPPED,
+            q_idx: None,
         });
     };
     let ts = cv.timescale;
@@ -233,6 +267,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         limits: Fails::default(),
         seq: None,
         broken: false,
+        q: q_idx(params.q, src.depth),
+        q_idx: None,
     };
     match reader.read_unit(&cfg, ::av1::Format::Section5, cancel) {
         Ok(u) => {
@@ -432,6 +468,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
             summary: [bits, max],
         },
         metadata,
+        q_idx: w.q_idx,
     })
 }
 
@@ -676,6 +713,9 @@ struct Walk<'a> {
     seq: Option<SequenceFacts>,
     /// The reader refused a unit: the bitstream walk stopped there.
     broken: bool,
+    /// The `base_q_idx` of [`Params::q`].
+    q: u8,
+    q_idx: Option<QIdx>,
 }
 
 impl Walk<'_> {
@@ -709,6 +749,22 @@ impl Walk<'_> {
             }
             if (i.render_width, i.render_height) != (i.width, i.height) {
                 self.size.fail(2, at);
+            }
+            if !i.show_existing_frame {
+                let b = f.base_q_idx;
+                let lowered = u64::from(b != self.q);
+                self.q_idx = Some(match self.q_idx {
+                    None => QIdx {
+                        min: b,
+                        max: b,
+                        lowered,
+                    },
+                    Some(x) => QIdx {
+                        min: x.min.min(b),
+                        max: x.max.max(b),
+                        lowered: x.lowered.saturating_add(lowered),
+                    },
+                });
             }
         }
         for r in &u.sequence_headers {
@@ -1230,7 +1286,7 @@ fn btrt_bits(b: Option<Btrt>, rates: (u64, u64, u128), ts: u32, duration: u64) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::boxes::build::{
         Bits, SPS, Sps, Timed, Vui, bx, entry as visual, escape, head_bytes, hvcc, hvcc_sps, moov,
@@ -1244,6 +1300,14 @@ mod tests {
 
     const L: Limits = Limits {
         max_alloc: 64 << 20,
+    };
+
+    /// The parameters of the test copies: a cap of 24, quality 85.
+    const P24: Params = Params {
+        short_side_cap: Some(24),
+        full_frame_rate: false,
+        q: 85,
+        r: 0,
     };
 
     /// `video_flags(true, true, false)`: sync, depends on no sample, may be depended on.
@@ -1332,6 +1396,13 @@ mod tests {
 
     fn source() -> Vec<u8> {
         source_of(&SPS, &[])
+    }
+
+    /// A 64x48 source and its 32x24 copy at a cap of 24, as the writer makes it.
+    pub(crate) fn pair() -> (Vec<u8>, Vec<u8>) {
+        let src = source();
+        let copy = write(&src, &spec(&enc()));
+        (src, copy)
     }
 
     /// A flat `w` x `h` 4:2:0 frame of `depth` bits, encoded by av1-rs as video at 30 fps.
@@ -1439,14 +1510,7 @@ mod tests {
     }
 
     fn go(src: &[u8], copy: &[u8]) -> Result<Av1, Error> {
-        check(
-            Cursor::new(src),
-            Cursor::new(copy),
-            false,
-            Some(24),
-            &L,
-            &GO,
-        )
+        check(Cursor::new(src), Cursor::new(copy), &P24, &L, &GO)
     }
 
     fn ok(a: i64, b: i64) -> Check {
@@ -1638,6 +1702,51 @@ mod tests {
         // Every sample in one 1 s window.
         let n = i64::try_from(e.sample().len()).unwrap();
         assert_eq!(a.btrt, ok(0, 8 * 3 * n));
+        // av1-rs's default quality is 85: every frame at its `base_q_idx`.
+        let q = QIdx {
+            min: 45,
+            max: 45,
+            lowered: 0,
+        };
+        assert_eq!(a.q_idx, Some(q));
+        // Counted against quality 70, all three frames are lowered; not a pass input.
+        let p = Params { q: 70, ..P24 };
+        let copy = write(&src, &spec(&e));
+        let b = check(Cursor::new(&src), Cursor::new(&copy), &p, &L, &GO).unwrap();
+        assert_eq!(b.q_idx, Some(QIdx { lowered: 3, ..q }));
+        pass_but(&b, &[]);
+    }
+
+    #[test]
+    fn q_mapping() {
+        // The quality ladder from 85 in steps of 15, at 8 and at 10 bits.
+        for (depth, want) in [(8, [45, 83, 120, 157, 194]), (10, [51, 87, 123, 159, 195])] {
+            let got = [85, 70, 55, 40, 25].map(|q| q_idx(q, depth));
+            assert_eq!(got, want, "{depth}");
+        }
+        for depth in [8, 10] {
+            assert_eq!(q_idx(0, depth), 255);
+            assert_eq!(q_idx(100, depth), 1);
+            assert_eq!(q_idx(255, depth), 1);
+        }
+        // 45 - 44 * 8 / 15.
+        assert_eq!(q_idx(93, 8), 22);
+    }
+
+    #[test]
+    fn invalid_params() {
+        let src = source();
+        let copy = write(&src, &spec(&enc()));
+        for p in [Params { q: 101, ..P24 }, Params { r: 3, ..P24 }] {
+            let r = check(Cursor::new(&src), Cursor::new(&copy), &p, &L, &GO);
+            assert_eq!(r, Err(Error::InvalidParams));
+        }
+        let edge = Params {
+            q: 100,
+            r: 2,
+            ..P24
+        };
+        assert!(check(Cursor::new(&src), Cursor::new(&copy), &edge, &L, &GO).is_ok());
     }
 
     #[test]
@@ -1647,8 +1756,10 @@ mod tests {
             check(
                 Cursor::new(src),
                 Cursor::new(copy.as_slice()),
-                false,
-                cap,
+                &Params {
+                    short_side_cap: cap,
+                    ..P24
+                },
                 &L,
                 &GO,
             )
@@ -2288,7 +2399,7 @@ mod tests {
             let at = |max_alloc: usize| {
                 let limits = Limits { max_alloc };
                 let (s, c) = (Cursor::new(src.as_slice()), Cursor::new(c.as_slice()));
-                check(s, c, false, Some(24), &limits, &GO)
+                check(s, c, &P24, &limits, &GO)
             };
             assert_eq!(at(0), Err(Error::LimitExceeded));
             // `lo` fails and `hi` passes.
@@ -2305,10 +2416,7 @@ mod tests {
             assert_eq!(at(lo), Err(Error::LimitExceeded));
             let stop = AtomicBool::new(true);
             let (s, c) = (Cursor::new(src.as_slice()), Cursor::new(c.as_slice()));
-            assert_eq!(
-                check(s, c, false, Some(24), &L, &stop),
-                Err(Error::Cancelled)
-            );
+            assert_eq!(check(s, c, &P24, &L, &stop), Err(Error::Cancelled));
         }
     }
 
@@ -2521,8 +2629,10 @@ mod tests {
         let r = check(
             Cursor::new(&src),
             Cursor::new(&copy),
-            true,
-            Some(24),
+            &Params {
+                full_frame_rate: true,
+                ..P24
+            },
             &L,
             &GO,
         );
