@@ -154,7 +154,11 @@ fn head(payload: &[u8]) -> Vec<u8> {
 
 /// `sps_seq_parameter_set_id` of an SPS RBSP (H.265 7.3.2.2.1, `profile_tier_level` 7.3.3).
 fn sps_id(rbsp: &[u8]) -> Option<usize> {
-    let mut r = Bits { b: rbsp, pos: 0 };
+    sps_head(&mut Bits { b: rbsp, pos: 0 })
+}
+
+/// Reads an SPS RBSP up to and with `sps_seq_parameter_set_id`, which it returns.
+fn sps_head(r: &mut Bits<'_>) -> Option<usize> {
     r.skip(4);
     let sub = (0..3).try_fold(0usize, |a, _| Some((a << 1) | r.bit()? as usize))?;
     // sps_temporal_id_nesting_flag, the general profile, tier and level.
@@ -170,6 +174,37 @@ fn sps_id(rbsp: &[u8]) -> Option<usize> {
         r.skip(88 * profile as usize + 8 * level as usize);
     }
     r.ue(15).map(|v| v as usize)
+}
+
+/// `sps_max_dec_pic_buffering_minus1 + 1` and `sps_max_num_reorder_pics` of the highest
+/// sub-layer, from the payload of an SPS NAL unit (H.265 7.3.2.2.1).
+#[cfg(all(test, feature = "fixtures"))]
+pub(crate) fn sps_dpb(payload: &[u8]) -> Option<(usize, usize)> {
+    let rbsp = head(payload);
+    let mut r = Bits { b: &rbsp, pos: 0 };
+    sps_head(&mut r)?;
+    if r.ue(3)? == 3 {
+        r.skip(1);
+    }
+    // The coded size, the conformance window, the bit depths and the POC length.
+    r.ue(u32::MAX)?;
+    r.ue(u32::MAX)?;
+    if r.bit()? == 1 {
+        for _ in 0..4 {
+            r.ue(u32::MAX)?;
+        }
+    }
+    for _ in 0..3 {
+        r.ue(12)?;
+    }
+    let sub = usize::from((rbsp.first()? >> 1) & 7);
+    let layers = if r.bit()? == 1 { sub + 1 } else { 1 };
+    let mut last = None;
+    for _ in 0..layers {
+        last = Some((r.ue(15)? as usize + 1, r.ue(15)? as usize));
+        r.ue(u32::MAX)?;
+    }
+    last
 }
 
 /// `pps_pic_parameter_set_id` and `pps_seq_parameter_set_id` of a PPS RBSP (H.265 7.3.2.3.1).

@@ -223,24 +223,44 @@ the worst-frame crops (sign-off item S2):
   at most `max_threads - 1` of its workers per call.
 - **Split.** The base is `max_alloc` less what the record already holds (the `unequal` paths, as
   `check_av1` does for its other steps). It is split by the gate rows of the plan's budget
-  table, in parts: source decode 256, scale 32, copy decode 160, SSIMULACRA2 160, walks and
-  buffers 64 (672 parts) at the default caps; with the full-resolution opt-in
-  (`short_side_cap: None`) the plan's other column with one change, source decode 256, scale 8,
-  copy decode 512, SSIMULACRA2 640, walks and buffers 192 (1608 parts; 128 left no room for the
+  table, in parts: source decode 352, scale 32, copy decode 160, SSIMULACRA2 160, walks and
+  buffers 64 (768 parts) at the default caps; with the full-resolution opt-in
+  (`short_side_cap: None`) the plan's other column with changes, source decode 352, scale 8,
+  copy decode 512, SSIMULACRA2 640, walks and buffers 192 (1704 parts; 128 left no room for the
   two RGB16 frames and the pulled picture of a 4K 10-bit source). The plan gives the
   scale 0 there ("no scale"), but the scaler still resamples chroma when `scale::siting`
   changes the siting (types 1, 3, 4, 5), and needs its taps and one intermediate plane (about
   4 MB at 4K). Each library gets its share as its own `max_alloc`; a library's alloc error is
   `LimitExceeded`. `Split::new` gives each part as `base * part / total`, rounded down, with
   checked arithmetic.
-- **What the caller gives.** One part is 1 MiB at 4K 10-bit: `max_alloc` 672 MiB at the default
-  caps and 1608 MiB at full resolution, 4096x2160 included (own buffers of 159 332 480 bytes
+- **What the caller gives.** One part is 1 MiB at 4K 10-bit: `max_alloc` 768 MiB at the default
+  caps and 1704 MiB at full resolution, 4096x2160 included (own buffers of 159 332 480 bytes
   there, a unit test). The limit of the process must be above that. Less memory is
   `LimitExceeded`, which is an `Err` and gives no record, never a check that passes.
-  The source decode part (256 MiB) holds about 10 pictures of 3840x2160 at 10 bits, or 9 of 4096x2160,
-  with the decoder's grids: the references, the current picture and the output copies that wait
-  for their turn. A legal Level 5.1 stream can need more (5 references and a reorder of 4 are
-  11 pictures); such a source is `LimitExceeded` too.
+- **The source decode part.** hevc-rs keeps two sets of planes: the references, and the output
+  copies that wait for their turn. With `D = sps_max_dec_pic_buffering_minus1 + 1` and
+  `R = sps_max_num_reorder_pics` it holds at most `D - 1` references, `R` waiting copies, the
+  current picture and its copy, `D + R + 1` pictures. `R` is at most `D - 1`, so that is `2 * D`.
+  At Levels 5.1 and 5.2 a 4K picture has `D` at most 6 (MaxDpbSize, H.265 A.4.2): 12 pictures. At
+  10 bits a picture is `3 * W * H` bytes, plus 20 bytes per 16x16 block of motion for each
+  reference and the current picture, plus the grids of the current picture (17 bytes per 4x4
+  cell, 4 per 4x4 cell of the z-scan table, 56 per 16x16 CTB). For 12 pictures:
+
+  | Coded size | Bytes | MiB |
+  |---|---|---|
+  | 3840x2160 | 315 202 560 | 300.6 |
+  | 4096x2160 | 336 216 064 | 320.6 |
+  | 4096x2176 | 338 690 048 | 323.0 |
+
+  The coded data of the current picture is charged too. 352 MiB leaves 29 MiB for it at the
+  largest size; the CPB of Level 5.1, High tier, is 22 MB. The bytes come from the hevc-rs source
+  at the pinned commit; a unit test keeps them, and each conformance stream of
+  `tests/conformance.txt` decodes inside the formula for its own SPS (CI prints `D` and `R`). The
+  deepest is BUMPING_A with `D` 6 and `R` 4, 11 pictures. None with references has `R = D - 1`, so
+  the case of `2 * D` pictures rests on the derivation alone.
+
+  At Level 6 and above MaxDpbSize is 16 for a 4K picture. A stream that uses all of it needs 32
+  pictures, about 840 MiB, and is `LimitExceeded`: the budget does not cover it.
 - **The crate's own buffers**, charged to the walks-and-buffers part: the uncropped pulled source
   picture (it leaves hevc-rs's ledger on `pull`; reserved up front from the coded size of the
   `hvcC`), the sample buffer for `push` (grown to the largest sample so far and charged as it

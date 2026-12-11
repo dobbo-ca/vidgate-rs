@@ -181,4 +181,4 @@ ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies VIDGATE_HASH=/hash VIDGATE
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + \
     && cargo test --locked --features fixtures --test census --test entry --test copies \
-    && cargo test --locked --features fixtures --lib fixture_
+    && cargo test --locked --features fixtures --lib fixture_ -- --show-output

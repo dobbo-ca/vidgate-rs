@@ -74,9 +74,8 @@ pub use ssimulacra2::{Image, Ssimulacra2};
 pub struct Limits {
     /// Bytes of working memory the call may allocate; past it the call is
     /// [`Error::LimitExceeded`], never a passed check. The reference path splits it in fixed
-    /// parts: a 4K 10-bit source whose decoder holds at most about 10 pictures (references, the
-    /// current one and those waiting for output) needs 672 MiB with a short-side cap of 1080, and
-    /// 1608 MiB without one (`docs/reference.md`, Memory), and the process needs more than that.
+    /// parts: a 4K 10-bit source within Level 5.1 needs 768 MiB with a short-side cap of 1080, and
+    /// 1704 MiB without one (`docs/reference.md`, Memory), and the process needs more than that.
     pub max_alloc: usize,
     /// The most threads a call may use, the calling thread included; 0 is read as 1. The
     /// reference path (`docs/reference.md`) gives it to hevc-rs and to yuvscale-rs, which run one

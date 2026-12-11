@@ -35,10 +35,10 @@ const WALK_MAX: usize = 8 << 20;
 
 /// The memory parts at the default caps (`docs/reference.md`, Split): source decode, scale, copy
 /// decode, SSIMULACRA2, walks and buffers.
-const PARTS: [usize; 5] = [256, 32, 160, 160, 64];
+const PARTS: [usize; 5] = [352, 32, 160, 160, 64];
 
 /// The parts with the full-resolution opt-in (`short_side_cap: None`).
-const PARTS_FULL: [usize; 5] = [256, 8, 512, 640, 192];
+const PARTS_FULL: [usize; 5] = [352, 8, 512, 640, 192];
 
 /// The memory of the reference path, split between the libraries (each part is that library's
 /// `max_alloc`) and the crate's own walks and buffers.
@@ -671,12 +671,12 @@ mod tests {
     #[test]
     fn split_parts() {
         let parts = |s: Split| [s.source, s.scale, s.copy, s.score, s.walks];
-        assert_eq!(parts(Split::new(672, false).unwrap()), PARTS);
-        assert_eq!(parts(Split::new(1608, true).unwrap()), PARTS_FULL);
+        assert_eq!(parts(Split::new(768, false).unwrap()), PARTS);
+        assert_eq!(parts(Split::new(1704, true).unwrap()), PARTS_FULL);
         for full in [false, true] {
             let want = if full { PARTS_FULL } else { PARTS };
             let total: u128 = want.iter().map(|&p| p as u128).sum();
-            for base in [0, 1, 671, 673, 1607, 64 << 20, 1 << 30, usize::MAX] {
+            for base in [0, 1, 767, 769, 1703, 64 << 20, 1 << 30, usize::MAX] {
                 let got = parts(Split::new(base, full).unwrap());
                 let exact = want.map(|p| (base as u128 * p as u128 / total) as usize);
                 assert_eq!(got, exact, "{base} {full}");
@@ -790,10 +790,10 @@ mod tests {
     #[test]
     fn four_k_fits_the_budget_table() {
         for (full, coded, size, mib, walks, need, least) in [
-            (false, (3840, 2160), (1920, 1080), 672, 64, 56_067_200, 5),
-            (false, (4096, 2160), (2048, 1080), 672, 64, 59_799_680, 3),
-            (true, (3840, 2160), (3840, 2160), 1608, 192, 149_379_200, 33),
-            (true, (4096, 2160), (4096, 2160), 1608, 192, 159_332_480, 24),
+            (false, (3840, 2160), (1920, 1080), 768, 64, 56_067_200, 5),
+            (false, (4096, 2160), (2048, 1080), 768, 64, 59_799_680, 3),
+            (true, (3840, 2160), (3840, 2160), 1704, 192, 149_379_200, 33),
+            (true, (4096, 2160), (4096, 2160), 1704, 192, 159_332_480, 24),
         ] {
             let mut budget = Split::new(mib << 20, full).unwrap().walks;
             assert_eq!(budget, walks << 20);
@@ -807,6 +807,40 @@ mod tests {
             let share = (budget / 4).min(WALK_MAX);
             let room = budget - 2 * share;
             assert_eq!(room >> 20, least, "{coded:?}");
+        }
+    }
+
+    /// The most bytes hevc-rs charges for pictures of `w` x `h` coded samples: `d` is
+    /// `sps_max_dec_pic_buffering_minus1 + 1`, `r` is `sps_max_num_reorder_pics` and `bytes` the
+    /// bytes of a luma and of a chroma output sample (`docs/reference.md`, Memory). The coded data
+    /// of the current picture comes on top.
+    fn decoder_need((w, h): (usize, usize), (d, r): (usize, usize), bytes: [usize; 2]) -> usize {
+        let blocks = |n: usize| w.div_ceil(n) * h.div_ceil(n);
+        // The planes (two bytes a sample) and the motion field (20 bytes per 16x16 block).
+        let picture = 3 * w * h + 20 * blocks(16);
+        // Per 4x4 cell six byte grids, the prediction flags and the motion; the z-scan table per
+        // 4x4 cell of whole 64x64 CTBs; the slice index, SAO and scan tables per 16x16 CTB.
+        let grids = 17 * blocks(4) + 4 * 256 * blocks(64) + 56 * blocks(16);
+        // An output copy, or for the current picture the luma copy of SAO, if that is larger.
+        let copy = w * h * bytes[0] + w * h / 2 * bytes[1];
+        (d - 1) * picture + r * copy + picture + grids + copy.max(2 * w * h)
+    }
+
+    /// The source decode part holds the most pictures Levels 5.1 and 5.2 allow at 4K and 10 bits
+    /// (MaxDpbSize 6, H.265 A.4.2), with a coded picture of the whole Level 5.1 High tier CPB
+    /// (160 000 x 1100 bits). The 16 pictures of Level 6 do not fit.
+    #[test]
+    fn four_k_fits_the_source_part() {
+        let part = PARTS[0] << 20;
+        assert_eq!(PARTS[0], PARTS_FULL[0]);
+        for (size, need) in [
+            ((3840, 2160), 315_202_560),
+            ((4096, 2160), 336_216_064),
+            ((4096, 2176), 338_690_048),
+        ] {
+            assert_eq!(decoder_need(size, (6, 5), [2, 2]), need, "{size:?}");
+            assert!(need + 160_000 * 1100 / 8 + (1 << 20) <= part, "{size:?}");
+            assert!(decoder_need(size, (16, 15), [2, 2]) > 2 * part, "{size:?}");
         }
     }
 
@@ -1140,6 +1174,81 @@ mod tests {
                     let h = hash_of(&msgs).unwrap().expect("a hash on every picture");
                     assert_eq!(picture_hash(pic, &h, &GO), Ok(true), "{file:?} {i}");
                 }
+            }
+        }
+    }
+
+    /// The access units of an Annex B stream (H.265 7.4.2.4.4), and the pictures the DPB holds
+    /// and reorders (`sei::sps_dpb`), the most of every SPS.
+    #[cfg(feature = "fixtures")]
+    fn access_units(data: &[u8]) -> (Vec<&[u8]>, (usize, usize)) {
+        let (mut units, mut dpb) = (Vec::new(), (1, 0));
+        let (mut start, mut vcl) = (0, false);
+        for i in 0..data.len() {
+            let [0, 0, 1, h, _, first, ..] = data[i..] else {
+                continue;
+            };
+            let kind = (h >> 1) & 0x3F;
+            let begins = match kind {
+                0..=31 => first & 0x80 != 0,
+                32..=35 | 39 | 41..=44 | 48..=55 => true,
+                _ => false,
+            };
+            if vcl && begins {
+                units.push(&data[start..i]);
+                (start, vcl) = (i, false);
+            }
+            vcl |= kind <= 31;
+            if kind == 33 {
+                let (d, r) = sei::sps_dpb(&data[i + 5..]).unwrap();
+                dpb = (d.max(dpb.0), r.max(dpb.1));
+            }
+        }
+        units.push(&data[start..]);
+        (units, dpb)
+    }
+
+    /// Each conformance stream decodes inside [`decoder_need`] for its own SPS, with the options
+    /// of `source`: one access unit a push, then every picture pulled. On top of it the decoder
+    /// gets its largest access unit and 128 KiB (its fixed reserve is 64 KiB), less than one
+    /// output copy of every stream but WPP_D. The log shows D and R of each stream.
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_conformance_decoder_need() {
+        let var = "VIDGATE_CONFORMANCE";
+        let dir = std::env::var_os(var).expect(var);
+        let opts = ::hevc::Options {
+            metadata: false,
+            uncropped: true,
+            ..::hevc::Options::default()
+        };
+        for stream in sorted(std::path::Path::new(&dir)) {
+            for file in sorted(&stream) {
+                let data = std::fs::read(&file).unwrap();
+                let info = ::hevc::probe(&data, &::hevc::Limits::default()).unwrap();
+                let size = (info.coded_width as usize, info.coded_height as usize);
+                let bytes = [info.bit_depth_luma, info.bit_depth_chroma];
+                let bytes = bytes.map(|b| if b == 8 { 1 } else { 2 });
+                let (units, dpb) = access_units(&data);
+                let need = decoder_need(size, dpb, bytes);
+                let unit = units.iter().map(|u| u.len()).max().unwrap();
+                let limits = ::hevc::Limits {
+                    max_alloc: need + unit + (128 << 10),
+                    max_threads: 1,
+                    ..::hevc::Limits::default()
+                };
+                let (name, (d, r)) = (file.file_name().unwrap(), dpb);
+                println!("{name:?} {size:?} D {d} R {r} need {need} + {unit}");
+                let mut dec = Decoder::new(&opts, &limits).unwrap();
+                let mut pictures = 0;
+                for (i, u) in units.iter().enumerate() {
+                    let got = dec.push(u, i as u64, &GO);
+                    assert_eq!(got, Ok(()), "{name:?} {i}");
+                    pictures += std::iter::from_fn(|| dec.pull()).count();
+                }
+                dec.flush().unwrap();
+                pictures += std::iter::from_fn(|| dec.pull()).count();
+                assert!(pictures > 0, "{name:?}");
             }
         }
     }
