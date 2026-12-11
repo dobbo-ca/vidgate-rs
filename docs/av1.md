@@ -266,9 +266,10 @@ every copy sample and at every source NAL unit.
   such a unit.
 - A range extension tool in the SPS or PPS is `ChromaOrDepth`; the multilayer, 3D and SCC
   extensions are `Codec`. The hevc-rs size limits are `Size`.
-- The SEI scan follows vidcopy-rs and hevc-rs where they differ from a stricter reading: a
-  malformed `sei_message()` ends its NAL unit's walk without an error, and an `hvcC` suffix
-  SEI is left out.
+- An SEI NAL unit, in a sample or in the `hvcC`, that is not one or more whole
+  `sei_message()`s followed by exactly the 0x80 trailing byte is `Malformed`: the rule vidcopy-rs
+  applies through the hevc-rs `strict_sei` option, so a source the copy would refuse is refused.
+  An `hvcC` suffix SEI is left out, as by vidcopy-rs.
 - The SPS of a picture is checked in decode order as the sample is scanned, and its SEI
   messages in presentation order, so for a source with several errors the one returned can
   differ from vidcopy-rs's, which checks the format, size, colour and SEI of each picture in
@@ -323,8 +324,8 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
   vidcopy-rs's values, a chromaticity of 50000 and a minimum luminance of 262,144 cd/m2
   (`Unsupported(Sei)`), and 23 and 25 bytes (`Malformed`); CLL of 3 and 5 bytes (`Malformed`);
   types 4 (Dolby Vision), 45 and 256; the order of the list, the persisting slots and the
-  update count; emulation prevention and the SEI walk's end; the NAL unit header rules; the
-  bytes the messages take and the 1 MiB drop; the SPS, PPS and slice parameter set ids.
+  update count; emulation prevention, the SEI walk and its malformed cases; the NAL unit
+  header rules; the bytes the messages take and the 1 MiB drop; the SPS, PPS and slice parameter set ids.
 - `budget_and_cancel` runs both on the plain source and on an SEI source.
 
 Every check bit and the test that covers it (`src/av1.rs` unless named):

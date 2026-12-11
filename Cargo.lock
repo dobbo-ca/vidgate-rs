@@ -13,7 +13,7 @@ dependencies = [
 [[package]]
 name = "hevc"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/hevc-rs?rev=1e6aad750236d4269dc7f16298853ca01b6d8332#1e6aad750236d4269dc7f16298853ca01b6d8332"
+source = "git+https://github.com/dobbo-ca/hevc-rs?rev=f8b8c7289aa520c88fcb8ddf60434fc864d1e4d7#f8b8c7289aa520c88fcb8ddf60434fc864d1e4d7"
 dependencies = [
  "isobmff",
 ]
