@@ -23,8 +23,8 @@
 //!   aperture, metadata boxes, segment index and Dolby Vision signals of a copy against its
 //!   source (`docs/tracks.md`).
 //! - [`av1::check`]: the `av1C` and sequence header, colour, frame size, frame structure, sample
-//!   flags, declared level, AV1 Annex A limits, byte-rate cap and `btrt` of a copy against its
-//!   source (`docs/av1.md`).
+//!   flags, declared level, AV1 Annex A limits, byte-rate cap, `btrt` and metadata OBUs of a copy
+//!   against its source (`docs/av1.md`).
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
@@ -49,6 +49,7 @@ pub mod entry;
 pub mod level;
 pub mod rate;
 pub mod scale;
+mod sei;
 pub mod sha256;
 pub mod ssimulacra2;
 pub mod timing;
@@ -79,7 +80,8 @@ pub enum Error {
     /// The crate's own box reader cannot read the file: a box smaller than its header or past
     /// its parent, a table whose entries do not fit its box, a fragment without a track header,
     /// or a sample run with no size to use; for [`av1::check`], an `hvcC` whose parameter sets
-    /// hevc-rs finds invalid.
+    /// hevc-rs finds invalid, a source sample whose NAL unit lengths or headers do not parse, an
+    /// MDCV SEI message other than 24 bytes or a CLL one other than 4.
     Malformed,
     /// isobmff-rs cannot parse the file; the text is its error class (`truncated`, `malformed`,
     /// `no-moov`, ...).
@@ -100,11 +102,12 @@ pub enum Feature {
     /// No video track, or no video samples.
     VideoTrackCount,
     /// A short side outside 16..=2160, or a short-side cap outside 16..=1080; for `av1::check`,
-    /// also the hevc-rs size limits of the `hvcC` probe.
+    /// also the hevc-rs size limits of the `hvcC` probe, or an SPS in the `hvcC` or a sample with
+    /// another cropped size.
     Size,
     /// Colour metadata outside the allow-list: a chroma sample location type above 5; for
     /// [`av1::check`], also no VUI, VUI code points outside the allow-list, or a `colr` that
-    /// differs from the VUI.
+    /// differs from the VUI, or an SPS in the `hvcC` or a sample with another VUI colour.
     Colour,
     /// An edit list shape other than one edit, or one empty edit and one edit.
     EditList,
@@ -121,15 +124,21 @@ pub enum Feature {
     /// `stdp`, `subs`, `stps`, `stsh`, `saiz`, `saio`) or a sample group box in a fragment, or a
     /// `minf` `hdlr` that is not a QuickTime data handler (`dhlr`).
     SampleTable,
-    /// A Dolby Vision sample entry, configuration box, HEVC RPU NAL unit or AV1 metadata OBU.
+    /// A Dolby Vision sample entry, configuration box, HEVC RPU NAL unit or AV1 metadata OBU; for
+    /// [`av1::check`], an ITU-T T.35 SEI message with the Dolby Vision prefix.
     DolbyVision,
     /// A video sample entry other than HEVC, AVC or AV1, or an HEVC entry without a readable
     /// `hvcC`; for [`av1::check`], any source entry other than HEVC, or an HEVC extension hevc-rs
     /// does not read.
     Codec,
     /// An HEVC source that is not 4:2:0 at 8 or 10 bits with equal luma and chroma depths, uses a
-    /// range extension tool, or is not Main, Main 10, Main Intra or Main 10 Intra.
+    /// range extension tool, or is not Main, Main 10, Main Intra or Main 10 Intra; for
+    /// [`av1::check`], also an SPS in the `hvcC` or a sample with another depth.
     ChromaOrDepth,
+    /// An SEI message the copy does not carry (`docs/av1.md`, Metadata): a `payloadType` other
+    /// than 0, 1, 3, 5, 6, 129, 130, 132, 136, 137, 144, 147 and 148, an ITU-T T.35 message
+    /// other than Dolby Vision's, or a mastering display value AV1 cannot hold.
+    Sei,
 }
 
 /// One gate check. `summary` holds two numbers whose meaning each check documents

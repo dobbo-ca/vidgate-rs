@@ -2,10 +2,12 @@
 
 `av1::check` checks the AV1 bitstream of a copy against its HEVC source: the `av1C` and the
 sequence header, the colour, the frame size, the frame structure, the sample flags, the declared
-level, the AV1 Annex A limits with the byte-rate cap, and the `btrt`. The source facts come from
-its `hvcC`, read with hevc-rs's `probe_hvcc`; the copy is read with av1-rs's `HeaderReader` and
-with the crate's own OBU walk. Specs: AV1 (OBUs 5.3 and 6.2, the sequence header 5.5, the frame
-header 5.9, Annex A.3), AV1-ISOBMFF (`av1C` 2.3), H.265 (the SPS 7.3.2.2, the profiles A.3) and
+level, the AV1 Annex A limits with the byte-rate cap, the `btrt`, and the metadata OBUs against
+the source's SEI messages. The source facts come from its `hvcC`, read with hevc-rs's
+`probe_hvcc`, and from the crate's own scan of the source samples' NAL units; the copy is read
+with av1-rs's `HeaderReader` and with the crate's own OBU walk. Specs: AV1 (OBUs 5.3 and 6.2,
+the sequence header 5.5, metadata 5.8 and 6.7, the frame header 5.9, Annex A.3), AV1-ISOBMFF
+(`av1C` 2.3), H.265 (NAL units 7.3.1, the SPS 7.3.2.2, SEI 7.3.5 and D.2, the profiles A.3) and
 ISO/IEC 14496-15 (`hvcC` 8.3.3).
 
 ## API
@@ -14,25 +16,30 @@ ISO/IEC 14496-15 (`hvcC` 8.3.3).
 pub struct Av1 {
     pub config: Check, pub colour: Check, pub size: Check, pub frames: Check,
     pub flags: Check, pub level: Check, pub limits: Check, pub btrt: Check,
+    pub metadata: Check,
 }
 
-vidgate::av1::check(source: impl Read + Seek, copy: impl Read + Seek, cap: Option<u32>,
-                    limits: &Limits, cancel: &AtomicBool) -> Result<Av1, Error>
+vidgate::av1::check(source: impl Read + Seek, copy: impl Read + Seek, opt_in: bool,
+                    cap: Option<u32>, limits: &Limits, cancel: &AtomicBool)
+                    -> Result<Av1, Error>
 ```
 
-`cap` is the short-side cap the copy was made with (`None`: the full-resolution opt-in); the
-expected copy size is `scale::size` of the source SPS size.
+`opt_in` is the full-frame-rate opt-in, as for `timing::check`: it decides which source frames
+are kept, and so which SEI messages each copy sample carries. `cap` is the short-side cap the
+copy was made with (`None`: the full-resolution opt-in); the expected copy size is `scale::size`
+of the source SPS size.
 
 A problem in the source is an `Err`; a problem in the copy is a failed `Check` (except a copy
 that cannot be read: `Container`, `Malformed`, `Io`, `LimitExceeded`, `Cancelled`). A copy
 without exactly one video track with one `av01` entry and a parsed `av1C` fails `config` bit 0,
 and the other checks do not run (`ran: false`). When the reader refuses a copy unit, `frames`
-fails, the bitstream walk stops there, and `flags` and `limits` do not run; `level` and `btrt`
-still cover every sample.
+fails, the bitstream walk stops there, and `flags`, `limits` and `metadata` do not run; `level`
+and `btrt` still cover every sample. The source is read to its end in every case, so a source
+error in a late sample is always an `Err`.
 
 | Check | `summary[0]` | `summary[1]` |
 |---|---|---|
-| `config`, `size`, `frames`, `flags`, `limits`, `btrt` | bitmask of the failed rules | decode index of the first failing copy sample, or -1 (`btrt`: below) |
+| `config`, `size`, `frames`, `flags`, `limits`, `btrt`, `metadata` | bitmask of the failed rules | decode index of the first failing copy sample, or -1 (`btrt`: below) |
 | `colour` | bitmask | the sequence header's `primaries << 33 \| transfer << 17 \| matrix << 1 \| color_range` |
 | `level` | 0 on pass, 1 + the index of the failed `level::Limit`, or -1 | `seq_level_idx[0]` |
 | `btrt` | bitmask | the `maxBitrate` worked out from the samples |
@@ -61,9 +68,26 @@ still cover every sample.
    `Unsupported(Colour)`. An ICC `colr`, or none, passes.
 9. An entry size other than the SPS's cropped size: `Unsupported(SampleEntryBox)`.
 10. `scale::size` refuses the size or the cap: `Unsupported(Size)`.
+11. The `hvcC` arrays: a record that does not parse, or a NAL unit length size of 3:
+    `Malformed`; each SPS NAL unit is checked as an in-band SPS (below); the messages of each
+    prefix SEI NAL unit wait for the first picture, as below.
 
 All of them run before the copy is read. The expected `chroma_sample_position` is 2 for a chroma
-sample location type of 2 and 1 otherwise (`scale::siting`).
+sample location type of 2 and 1 otherwise (`scale::siting`). Then, as the source is walked:
+
+12. The first walk (rate design section 1), as for `timing::check`: a timescale of 0, a
+    presentation time outside `i64` or a reorder deeper than 16 frames: `Unsupported(Timing)`;
+    an edit list `timing::check` refuses: `Unsupported(EditList)`.
+13. The SEI scan of each sample, in decode order: a NAL unit length past the sample, a NAL unit
+    shorter than its 2-byte header, `forbidden_zero_bit` set or `nuh_temporal_id_plus1` 0:
+    `Malformed`; then the SEI rules and the in-band SPS rule below.
+
+**In-band SPS** (as vidcopy-rs checks each picture's SPS): every SPS NAL unit of layer 0, in the
+`hvcC` or in a sample, is probed with hevc-rs and checked against the first SPS of the `hvcC`.
+A probe error maps as in step 4; not 4:2:0 at 8 or 10 bits with equal luma and chroma depths,
+or another depth: `Unsupported(ChromaOrDepth)`; another cropped size: `Unsupported(Size)`; no
+VUI, or other primaries, transfer, matrix, `video_full_range_flag` or
+`chroma_sample_loc_type_top_field`: `Unsupported(Colour)`.
 
 ## Rules
 
@@ -159,15 +183,65 @@ here.
 | 2 | `maxBitrate` is not 8 times the most bytes in a 1 s window `(t - ts, t]` over decode times |
 | 3 | `avgBitrate` is not `ceil(8 * total * ts / duration)` with the `mdhd` duration, or 0 for a duration of 0 |
 
+**`metadata`**: copy sample `i` against kept source frame `i`, in presentation order. The kept
+frames are those of `timing::check` (the reorder heap of 17 and the keep rule, rate design
+sections 4 and 5, with `opt_in`). Each copy sample's metadata OBU payloads, in bitstream order, are
+compared raw with the expected list of its kept frame: `leb128(metadata_type) ++ data ++ 0x80`,
+as av1-rs writes them.
+
+| Bit | Fails when |
+|---|---|
+| 0 | the metadata OBU payloads differ from the expected list (a payload, the order or the count) |
+| 1 | the number of persisting updates changes on a sample that is not a sync sample whose first frame header is a shown key frame after a sequence header |
+| 2 | the number of copy samples is not the number of kept frames |
+
+## SEI rules
+
+The scan groups the SEI messages of layer 0 by picture as hevc-rs's decoder does. A picture
+starts at a VCL NAL unit with `first_slice_segment_in_pic_flag`, and ends with its sample.
+A prefix SEI (type 39) waits for the next picture; one between two slice segments of a picture
+joins it. A suffix SEI (type 40) belongs to the sample's picture; one with no picture is left
+out. The prefix SEI arrays of the `hvcC` wait for the first picture; its suffix SEI arrays are
+left out. A sample without a picture has no messages. The emulation prevention bytes are
+removed, and the messages are walked up to the last byte other than 0; a message that does not
+fit ends the walk, and the messages before it stay.
+
+Each picture, in presentation order and dropped pictures too, updates the persisting state:
+
+| `payloadType` | Metadata OBU |
+|---|---|
+| 0, 1, 3, 6, 129, 130, 132 | none (dropped) |
+| 137 MDCV, 24 bytes | type 2, persisting; another size: `Malformed` |
+| 144 CLL, 4 bytes | type 1, persisting; another size: `Malformed` |
+| 147, 148 | private type 6, `[payloadType] ++ payload`, persisting |
+| 5, 136 | private type 6, `[payloadType] ++ payload`, this picture only |
+| 4 with T.35 prefix `B5 00 3B` | `Unsupported(DolbyVision)` |
+| any other | `Unsupported(Sei)` |
+
+The MDCV (H.265 D.2.28 to AV1 5.8.4) takes the primaries from the order green, blue, red to red,
+green, blue; each chromaticity is `v * 65536 / 50000`, the maximum luminance `v * 256 / 10000`
+and the minimum `v * 16384 / 10000`, each rounded half up; a value AV1 cannot hold (a
+chromaticity of 50000 or more, a minimum luminance of 262,144 cd/m2 or more) is
+`Unsupported(Sei)`. The CLL is copied as is.
+
+A kept frame's list is MDCV, CLL, 147 and 148 as in effect after its picture, then the
+picture's own 5 and 136 in bitstream order. A persisting message on a dropped picture carries
+to the kept frames after it; a 5 or 136 on a dropped picture is lost. An update that changes a
+persisting message counts once (`metadata` bit 1); a change and a change back count twice. No
+TIMECODE OBU (type 5) is expected.
+
 ## Memory and cancel
 
-What isobmff-rs charges for the two movies, the `s_max` window of 301 presentation times and the
-window ring of 301 entries (about 20 KiB), all charged to `Limits::max_alloc`. Of the rest, a
-quarter each goes to the copy sample walk, the av1-rs reader (half its working memory, half its
-metadata) and the `configOBUs`, the copy sample buffer and the facts av1-rs returns for one unit.
-The source `hvcC` is read whole, and hevc-rs gets what is left for its probe. Nothing grows with
-the number of samples. The cancel flag is checked in every isobmff-rs walk, by av1-rs before
-every OBU, and at every copy sample.
+What isobmff-rs charges for the two movies, the reorder heap of 17, the 17 entries of held SEI
+messages, the `s_max` window of 301 presentation times and the window ring of 301 entries (about
+20 KiB), all charged to `Limits::max_alloc`. Of the rest, a quarter each goes to the copy sample
+walk, the av1-rs reader (half its working memory, half its metadata) and the source sample walk;
+of the last quarter, half goes to the `configOBUs`, the copy sample buffer and the facts av1-rs
+returns for one unit, and half to the SEI messages of the samples in the heap, the persisting
+messages in effect, one frame's expected list and the NAL unit being read. The source `hvcC` is
+read whole, and hevc-rs gets what is left for each probe. Nothing grows with the number of
+samples. The cancel flag is checked in every isobmff-rs walk, by av1-rs before every OBU, at
+every copy sample and at every source NAL unit.
 
 ## Choices
 
@@ -185,6 +259,14 @@ every OBU, and at every copy sample.
   such a unit.
 - A range extension tool in the SPS or PPS is `ChromaOrDepth`; the multilayer, 3D and SCC
   extensions are `Codec`. The hevc-rs size limits are `Size`.
+- The SEI scan follows vidcopy-rs and hevc-rs where they differ from a stricter reading: a
+  malformed `sei_message()` ends its NAL unit's walk without an error, and an `hvcC` suffix
+  SEI is left out.
+- The in-band SPS rule checks every SPS NAL unit, not only those a picture uses: an unused SPS
+  of another size fails too.
+- The SEI messages are read in decode order and held for the 17 samples of the reorder heap,
+  so each sample is read once; a sample's messages are freed when its frame leaves the heap.
+- The NAL unit types 62 and 63 (Dolby Vision) are left to `tracks::check`.
 
 ## Tests
 
@@ -212,3 +294,51 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
   Still Picture refused) and `hvcC` bytes against the SPS.
 - The own OBU walk, `max_alloc` 0, the budget one byte below what the check needs, and the
   cancel flag.
+- The `metadata` vectors on sources built with SEI NAL units: a source with MDCV, CLL and two
+  5s in the `hvcC` and on picture 0 and a 132 on each picture, and its copy, pass; a copy with
+  CLL before MDCV, a 132 carried, one byte flipped, the trailing 0x80 missing, a TIMECODE OBU
+  or the MDCV missing fails bit 0; two samples for three kept frames fail bit 2; an MDCV from a
+  sample that is not sync fails bit 1 and `flags` bit 1; at 60 to 30 fps, the MDCV of a
+  dropped picture goes on the kept frames after it and a dropped picture's 5 is lost (with the
+  opt-in, all six frames are kept, and the copy fails bits 0 and 2); an MDCV order that
+  follows presentation, not decode, order; prefix and suffix SEI grouped by picture, a layer 1
+  SEI skipped.
+- The source SEI errors: a Dolby Vision T.35; another T.35, types 45 and 256; an MDCV of 23 or
+  25 bytes and a CLL of 3 or 5; an error on a dropped picture; a NAL unit length past the
+  sample and a set `forbidden_zero_bit`; an in-band SPS of another size, depth or colour; an
+  equal second `hvcC` SPS passes.
+- In `src/sei.rs`: the MDCV of BT.2020 (x265 `master-display`) and Display P3 against
+  vidcopy-rs's values, a chromaticity of 50000 and a minimum luminance of 262,144 cd/m2
+  (`Unsupported(Sei)`), and 23 and 25 bytes (`Malformed`); CLL of 3 and 5 bytes (`Malformed`);
+  types 4 (Dolby Vision), 45 and 256; the order of the list, the persisting slots and the
+  update count; emulation prevention and the SEI walk's end; the NAL unit header rules.
+- `budget_and_cancel` runs both on the plain source and on an SEI source.
+
+Every check bit and the test that covers it (`src/av1.rs` unless named):
+
+| Check | Bit | Test |
+|---|---|---|
+| `config` | 0 | `copy_without_one_av01_track` |
+| `config` | 1, 5 | `config_bits` (two sequence headers) |
+| `config` | 2 | `config_bits` (`av1C` level) |
+| `config` | 3 | `config_bits` (`temporal_id` 1), `frames_bits` (`operating_point_idc` 0x101) |
+| `config` | 4 | `config_bits` (10-bit source) |
+| `config` | 5 | `config_bits` (another sequence header in sample 2) |
+| `config` | 6, 7 | `config_bits` (film grain, superres) |
+| `colour` | 0 to 3 | `colour_bits` |
+| `size` | 0 to 4 | `size_bits` |
+| `frames` | 0, 1 | `frames_bits` (truncated metadata OBU, inter frame) |
+| `frames` | 2, 3 | `frames_bits` (hidden key frame shown by `show_existing_frame`) |
+| `frames` | 4, 5, 7 | `frames_bits` (two frames, temporal delimiter, late metadata OBU) |
+| `frames` | 6 | `frames_bits` (a metadata OBU outside the operating point) |
+| `flags` | 0, 4 | `flags_bits` (the rule alone) |
+| `flags` | 1, 2, 3 | `flags_bits`; bit 1 also `metadata_copy_failures` |
+| `level` | index, -1 | `level_bits` |
+| `limits` | 1, 3, 4, 5 | `annex_a_unit_rules` |
+| `limits` | 2, 6, 8, 9 | `annex_a_window_rules` |
+| `limits` | 7 | `tile_geometry` |
+| `limits` | 10 | `annex_a_window_rules` (full ring) |
+| `btrt` | 0 to 3 | `btrt_rules`, `btrt_bits_of_the_copy` |
+| `metadata` | 0 | `metadata_copy_failures`, `frames_bits`, `dropped_frames_carry_persisting_messages`, `persisting_messages_follow_presentation_order` |
+| `metadata` | 1 | `metadata_copy_failures` |
+| `metadata` | 2 | `metadata_copy_failures`, `dropped_frames_carry_persisting_messages` |

@@ -179,21 +179,14 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     // Pass 1: the end of the source, the class and the target.
     let tsi = i128::from(ts);
     let mut order = Order::new(&mut budget)?;
-    let mut end = End::default();
-    let mut classifier = Classifier::new(tsi);
-    let iso = boxes::iso_limits(budget);
-    for s in video.samples(&mut source, &iso, cancel) {
-        let s = s.map_err(boxes::iso_err)?;
-        let pts = end.push(i128::from(s.dts), i64::from(s.cto), s.duration)?;
-        if let Some(p) = order.push(pts)? {
-            classifier.push(p);
-        }
-    }
-    while let Some(p) = order.pop() {
-        classifier.push(p);
-    }
-    let (p0, p_end) = end.finish(src_edit.is_some())?;
-    let class = classifier.finish();
+    let (p0, p_end, class) = pass1(
+        video,
+        &mut source,
+        &mut order,
+        src_edit.is_some(),
+        budget,
+        cancel,
+    )?;
     let target = if opt_in { None } else { rate::target(class) };
 
     // Pass 2, side by side with the copy walk: the kept frames.
@@ -423,6 +416,34 @@ pub(crate) fn movie<R: Read + Seek>(
         .checked_sub(m.stats.alloc)
         .ok_or(Error::LimitExceeded)?;
     Ok(m)
+}
+
+/// Pass 1 of the source walk (rate design section 1): `(p0, p_end, class)` of the video track
+/// `video` read from `r`, through `order`, which it leaves empty. `edit_list`: the source video
+/// has an edit. The walk may use `budget` bytes. Errors: those of [`end`] and of the reorder.
+pub(crate) fn pass1<R: Read + Seek>(
+    video: &Track,
+    r: &mut R,
+    order: &mut Order,
+    edit_list: bool,
+    budget: usize,
+    cancel: &AtomicBool,
+) -> Result<(i128, i128, RateClass), Error> {
+    let mut end = End::default();
+    let mut classifier = Classifier::new(i128::from(video.timescale));
+    let iso = boxes::iso_limits(budget);
+    for s in video.samples(r, &iso, cancel) {
+        let s = s.map_err(boxes::iso_err)?;
+        let pts = end.push(i128::from(s.dts), i64::from(s.cto), s.duration)?;
+        if let Some(p) = order.push(pts)? {
+            classifier.push(p);
+        }
+    }
+    while let Some(p) = order.pop() {
+        classifier.push(p);
+    }
+    let (p0, p_end) = end.finish(edit_list)?;
+    Ok((p0, p_end, classifier.finish()))
 }
 
 pub(crate) fn is_audio(t: &Track) -> bool {

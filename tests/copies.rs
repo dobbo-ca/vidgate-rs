@@ -128,8 +128,8 @@ fn tracks_pass_on_every_copy() {
     }
 }
 
-/// Every AV1 bitstream check runs and passes on every copy, at the short-side cap each copy was
-/// made with.
+/// Every AV1 bitstream check, metadata included, runs and passes on every copy (no rate opt-in),
+/// at the short-side cap each copy was made with.
 #[test]
 fn av1_passes_on_every_copy() {
     let cancel = AtomicBool::new(false);
@@ -150,10 +150,17 @@ fn av1_passes_on_every_copy() {
         .zip(COPIES)
         .zip(CAPS.into_iter().zip(want))
     {
-        let a = vidgate::av1::check(fixture(source), open(name), Some(cap), &LIMITS, &cancel)
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let a = vidgate::av1::check(
+            fixture(source),
+            open(name),
+            false,
+            Some(cap),
+            &LIMITS,
+            &cancel,
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
         for c in [
-            a.config, a.colour, a.size, a.frames, a.flags, a.level, a.limits, a.btrt,
+            a.config, a.colour, a.size, a.frames, a.flags, a.level, a.limits, a.btrt, a.metadata,
         ] {
             assert!(c.ran && c.pass, "{name}: {a:?}");
         }
