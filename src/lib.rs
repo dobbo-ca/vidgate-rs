@@ -81,7 +81,9 @@ pub enum Error {
     /// its parent, a table whose entries do not fit its box, a fragment without a track header,
     /// or a sample run with no size to use; for [`av1::check`], an `hvcC` whose parameter sets
     /// hevc-rs finds invalid, a source sample whose NAL unit lengths or headers do not parse, an
-    /// MDCV SEI message other than 24 bytes or a CLL one other than 4.
+    /// SEI NAL unit (in a sample or in the `hvcC`) that is not whole `sei_message()`s followed by
+    /// exactly the 0x80 trailing byte, an MDCV SEI message other than 24 bytes or a CLL one other
+    /// than 4.
     Malformed,
     /// isobmff-rs cannot parse the file; the text is its error class (`truncated`, `malformed`,
     /// `no-moov`, ...).

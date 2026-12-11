@@ -275,7 +275,9 @@ every copy sample and at every source NAL unit.
   differ from vidcopy-rs's, which checks the format, size, colour and SEI of each picture in
   output order.
 - RASL pictures hevc-rs skips after a CRA or BLA that starts the stream, and pictures whose
-  `pic_output_flag` is 0, still take the waiting prefix SEI and are checked for their SPS.
+  `pic_output_flag` is 0, still take the waiting prefix SEI and are checked for their SPS. A
+  suffix SEI after such a RASL picture is checked too, so a malformed one is `Malformed` here
+  while vidcopy-rs, which has no open picture for it, leaves it out.
 - The SEI messages are read in decode order and held for the 17 samples of the reorder heap,
   so each sample is read once; a sample's messages are freed when its frame leaves the heap.
 - The NAL unit types 62 and 63 (Dolby Vision) are left to `tracks::check`.
@@ -325,7 +327,8 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
   (`Unsupported(Sei)`), and 23 and 25 bytes (`Malformed`); CLL of 3 and 5 bytes (`Malformed`);
   types 4 (Dolby Vision), 45 and 256; the order of the list, the persisting slots and the
   update count; emulation prevention, the SEI walk and its malformed cases; the NAL unit
-  header rules; the bytes the messages take and the 1 MiB drop; the SPS, PPS and slice parameter set ids.
+  header rules; the bytes the messages take and the 1 MiB drop; the SPS, PPS and slice
+  parameter set ids.
 - `budget_and_cancel` runs both on the plain source and on an SEI source.
 
 Every check bit and the test that covers it (`src/av1.rs` unless named):
