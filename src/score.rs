@@ -30,7 +30,8 @@ const BINS: usize = 10_000;
 /// The bytes of the histogram, for the caller to charge before [`Scores::new`].
 pub(crate) const HIST_BYTES: usize = BINS * size_of::<u64>();
 
-/// `floor(100 * x)` of the rounded `f64` product, saturating at the ends of `i64`: a score within /// about 1e-13 of a hundredth can fall on either side of it.
+/// `floor(100 * x)` of the rounded `f64` product, saturating at the ends of `i64`: a score within
+/// about 1e-13 of a hundredth can fall on either side of it.
 fn hundredths(x: f64) -> i64 {
     (x * 100.0).floor() as i64
 }
