@@ -84,7 +84,9 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
   would pass the scan's fixed per-picture cap of 1 MiB is `Unsupported(Sei)`, not a silent
   skip (the `hashes` flag of `Scan::new`, set by the reference path only; `av1::check` still
   drops what hevc-rs drops). The first 132 message of a picture is its hash; another one with
-  other bytes is `Malformed`. The payloads of the pictures between push and pull (at most the 17
+  other bytes is `Malformed`, and so is one in a sample with no open picture (before the first
+  slice, or after an end of sequence). In a prefix SEI the type 132 is reserved, so it is no hash
+  and is left out. A sample with two pictures is `Unsupported(Timing)`. The payloads of the pictures between push and pull (at most the 17
   of the decoder's reorder, 49 bytes each) are held with their tags.
 - The hash is computed by this crate (`src/md5.rs`, `src/hash.rs`) over the **uncropped**
   decoded picture, as H.265 D.3.19 defines it, with samples above 8 bits as two bytes, low byte

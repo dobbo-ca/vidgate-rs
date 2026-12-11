@@ -19,6 +19,7 @@ const SEI: Error = Error::Unsupported(Feature::Sei);
 const CHROMA: Error = Error::Unsupported(Feature::ChromaOrDepth);
 const COLOUR: Error = Error::Unsupported(Feature::Colour);
 const SIZE: Error = Error::Unsupported(Feature::Size);
+const TIMING: Error = Error::Unsupported(Feature::Timing);
 
 /// The ITU-T T.35 country code (United States) and provider code of a Dolby Vision RPU.
 const DOLBY_T35: [u8; 3] = [0xB5, 0x00, 0x3B];
@@ -91,9 +92,8 @@ fn meta_of(list: &[Message]) -> usize {
 }
 
 /// `from` moved to the end of `into`, as hevc-rs appends a prefix SEI that comes between two
-/// slice segments: a message that would take `into` past [`MAX_METADATA`] is dropped, except that
-/// with `hashes` a dropped decoded picture hash is `Unsupported(Sei)`.
-fn append(into: &mut Vec<Message>, from: &mut Vec<Message>, hashes: bool) -> Result<(), Error> {
+/// slice segments: a message that would take `into` past [`MAX_METADATA`] is dropped.
+fn append(into: &mut Vec<Message>, from: &mut Vec<Message>) -> Result<(), Error> {
     let mut used = meta_of(into);
     into.try_reserve_exact(from.len())
         .map_err(|_| Error::LimitExceeded)?;
@@ -102,8 +102,6 @@ fn append(into: &mut Vec<Message>, from: &mut Vec<Message>, hashes: bool) -> Res
         if c <= MAX_METADATA {
             used = c;
             into.push(m);
-        } else if hashes && m.ty == HASH {
-            return Err(SEI);
         }
     }
     Ok(())
@@ -404,9 +402,10 @@ impl Scan {
     /// The scan of the samples of the `hvcC` payload `hvcc` (ISO/IEC 14496-15 8.3.3.1): its SPS
     /// and PPS NAL units are kept for the pictures that use them, and the messages of its prefix
     /// SEI NAL units wait for the first picture; a suffix SEI there has no picture and is left
-    /// out. `cap`: the bytes it may use. With `hashes`, a decoded picture hash (payloadType 132)
-    /// that the per-picture cap would drop is `Unsupported(Sei)`. A record that does not parse,
-    /// or a parameter set id that does not, is `Malformed`.
+    /// out. `cap`: the bytes it may use. With `hashes`, every decoded picture hash (payloadType
+    /// 132 in a suffix SEI) is kept or refused, see [`Scan::sample`]; one that the per-picture cap
+    /// would drop is `Unsupported(Sei)`. A record that does not parse, or a parameter set id that
+    /// does not, is `Malformed`.
     pub(crate) fn new(
         hvcc: &[u8],
         first: First,
@@ -459,7 +458,7 @@ impl Scan {
                         v.extend_from_slice(nal);
                         s.param_set(kind, v)?;
                     }
-                    Some(PREFIX_SEI) => sei(nal, &mut s.pending, room, s.hashes)?,
+                    Some(PREFIX_SEI) => s.prefix(nal, room)?,
                     _ => {}
                 }
             }
@@ -475,6 +474,16 @@ impl Scan {
             cost(&self.pending).saturating_add(hdr_bytes),
             |a, (v, _)| a.saturating_add(v.capacity()),
         )
+    }
+
+    /// The messages of the prefix SEI NAL unit `nal`, to wait for the next picture. With
+    /// `hashes`, a payloadType 132 there is left out: H.265 D.2.1 reserves it in a prefix SEI.
+    fn prefix(&mut self, nal: &[u8], cap: usize) -> Result<(), Error> {
+        sei(nal, &mut self.pending, cap, false)?;
+        if self.hashes {
+            self.pending.retain(|m| m.ty != HASH);
+        }
+        Ok(())
     }
 
     /// Keeps the SPS (`kind` 33) or PPS (34) NAL unit `nal` under its id; an id that does not
@@ -519,7 +528,8 @@ impl Scan {
     /// NAL unit ends the picture, and a suffix SEI after it is left out. A sample without a
     /// picture has no messages, and the prefix messages still wait. The cancel flag is checked
     /// at every NAL unit. A length past the sample, or a NAL unit shorter than its header or
-    /// with a bad one, is `Malformed`.
+    /// with a bad one, is `Malformed`. With `hashes`, so is a decoded picture hash with no open
+    /// picture, and a second picture in the sample is `Unsupported(Timing)`.
     pub(crate) fn sample<R: Read + Seek>(
         &mut self,
         r: &mut R,
@@ -564,18 +574,21 @@ impl Scan {
                     read_into(r, at, &mut nal, room)?;
                     let first = nal.first().is_some_and(|b| b & 0x80 != 0);
                     if first {
+                        if self.hashes && pic.is_some() {
+                            return Err(TIMING);
+                        }
                         self.active(&head(&nal), kind, room.saturating_sub(nal.capacity()))?;
                         match pic.as_mut() {
-                            Some(p) => append(p, &mut self.pending, self.hashes)?,
+                            Some(p) => append(p, &mut self.pending)?,
                             None => pic = Some(std::mem::take(&mut self.pending)),
                         }
                         open = true;
                     } else if let (true, Some(p)) = (open, pic.as_mut()) {
-                        append(p, &mut self.pending, self.hashes)?;
+                        append(p, &mut self.pending)?;
                     }
                 }
                 36 | 37 => open = false,
-                SUFFIX_SEI if !open => {}
+                SUFFIX_SEI if !open && !self.hashes => {}
                 SPS_NUT | PPS_NUT | PREFIX_SEI | SUFFIX_SEI => {
                     let mut nal = Vec::new();
                     let at = Extent {
@@ -586,9 +599,15 @@ impl Scan {
                     let left = room.saturating_sub(nal.capacity());
                     match (kind, pic.as_mut()) {
                         (SPS_NUT | PPS_NUT, _) => self.param_set(kind, nal)?,
-                        (PREFIX_SEI, _) => sei(&nal, &mut self.pending, left, self.hashes)?,
-                        (_, Some(p)) => sei(&nal, p, left, self.hashes)?,
-                        _ => {}
+                        (PREFIX_SEI, _) => self.prefix(&nal, left)?,
+                        (_, Some(p)) if open => sei(&nal, p, left, self.hashes)?,
+                        _ => {
+                            let mut lost = Vec::new();
+                            sei(&nal, &mut lost, left, true)?;
+                            if lost.iter().any(|m| m.ty == HASH) {
+                                return Err(Error::Malformed);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1094,7 +1113,7 @@ pub(crate) mod tests {
         sei(&nal, &mut out, 8 << 20, false).unwrap();
         assert_eq!(out.len(), 1);
         let mut pending = out.clone();
-        append(&mut out, &mut pending, false).unwrap();
+        append(&mut out, &mut pending).unwrap();
         assert_eq!((out.len(), pending.len()), (1, 0));
     }
 
@@ -1111,11 +1130,60 @@ pub(crate) mod tests {
         sei(&other, &mut out, 8 << 20, true).unwrap();
         assert_eq!(out, full);
         assert_eq!(sei(&hash, &mut out, 8 << 20, true), Err(SEI));
-        let mut h = vec![msg(HASH, &[0])];
-        assert_eq!(append(&mut out, &mut h, true), Err(SEI));
-        let mut o = vec![msg(5, &[0])];
-        assert_eq!(append(&mut out, &mut o, true), Ok(()));
-        assert_eq!(out, full);
+    }
+
+    /// The messages of one sample of `nals` (1-byte lengths), PPS 0 and SPS 0 known.
+    fn scan(hashes: bool, nals: &[&[u8]]) -> Result<Vec<Message>, Error> {
+        let mut s = Scan {
+            len: 1,
+            first: First {
+                depth: 8,
+                size: (64, 64),
+                colour: (1, 1, 1, false, 0),
+            },
+            pending: Vec::new(),
+            sps: Default::default(),
+            pps: [None; 64],
+            hdr: [None, None],
+            hashes,
+        };
+        s.sps[0] = Some((Vec::new(), true));
+        s.pps[0] = Some(0);
+        let mut data = Vec::new();
+        for n in nals {
+            data.push(n.len() as u8);
+            data.extend_from_slice(n);
+        }
+        let at = Extent {
+            offset: 0,
+            length: data.len() as u64,
+        };
+        let go = AtomicBool::new(false);
+        s.sample(&mut std::io::Cursor::new(data), at, 0, 1 << 20, &go)
+    }
+
+    #[test]
+    fn hashes_belong_to_one_picture() {
+        // The first slice segment of an IDR picture with PPS 0, and an end of sequence.
+        let idr: &[u8] = &[0x26, 0x01, 0xA0, 0x80];
+        let eos: &[u8] = &[0x48, 0x01];
+        let suffix: &[u8] = &[0x50, 0x01, 132, 1, 7, 0x80];
+        let prefix: &[u8] = &[0x4E, 0x01, 132, 1, 9, 0x80];
+        let other: &[u8] = &[0x50, 0x01, 5, 1, 7, 0x80];
+        let one = Ok(vec![msg(HASH, &[7])]);
+        assert_eq!(scan(true, &[idr, suffix]), one);
+        // Type 132 is reserved in a prefix SEI, so it is no hash.
+        assert_eq!(scan(true, &[prefix, idr, suffix]), one);
+        // A hash with no open picture is refused, another message there is not.
+        assert_eq!(scan(true, &[suffix, idr]), Err(Error::Malformed));
+        assert_eq!(scan(true, &[idr, eos, suffix]), Err(Error::Malformed));
+        assert_eq!(scan(true, &[idr, eos, other]), Ok(Vec::new()));
+        // Two pictures in one sample.
+        assert_eq!(scan(true, &[idr, suffix, idr, suffix]), Err(TIMING));
+        // Without `hashes` the scan keeps what hevc-rs keeps.
+        assert_eq!(scan(false, &[idr, eos, suffix]), Ok(Vec::new()));
+        let both = Ok(vec![msg(HASH, &[7]), msg(HASH, &[7])]);
+        assert_eq!(scan(false, &[idr, suffix, idr, suffix]), both);
     }
 
     #[test]
