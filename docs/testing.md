@@ -17,8 +17,8 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 The one dependency, isobmff-rs, is fetched by `cargo fetch --locked` in its own image layer; every
 cargo step of the crate after it runs offline. The crate root denies `unsafe_code`,
 `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`; only the SHA-256 kernel
-dispatch functions and their load/store helper modules in `src/sha256.rs` allow `unsafe_code`, and every region is listed in
-`docs/safety.md`. Non-test code also denies `unwrap`, `expect`, `panic`, `todo` and
+dispatch functions and their load/store helper modules in `src/sha256.rs` allow `unsafe_code`,
+and every region is listed in `docs/safety.md`. Non-test code also denies `unwrap`, `expect`, `panic`, `todo` and
 `unimplemented` (`src/lib.rs`).
 
 ## Unit tests (`cargo test`)
