@@ -251,6 +251,18 @@ fn check_av1_on_every_copy() {
         assert_eq!(r.source.size, size("VIDGATE_FIXTURES", source), "{name}");
         assert_eq!(r.copy.size, size("VIDGATE_COPIES", name), "{name}");
         assert_eq!(r.params, params(CAPS[i]), "{name}");
+        // The `av1C` facts the AV1 checks passed: profile 0, tier 0, the declared level and the
+        // source depth; ffmpeg's AAC encoder writes AAC-LC (audio object type 2).
+        let depth = if TEN_BIT[i] { 10 } else { 8 };
+        let video = format!("av01.0.{:02}M.{depth:02}", a.level.summary[1]);
+        let codecs = r.codecs.as_ref().unwrap_or_else(|| panic!("{name}: {r:?}"));
+        assert_eq!(codecs.video, video, "{name}");
+        let want: &[&str] = if audio { &["mp4a.40.2"] } else { &[] };
+        assert_eq!(codecs.audio, want, "{name}");
+        // The copy's metadata equals the source's, so no item differs. The fixtures set no tag:
+        // the MOV ones drop all metadata, the MP4 ones are written bit-exact.
+        assert!(k.items.is_empty(), "{name}: {k:?}");
+        assert_eq!(k.item_count, 0, "{name}");
         assert!(
             r.to_json().starts_with("{\"v\":1,\"rendition\":\"av1\","),
             "{name}"

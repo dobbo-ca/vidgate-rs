@@ -47,6 +47,20 @@ pub struct Hashed {
     pub size: u64,
 }
 
+/// Bytes charged for one codecs string: more than the longest, `av01.7.31H.12` (13).
+const CODEC: usize = 16;
+
+/// The RFC 6381 codecs strings of a copy (`docs/record.md`, Codecs), read from its boxes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Codecs {
+    /// `av01.{seq_profile}.{seq_level_idx_0:02}{M|H}.{08|10|12}`, from the `av1C` of the first
+    /// video track.
+    pub video: String,
+    /// `mp4a.40.{audio object type}` from the `esds` of each audio track, in track order
+    /// (`mp4a.{object type, 2 hex digits}` for an object type other than MPEG-4 audio).
+    pub audio: Vec<String>,
+}
+
 /// The checks of one AV1 copy against its source (`docs/record.md`). `None` for `timing`,
 /// `tracks` or `av1` means the check did not run (every one of its checks `ran: false`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,9 +74,9 @@ pub struct Record {
     /// The copy file.
     pub copy: Hashed,
     /// The copy could be read. `summary = [0, -1]` on pass, else `[step, class]`: the step
-    /// that could not read it (1 census, 2 timing, 3 tracks, 4 AV1, 5 `ftyp`) and the reader
-    /// (1 the crate's own, [`Error::Malformed`]; 2 isobmff-rs, [`Error::Container`]). When it
-    /// fails, every other copy check has `ran: false`.
+    /// that could not read it (1 census, 2 timing, 3 tracks, 4 AV1, 5 `ftyp`, 6 codecs) and the
+    /// reader (1 the crate's own, [`Error::Malformed`]; 2 isobmff-rs, [`Error::Container`]).
+    /// When it fails, every other copy check has `ran: false`.
     pub copy_readable: Check,
     /// The census of the source and of the copy: pass when the two readers agree;
     /// `summary = [tracks of the own reader, index of the first tally that differs or -1]`.
@@ -81,6 +95,8 @@ pub struct Record {
     /// source, the temporal check, the source picture hash and the copy decode. Not in this
     /// version: all `ran: false`.
     pub reference: [Check; 4],
+    /// The codecs strings of the copy; `None` when `copy_readable` fails.
+    pub codecs: Option<Codecs>,
     /// The SHA-256 kernel in use ([`sha256::kernel`]).
     pub simd: Kernel,
 }
@@ -220,23 +236,44 @@ impl Record {
             let [s0, s1] = c.summary;
             write!(f, "{comma}\"{key}\":[{},{},{s0},{s1}]", c.ran, c.pass)?;
         }
-        // A `BoxPath` prints only ASCII letters, digits, spaces, `/`, `#` and `@`: nothing to
-        // escape.
-        f.write_str("},\"metadata_unequal\":[")?;
-        let unequal = self
-            .tracks
-            .as_ref()
-            .map_or(&[][..], |t| t.unequal.as_slice());
-        for (i, path) in unequal.iter().enumerate() {
-            let comma = if i == 0 { "" } else { "," };
-            write!(f, "{comma}\"{path}\"")?;
+        // A `BoxPath` prints only ASCII letters, digits, spaces, `/`, `#` and `@`, and a codecs
+        // string only letters, digits and `.`: nothing to escape.
+        let t = self.tracks.as_ref();
+        f.write_str("}")?;
+        for (key, paths) in [
+            (
+                "metadata_unequal",
+                t.map_or(&[][..], |t| t.unequal.as_slice()),
+            ),
+            ("metadata_items", t.map_or(&[][..], |t| t.items.as_slice())),
+        ] {
+            write!(f, ",\"{key}\":[")?;
+            for (i, path) in paths.iter().enumerate() {
+                let comma = if i == 0 { "" } else { "," };
+                write!(f, "{comma}\"{path}\"")?;
+            }
+            f.write_str("]")?;
+        }
+        f.write_str(",\"metadata_item_count\":")?;
+        or_null(f, t.map(|t| t.item_count))?;
+        f.write_str(",\"codecs\":")?;
+        match &self.codecs {
+            Some(c) => {
+                write!(f, "{{\"video\":\"{}\",\"audio\":[", c.video)?;
+                for (i, a) in c.audio.iter().enumerate() {
+                    let comma = if i == 0 { "" } else { "," };
+                    write!(f, "{comma}\"{a}\"")?;
+                }
+                f.write_str("]}")?;
+            }
+            None => f.write_str("null")?,
         }
         let simd = match self.simd {
             Kernel::Scalar => "scalar",
             Kernel::ShaNi => "sha-ni",
             Kernel::Armv8 => "armv8",
         };
-        write!(f, "],\"simd\":\"{simd}\"}}")
+        write!(f, ",\"simd\":\"{simd}\"}}")
     }
 }
 
@@ -249,18 +286,19 @@ fn or_null(f: &mut String, v: Option<impl fmt::Display>) -> fmt::Result {
 
 /// Checks one AV1 copy against its source and records the result (`docs/record.md`): the census
 /// of the source, then of the copy, [`timing::check`], [`tracks::check`], [`av1::check`] with
-/// `params`, the `ftyp` brand check, and the size and SHA-256 of each file. The reference
-/// checks are not in this version, so no record passes yet ([`Record::pass`]). Nothing is
-/// deleted.
+/// `params`, the `ftyp` brand check, the codecs strings of the copy, and the size and SHA-256
+/// of each file. The reference checks are not in this version, so no record passes yet
+/// ([`Record::pass`]). Nothing is deleted.
 ///
-/// Memory: one step at a time, each within `limits.max_alloc` less the `unequal` paths of
-/// [`tracks::check`] the record already holds; the `ftyp` check and the hashes allocate
-/// nothing. The cancel flag is checked between the steps and inside each.
+/// Memory: one step at a time, each within `limits.max_alloc` less the `unequal` and `items`
+/// paths of [`tracks::check`] the record already holds; the codecs strings take 16 bytes each;
+/// the `ftyp` check and the hashes allocate nothing. The cancel flag is checked between the
+/// steps and inside each.
 ///
 /// A copy that breaks a rule fails a [`Check`]. A copy that cannot be read fails
 /// `copy_readable`: an [`Error::Malformed`] or [`Error::Container`] raised while the copy was
-/// the file read last (each step reads the source first), and the other copy checks then have
-/// `ran: false`.
+/// the file read last (each step reads the source first), a copy whose codecs strings cannot be
+/// read included, and the other copy checks then have `ran: false`.
 ///
 /// Errors: [`Error::InvalidParams`] for `params`; the source errors of each step, in step order
 /// ([`census::census`] of the source first, so a source the census cannot read is an `Err`);
@@ -303,6 +341,7 @@ pub fn check_av1<S: Read + Seek, C: Read + Seek>(
         av1: None,
         ftyp: SKIPPED,
         reference: [SKIPPED; 4],
+        codecs: None,
         simd: sha256::kernel(limits),
     };
     let mut step = 0;
@@ -348,7 +387,11 @@ fn copy_steps<S: Read + Seek, C: Read + Seek>(
     boxes::check(cancel)?;
     *step = 3;
     let t = tracks::check(&mut *s, &mut *c, limits, cancel)?;
-    let held = t.unequal.capacity().saturating_mul(size_of::<BoxPath>());
+    let held = t
+        .unequal
+        .capacity()
+        .saturating_add(t.items.capacity())
+        .saturating_mul(size_of::<BoxPath>());
     let left = Limits {
         max_alloc: limits
             .max_alloc
@@ -362,7 +405,184 @@ fn copy_steps<S: Read + Seek, C: Read + Seek>(
     boxes::check(cancel)?;
     *step = 5;
     rec.ftyp = ftyp(c, cancel)?;
+    boxes::check(cancel)?;
+    *step = 6;
+    // The copy's audio entries are the source's bytes (`tracks.metadata`), so the source's are
+    // read first, and a fault in them is the source's; their strings are dropped.
+    let (mut spare, mut budget) = (left.max_alloc, left.max_alloc);
+    codecs(s, false, &mut spare, cancel)?;
+    rec.codecs = Some(codecs(c, true, &mut budget, cancel)?);
     Ok(())
+}
+
+/// The codecs strings of a copy (`docs/record.md`, Codecs), read with the crate's own box reader
+/// from the `av1C` of the first video track and the `esds` of each audio track, each string
+/// charged to `budget`; with `copy` false, those of the audio tracks only, `video` left empty.
+/// [`Error::Malformed`] when a string cannot be read: no video track, a video entry other than
+/// `av01` or one without an `av1C` that starts with 0x81, an audio entry other than `mp4a`, or
+/// one without an `esds` of the descriptors below; or a missing `mdia`, `hdlr`, `minf`, `stbl`
+/// or `stsd` in a video or audio track.
+fn codecs<R: Read + Seek>(
+    r: &mut R,
+    copy: bool,
+    budget: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<Codecs, Error> {
+    let len = boxes::len(r)?;
+    let (mut video, mut audio) = (None, Vec::new());
+    let mut top = Children::file(len);
+    while let Some(moov) = top.next(r, cancel)? {
+        if moov.kind != *b"moov" {
+            continue;
+        }
+        let mut traks = Children::of(&moov);
+        while let Some(t) = traks.next(r, cancel)? {
+            if t.kind != *b"trak" {
+                continue;
+            }
+            let mdia = within(r, &t, b"mdia", cancel)?;
+            let hdlr = within(r, &mdia, b"hdlr", cancel)?;
+            // Version and flags, `pre_defined`, then `handler_type`.
+            let handler = boxes::bytes::<_, 4>(r, hdlr.body.saturating_add(8), hdlr.end)?;
+            if (handler != *b"vide" || video.is_some() || !copy) && handler != *b"soun" {
+                continue;
+            }
+            let minf = within(r, &mdia, b"minf", cancel)?;
+            let stbl = within(r, &minf, b"stbl", cancel)?;
+            let stsd = within(r, &stbl, b"stsd", cancel)?;
+            // Version and flags and `entry_count`, then the first entry.
+            let e = boxes::header(r, stsd.body.saturating_add(8), stsd.end)?;
+            match (&handler, &e.kind) {
+                // The 78 bytes of a visual sample entry, then its children.
+                (b"vide", b"av01") => {
+                    let c = within(r, &skip(&e, 78), b"av1C", cancel)?;
+                    // `marker` and `version`; `seq_profile` and `seq_level_idx_0`; `seq_tier_0`,
+                    // `high_bitdepth`, `twelve_bit` and the chroma fields.
+                    let [marker, p, f, _] = boxes::bytes::<_, 4>(r, c.body, c.end)?;
+                    if marker != 0x81 {
+                        return Err(Error::Malformed);
+                    }
+                    let tier = if f & 0x80 == 0 { 'M' } else { 'H' };
+                    let (profile, level) = (p >> 5, p & 0x1F);
+                    // `twelve_bit` counts in profile 2 only (AV1 5.5.2, `color_config`).
+                    let depth = match (f & 0x40 != 0, f & 0x20 != 0 && profile == 2) {
+                        (false, _) => 8,
+                        (true, false) => 10,
+                        (true, true) => 12,
+                    };
+                    video = Some(text(
+                        format_args!("av01.{profile}.{level:02}{tier}.{depth:02}"),
+                        budget,
+                    )?);
+                }
+                // The 28 bytes of an audio sample entry of version 0, then its children.
+                (b"soun", b"mp4a") => {
+                    let esds = within(r, &skip(&e, 28), b"esds", cancel)?;
+                    let s = mp4a(r, &esds, budget)?;
+                    boxes::push(&mut audio, s, budget)?;
+                }
+                _ => return Err(Error::Malformed),
+            }
+        }
+    }
+    let video = match video {
+        Some(v) => v,
+        None if !copy => String::new(),
+        None => return Err(Error::Malformed),
+    };
+    Ok(Codecs { video, audio })
+}
+
+/// The first child of `h` of type `kind`; [`Error::Malformed`] when there is none.
+fn within<R: Read + Seek>(
+    r: &mut R,
+    h: &Header,
+    kind: &[u8; 4],
+    cancel: &AtomicBool,
+) -> Result<Header, Error> {
+    boxes::child(r, h, kind, cancel)?.ok_or(Error::Malformed)
+}
+
+/// `h` with its children `n` bytes into its payload.
+fn skip(h: &Header, n: u64) -> Header {
+    Header {
+        body: h.body.saturating_add(n),
+        ..*h
+    }
+}
+
+/// `args` as a string, charged [`CODEC`] bytes of `budget`.
+fn text(args: fmt::Arguments<'_>, budget: &mut usize) -> Result<String, Error> {
+    *budget = budget.checked_sub(CODEC).ok_or(Error::LimitExceeded)?;
+    let mut s = String::new();
+    s.try_reserve_exact(CODEC)
+        .map_err(|_| Error::LimitExceeded)?;
+    // Writing to a `String` does not fail.
+    let _ = s.write_fmt(args);
+    Ok(s)
+}
+
+/// The codecs string of the `esds` `h` (ISO/IEC 14496-1 7.2.6.5 and 7.2.6.6, ISO/IEC 14496-3
+/// 1.6.2.1): its `ES_Descriptor` (tag 3), whose `DecoderConfigDescriptor` (tag 4) gives the
+/// object type; for MPEG-4 audio (0x40) its `DecoderSpecificInfo` (tag 5), an
+/// `AudioSpecificConfig` whose first 5 bits are the audio object type, 31 meaning 32 plus the
+/// next 6 bits.
+fn mp4a<R: Read + Seek>(r: &mut R, h: &Header, budget: &mut usize) -> Result<String, Error> {
+    // Version and flags.
+    let (pos, end) = descriptor(r, h.body.saturating_add(4), h.end, 3)?;
+    // `ES_ID`, then the flags of `dependsOn_ES_ID`, a URL and `OCR_ES_Id`.
+    let [_, _, flags] = boxes::bytes::<_, 3>(r, pos, end)?;
+    let mut at = pos.saturating_add(3);
+    if flags & 0x80 != 0 {
+        at = at.saturating_add(2);
+    }
+    if flags & 0x40 != 0 {
+        let [n] = boxes::bytes::<_, 1>(r, at, end)?;
+        at = at.saturating_add(1).saturating_add(u64::from(n));
+    }
+    if flags & 0x20 != 0 {
+        at = at.saturating_add(2);
+    }
+    let (pos, end) = descriptor(r, at, end, 4)?;
+    let [object] = boxes::bytes::<_, 1>(r, pos, end)?;
+    if object != 0x40 {
+        return text(format_args!("mp4a.{object:02X}"), budget);
+    }
+    // `objectTypeIndication`, `streamType`, `bufferSizeDB`, `maxBitrate`, `avgBitrate`.
+    let (pos, end) = descriptor(r, pos.saturating_add(13), end, 5)?;
+    let [b0] = boxes::bytes::<_, 1>(r, pos, end)?;
+    let aot = match b0 >> 3 {
+        31 => {
+            let [_, b1] = boxes::bytes::<_, 2>(r, pos, end)?;
+            (((b0 & 7) << 3) | (b1 >> 5)).saturating_add(32)
+        }
+        a => a,
+    };
+    text(format_args!("mp4a.40.{aot}"), budget)
+}
+
+/// The payload `(start, end)` of the descriptor at `pos`, which must be of tag `tag` and end by
+/// `end`: the tag byte, then a size of 1 to 4 bytes of 7 bits each, the high bit set on all but
+/// the last.
+fn descriptor<R: Read + Seek>(r: &mut R, pos: u64, end: u64, tag: u8) -> Result<(u64, u64), Error> {
+    let [t] = boxes::bytes::<_, 1>(r, pos, end)?;
+    if t != tag {
+        return Err(Error::Malformed);
+    }
+    let (mut size, mut at) = (0u64, pos.saturating_add(1));
+    for _ in 0..4 {
+        let [b] = boxes::bytes::<_, 1>(r, at, end)?;
+        at = at.saturating_add(1);
+        size = (size << 7) | u64::from(b & 0x7F);
+        if b & 0x80 == 0 {
+            let stop = at
+                .checked_add(size)
+                .filter(|&s| s <= end)
+                .ok_or(Error::Malformed)?;
+            return Ok((at, stop));
+        }
+    }
+    Err(Error::Malformed)
 }
 
 /// The `copy_readable` class of an error raised while the copy was the file read last
@@ -490,7 +710,7 @@ mod tests {
     use crate::Feature;
     use crate::av1::QIdx;
     use crate::av1::tests::pair;
-    use crate::boxes::build::bx;
+    use crate::boxes::build::{bx, entry as visual, fbx, moov, trak};
     use crate::rate::Stats;
     use std::io::Cursor;
     use std::slice::from_ref;
@@ -569,6 +789,145 @@ mod tests {
         );
         assert_eq!(r.simd, sha256::kernel(&L));
         assert_eq!(r.params, P24);
+        // The `enc_with` `av1C`: profile 0, `seq_level_idx_0` 0, tier 0, 8 bits; no audio.
+        let codecs = Codecs {
+            video: "av01.0.00M.08".to_string(),
+            audio: Vec::new(),
+        };
+        assert_eq!(r.codecs, Some(codecs));
+    }
+
+    /// An `ES_Descriptor` in an `esds` with the object type `object` and the
+    /// `AudioSpecificConfig` `asc`; `wide` writes each descriptor size in 4 bytes.
+    fn esds(object: u8, asc: &[u8], wide: bool) -> Vec<u8> {
+        let d = |tag: u8, body: &[u8]| {
+            let n = u8::try_from(body.len()).unwrap();
+            let size = if wide {
+                vec![0x80, 0x80, 0x80, n]
+            } else {
+                vec![n]
+            };
+            [&[tag][..], &size[..], body].concat()
+        };
+        let dsi = d(5, asc);
+        let fixed = [object, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let dcd = d(4, &[&fixed[..], &dsi[..]].concat());
+        fbx(b"esds", 0, &d(3, &[&[0, 1, 0][..], &dcd[..]].concat()))
+    }
+
+    /// The codecs strings of a file with the video `entry` and an `mp4a` entry of each of
+    /// `audio`, the children after the 28 bytes of an audio sample entry.
+    fn codecs_of(entry: &[u8], audio: &[Vec<u8>]) -> Result<Codecs, Error> {
+        codecs_as(entry, audio, true)
+    }
+
+    /// [`codecs_of`], read as the copy or, with `copy` false, as the source.
+    fn codecs_as(entry: &[u8], audio: &[Vec<u8>], copy: bool) -> Result<Codecs, Error> {
+        let mut traks = vec![trak(1, b"vide", entry, &[])];
+        for (id, kids) in (2..).zip(audio) {
+            let mut body = vec![0u8; 28];
+            body[7] = 1;
+            body.extend_from_slice(kids);
+            traks.push(trak(id, b"soun", &bx(b"mp4a", &body), &[]));
+        }
+        let f = [bx(b"ftyp", b"iso6\0\0\0\0"), moov(&traks)].concat();
+        let mut budget = L.max_alloc;
+        codecs(&mut Cursor::new(f), copy, &mut budget, &GO)
+    }
+
+    fn av01(av1c: &[u8]) -> Vec<u8> {
+        visual(b"av01", &[bx(b"av1C", av1c)])
+    }
+
+    #[test]
+    fn codecs_strings() {
+        let lc = esds(0x40, &[0x11, 0x90], false);
+        // Profile 2, level 13, tier 1, 12 bits; AAC-LC (2) with 1-byte and 4-byte sizes, an
+        // escaped type (31: 32 + 10, USAC), and an object type other than MPEG-4 audio.
+        let usac = esds(0x40, &[0xF9, 0x40], true);
+        let mp3 = esds(0x6B, &[], false);
+        let c = codecs_of(
+            &av01(&[0x81, 0x4D, 0xE0, 0]),
+            &[lc.clone(), esds(0x40, &[0x11, 0x90], true), usac, mp3],
+        )
+        .unwrap();
+        assert_eq!(c.video, "av01.2.13H.12");
+        assert_eq!(c.audio, ["mp4a.40.2", "mp4a.40.2", "mp4a.40.42", "mp4a.6B"]);
+        let video = |av1c: &[u8]| codecs_of(&av01(av1c), &[]);
+        // `twelve_bit` outside profile 2.
+        assert_eq!(
+            video(&[0x81, 0x2D, 0xE0, 0]).unwrap().video,
+            "av01.1.13H.10"
+        );
+        assert_eq!(
+            video(&[0x81, 0x08, 0x40, 0]).unwrap().video,
+            "av01.0.08M.10"
+        );
+        // `twelve_bit` without `high_bitdepth`.
+        assert_eq!(
+            video(&[0x81, 0x1F, 0x20, 0]).unwrap().video,
+            "av01.0.31M.08"
+        );
+        // An ES_Descriptor with `dependsOn_ES_ID`, a URL of 2 bytes and `OCR_ES_Id`.
+        let dsi = [5, 2, 0x11, 0x90];
+        let dcd = [&[4, 17, 0x40, 0x15][..], &[0; 11], &dsi].concat();
+        let es = [
+            &[3, 29, 0, 1, 0xE0, 0, 2, 2, b'a', b'b', 0, 3][..],
+            &dcd[..],
+        ]
+        .concat();
+        let c = codecs_of(&av01(&[0x81, 0, 0, 0]), &[fbx(b"esds", 0, &es)]).unwrap();
+        assert_eq!(c.audio, ["mp4a.40.2"]);
+        // What cannot be read: no `av1C`, another marker, a short `av1C`; no `esds`, an MPEG-4
+        // audio `esds` without `DecoderSpecificInfo`, a wrong tag, a size past the box, a size
+        // of 5 bytes, an escaped type with no second byte; no video track.
+        let bad = Err(Error::Malformed);
+        assert_eq!(codecs_of(&visual(b"av01", &[]), &[]), bad);
+        assert_eq!(video(&[0x01, 0, 0, 0]), bad);
+        assert_eq!(video(&[0x81, 0, 0]), bad);
+        let ok_video = av01(&[0x81, 0, 0, 0]);
+        let no_dsi = [&[4, 13, 0x40][..], &[0; 12]].concat();
+        let size5 = [3, 0x80, 0x80, 0x80, 0x80, 0];
+        for kids in [
+            Vec::new(),
+            fbx(b"esds", 0, &[&[3, 18, 0, 1, 0][..], &no_dsi[..]].concat()),
+            fbx(b"esds", 0, &[&[4, 18, 0, 1, 0][..], &no_dsi[..]].concat()),
+            fbx(b"esds", 0, &[3, 40, 0, 1, 0]),
+            fbx(b"esds", 0, &size5),
+            esds(0x40, &[0xF9], false),
+        ] {
+            assert_eq!(codecs_of(&ok_video, from_ref(&kids)), bad);
+            // Read as the source: the same fault, which step 6 then reports as the source's.
+            assert_eq!(codecs_as(&ok_video, &[kids], false), bad);
+        }
+        // The source: its audio only, so an HEVC video track is not read.
+        let hevc = visual(b"hvc1", &[]);
+        let src = codecs_as(&hevc, &[lc], false).unwrap();
+        assert_eq!(src.video, "");
+        assert_eq!(src.audio, ["mp4a.40.2"]);
+        let file =
+            |traks: &[Vec<u8>]| Cursor::new([bx(b"ftyp", b"iso6\0\0\0\0"), moov(traks)].concat());
+        let mut budget = L.max_alloc;
+        assert_eq!(codecs(&mut file(&[]), true, &mut budget, &GO), bad);
+        // Each string is charged.
+        let mut budget = CODEC - 1;
+        let one = [trak(1, b"vide", &ok_video, &[])];
+        let r = codecs(&mut file(&one), true, &mut budget, &GO);
+        assert_eq!(r, Err(Error::LimitExceeded));
+    }
+
+    #[test]
+    fn unreadable_codecs() {
+        // A copy whose `av1C` is renamed: the AV1 `config` check fails, then the codecs step
+        // cannot read the copy.
+        let (src, copy) = pair();
+        let p = copy.windows(4).position(|w| w == b"av1C").unwrap();
+        let mut c = copy;
+        c[p..p + 4].copy_from_slice(b"av1X");
+        let r = run(&src, &c).unwrap();
+        assert_eq!(r.copy_readable, fails(6, 1));
+        assert!(r.av1.is_none() && r.codecs.is_none());
+        assert!(r.to_json().contains(",\"codecs\":null,"));
     }
 
     #[test]
@@ -729,8 +1088,8 @@ mod tests {
         assert_eq!(ftyp(&mut Cursor::new(&empty), &GO), Err(Error::Malformed));
     }
 
-    /// A record with every check passing but the reference checks, and a metadata path whose
-    /// box type holds `"`, `\` and `/`.
+    /// A record with every check passing but the reference checks, a metadata path whose box
+    /// type holds `"`, `\` and `/`, an iTunes `©xyz` item path and two audio tracks.
     fn fixed() -> Record {
         let mut steps = [([0; 4], 0); 6];
         steps[0] = (*b"moov", 0);
@@ -739,6 +1098,18 @@ mod tests {
             track: None,
             steps,
             depth: 2,
+        };
+        let mut steps = [([0; 4], 0); 6];
+        for (s, kind) in steps
+            .iter_mut()
+            .zip([b"moov", b"udta", b"meta", b"ilst", b"\xa9xyz"])
+        {
+            *s = (*kind, 0);
+        }
+        let item = BoxPath {
+            track: None,
+            steps,
+            depth: 5,
         };
         let t = ok(0, 0);
         let a = ok(0, -1);
@@ -784,6 +1155,8 @@ mod tests {
                 sidx: t,
                 dolby: t,
                 unequal: vec![path],
+                items: vec![item],
+                item_count: 4,
             }),
             av1: Some(Av1 {
                 config: a,
@@ -803,6 +1176,10 @@ mod tests {
             }),
             ftyp: ok(0, 5),
             reference: [SKIPPED; 4],
+            codecs: Some(Codecs {
+                video: "av01.0.01M.08".to_string(),
+                audio: vec!["mp4a.40.2".to_string(), "mp4a.40.5".to_string()],
+            }),
             simd: Kernel::ShaNi,
         }
     }
@@ -882,7 +1259,7 @@ mod tests {
         let reference = ["ssimulacra2", "temporal", "source_hash", "decode"]
             .map(|k| format!(",\"reference.{k}\":[false,false,0,0]"))
             .concat();
-        let parts: [&str; 17] = [
+        let parts: [&str; 21] = [
             "{\"v\":1,\"rendition\":\"av1\",",
             "\"params\":{\"short_side_cap\":360,\"full_frame_rate\":false,\"q\":85,\"r\":0},",
             &format!(
@@ -905,10 +1282,26 @@ mod tests {
             &av1,
             ",\"ftyp\":[true,true,0,5]",
             &reference,
-            "},\"metadata_unequal\":[\"moov/61225c2f#1\"],\"simd\":\"sha-ni\"}",
+            "},\"metadata_unequal\":[\"moov/61225c2f#1\"],",
+            "\"metadata_items\":[\"moov/udta/meta/ilst/a978797a#0\"],",
+            "\"metadata_item_count\":4,",
+            "\"codecs\":{\"video\":\"av01.0.01M.08\",\"audio\":[\"mp4a.40.2\",\"mp4a.40.5\"]},",
+            "\"simd\":\"sha-ni\"}",
         ];
         let want = parts.concat();
         assert_eq!(fixed().to_json(), want);
+        // No audio track; no tracks or codecs (an unreadable copy).
+        let mut r = fixed();
+        if let Some(c) = r.codecs.as_mut() {
+            c.audio.clear();
+        }
+        let json = r.to_json();
+        assert!(json.contains(",\"audio\":[]},"), "{json}");
+        r.tracks = None;
+        r.codecs = None;
+        let json = r.to_json();
+        let none = ",\"metadata_items\":[],\"metadata_item_count\":null,\"codecs\":null,";
+        assert!(json.contains(none), "{json}");
         // The other rate classes, a target, no `g_min`, no cap, the other kernels.
         let mut r = fixed();
         r.params.short_side_cap = None;

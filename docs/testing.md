@@ -56,8 +56,8 @@ checks and the track and box checks have them in `src/timing.rs`, `src/tracks.rs
 copies of av1-rs encodes and hand-written AV1 headers, the AV1 Annex A vectors, and the SEI
 and metadata vectors (with `src/sei.rs`: MDCV, CLL, the type table, dropped frames and
 presentation order), listed with every check bit in `docs/av1.md`. The record has them in
-`src/record.rs` (`copy_readable`, the `ftyp` rule, the pass rule and the JSON form), listed in
-`docs/record.md`.
+`src/record.rs` (`copy_readable`, the `ftyp` rule, the codecs strings, the pass rule and the
+JSON form), listed in `docs/record.md`.
 
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
@@ -124,7 +124,12 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   and `iso6` (`[0, 6]`) for the two `_full` copies, whose AAC `roll` group the copy carries as an
   `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality ladder of the
   copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the 10-bit `hdr` and
-  `hdr_boxes`), `lowered` is at most the frame count, and the sizes are the file lengths.
+  `hdr_boxes`), `lowered` is at most the frame count, and the sizes are the file lengths. The
+  video codecs string is `av01.0.LLM.DD` with the copy's declared level (`01`, `00` for `tapt`)
+  and depth (`08`, `10` for `hdr` and `hdr_boxes`); the two `_full` copies have one audio string,
+  `mp4a.40.2` (ffmpeg's AAC encoder writes AAC-LC), the others none. No metadata item path is
+  kept, since the copy's metadata equals the source's, and the copy's item count is 0: the
+  fixtures set no tag (the MOV ones drop all metadata, the MP4 ones are written bit-exact).
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

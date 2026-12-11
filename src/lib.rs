@@ -26,8 +26,8 @@
 //!   flags, declared level, AV1 Annex A limits, byte-rate cap, `btrt` and metadata OBUs of a copy
 //!   against its source (`docs/av1.md`).
 //! - [`check_av1`]: every check above of one AV1 copy against its source, the `ftyp` brands,
-//!   the sizes and SHA-256 of both files, as one [`Record`] with a pass rule and a JSON form
-//!   (`docs/record.md`).
+//!   the copy's RFC 6381 codecs strings, the sizes and SHA-256 of both files, as one [`Record`]
+//!   with a pass rule and a JSON form (`docs/record.md`).
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
