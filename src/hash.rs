@@ -91,7 +91,8 @@ pub(crate) struct Plane<'a> {
 /// read before each row.
 ///
 /// Errors: [`Error::Cancelled`]; [`Error::SizeMismatch`] when a plane's samples do not hold
-/// `height` rows of `width` at `stride`, or 8-bit samples carry a depth above 8.
+// `height` rows of `width` at `stride`, the stride is below the width, or the depth is outside
+/// 8..=16 (8 for 8-bit samples).
 pub(crate) fn check(
     hash: &PictureHash,
     planes: &[Plane<'_>; 3],
@@ -139,7 +140,8 @@ fn rows<'a>(
     cancel: &AtomicBool,
     mut f: impl FnMut(usize, Row<'a>),
 ) -> Result<(), Error> {
-    if matches!(p.samples, Samples::U8(_)) && p.depth > 8 {
+    let max_depth = if matches!(p.samples, Samples::U8(_)) { 8 } else { 16 };
+    if !(8..=max_depth).contains(&p.depth) || p.stride < p.width {
         return Err(Error::SizeMismatch);
     }
     for y in 0..p.height {
@@ -341,8 +343,8 @@ mod tests {
 
     #[test]
     fn every_type_and_depth() {
-        // 300 wide: positions above 255 use the high bits of the checksum mask.
-        let (w, h) = (300, 20);
+        // 300 x 520: positions above 255 use the high bits of the checksum mask in x and y.
+        let (w, h) = (300, 520);
         for depth in [8, 10] {
             let p = picture(w, h, depth);
             for hash_type in 0..3 {
@@ -371,7 +373,6 @@ mod tests {
     fn eight_bit_samples_and_stride() {
         let (w, h) = (40, 8);
         let p = picture(w, h, 8);
-        let pay = payload(&p, w, 8, 0);
         // The same picture as u8 rows inside a wider buffer.
         let padded: Vec<Vec<u8>> = p
             .iter()
@@ -392,7 +393,10 @@ mod tests {
             stride: sizes[c].0 + 5,
             depth: 8,
         });
-        assert!(check(&parse(&pay).unwrap(), &planes, &GO).unwrap());
+        for hash_type in 0..3 {
+            let pay = payload(&p, w, 8, hash_type);
+            assert!(check(&parse(&pay).unwrap(), &planes, &GO).unwrap());
+        }
     }
 
     #[test]
@@ -425,6 +429,14 @@ mod tests {
         let mut wrong = planes(&p, w, h, 10);
         wrong[0].samples = Samples::U8(&bytes);
         assert_eq!(check(&hash, &wrong, &GO), Err(Error::SizeMismatch));
+        let mut narrow = planes(&p, w, h, 10);
+        narrow[1].stride = w / 2 - 1;
+        assert_eq!(check(&hash, &narrow, &GO), Err(Error::SizeMismatch));
+        for depth in [7, 17] {
+            let mut deep = planes(&p, w, h, 10);
+            deep[2].depth = depth;
+            assert_eq!(check(&hash, &deep, &GO), Err(Error::SizeMismatch));
+        }
         let stop = AtomicBool::new(true);
         assert_eq!(
             check(&hash, &planes(&p, w, h, 10), &stop),
