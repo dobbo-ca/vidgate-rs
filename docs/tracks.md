@@ -196,8 +196,8 @@ and compared whole. Each child that differs or is in one file only goes into `it
 `meta` in a `udta` and an `ilst` or `keys` in a `meta`, which are walked the same way, so the
 children of an `ilst` (the items) and of a `keys` (the key entries) are what a path names:
 
-- `udta` and `ilst`: the children start at the payload. A `udta` may end with the 4 zero bytes
-  of a QuickTime terminator.
+- `udta` and `ilst`: the children start at the payload. A `udta` may end with a tail under 8
+  bytes, such as the 4 zero bytes of a QuickTime terminator, as isobmff-rs reads it.
 - `keys`: after its version, flags and `entry_count`; each key entry reads as a box of its
   namespace (`mdta`).
 - `meta`: after a zero FullBox word (ISO, iTunes), else at the payload when the first word is a
@@ -303,5 +303,5 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
   `a96e616d#1`); the `mdta` item of a QuickTime `meta` in `moov` (`moov/meta/ilst/00000001#0`)
   and its key (`moov/meta/keys/mdta#0`); a `meta` of unknown form, kept whole
   (`moov/udta/meta#0`); a `udta` with a QuickTime terminator; the 6-step path of an item in the
-  video `trak` `udta`; the copy's item count in each case; and the budget one byte below what
-  the check needs with an item path.
+  video `trak` `udta`; the copy's item count in each case; the budget one byte below what the
+  check needs with an item path; and the item path charged to the budget of the metadata walk.

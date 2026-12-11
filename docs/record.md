@@ -60,7 +60,7 @@ In this order; the first `Err` ends the call:
 5. `tracks::check`.
 6. `av1::check` with `params`.
 7. The `ftyp` check of the copy.
-8. The codecs strings of the copy.
+8. The codecs strings of the audio tracks of the source, then those of the copy.
 9. The size (a seek to the end) and SHA-256 of the source, then of the copy, each read from its
    start.
 
@@ -101,7 +101,10 @@ A copy whose codecs strings cannot be read (Codecs, below) is a `copy_readable` 
 `[6, 1]`, like any other copy the crate's own reader cannot read: the strings name the copy, the
 pipeline's own output, so a copy that cannot be named is not one the pipeline should have made.
 A copy with no `av01` video track or no `av1C` therefore fails at step 6 even though `av1.config`
-would fail too; the record fails either way.
+would fail too; the record fails either way. The copy's audio entries are the source's bytes
+(`tracks.metadata` compares them), so step 6 first reads the audio strings of the source the
+same way and drops them: an audio entry of the source that cannot be read is an `Err`
+(`Malformed`), not a copy failure.
 
 ## Pass rule
 
@@ -137,11 +140,11 @@ The RFC 6381 `codecs` strings of the copy, read with the crate's own box reader 
 - **Video**, from the first video track: an `av01` entry whose `av1C` (AV1-ISOBMFF 2.3.3) starts
   with 0x81 (marker and version 1) gives `av01.P.LLT.DD`: `P` is `seq_profile`, `LL` is
   `seq_level_idx_0` in two decimal digits, `T` is `M` for `seq_tier_0` 0 and `H` for 1, and `DD`
-  is `08`, `10` (`high_bitdepth`) or `12` (`high_bitdepth` and `twelve_bit`). The `av1C` is the
-  first child after the 78 bytes of the visual sample entry fields. Another video track is not
-  read.
+  is `08`, `10` (`high_bitdepth`) or `12` (`high_bitdepth` and `twelve_bit`, profile 2 only, as
+  AV1 5.5.2). The `av1C` is the first `av1C` child after the 78 bytes of the visual sample entry
+  fields, and is at least its 4 fixed bytes. Another video track is not read.
 - **Audio**, one string per audio track, in track order: an `mp4a` entry (version 0, the only
-  form the writer copies) whose `esds` is the first child after its 28 bytes of fields. The
+  form the writer copies) whose `esds` is the first `esds` child after its 28 bytes of fields. The
   `esds` holds an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; its optional
   `dependsOn_ES_ID`, URL and `OCR_ES_Id` skipped), then a `DecoderConfigDescriptor` (tag 4,
   7.2.6.6) whose `objectTypeIndication` is the second element in two hex digits. For MPEG-4
@@ -151,10 +154,11 @@ The RFC 6381 `codecs` strings of the copy, read with the crate's own box reader 
   case hex, as `mp4a.6B`). Each descriptor size is 1 to 4 bytes of 7 bits, the high bit set on
   all but the last.
 
-Any other case is `Malformed` and so a `copy_readable` failure `[6, 1]`: no video track, a video
-entry other than `av01`, no `av1C` or another first byte, an audio entry other than `mp4a`, no
-`esds`, a descriptor with another tag, a size past its parent or of more than 4 bytes, an MPEG-4
-audio `esds` without `DecoderSpecificInfo`, or an escaped object type without its second byte.
+Any other case is `Malformed`, and so a `copy_readable` failure `[6, 1]` in the copy or an `Err`
+in the source's audio: no video track, a video entry other than `av01`, no `av1C`, one under 4
+bytes or with another first byte, an audio entry other than `mp4a`, no `esds`, a descriptor with
+another tag, a size past its parent or of more than 4 bytes, an MPEG-4 audio `esds` without
+`DecoderSpecificInfo`, or an escaped object type without its second byte.
 The strings hold only letters, digits and `.`. Each is charged 16 bytes.
 
 ## JSON
@@ -216,12 +220,13 @@ Unit tests in `src/record.rs`, on the 64x48 source and 32x24 copy of `src/av1.rs
   `q_idx` `{45, 45, 0}`, `ftyp` `[0, 5]`, the reference checks do not run, `pass()` is false,
   the sizes and hashes are those of the bytes, `simd` is `sha256::kernel`, and the codecs
   string of the `enc_with` `av1C` is `av01.0.00M.08`, with no audio.
-- Codecs: `av01.1.13H.12`, `av01.0.08M.10` and `twelve_bit` without `high_bitdepth`
-  (`av01.0.31M.08`); `esds` boxes of AAC-LC with 1-byte and 4-byte descriptor sizes
-  (`mp4a.40.2`), an escaped object type 31 (`mp4a.40.42`), object type 0x6B (`mp4a.6B`) and an
-  `ES_Descriptor` with all three optional fields; each `Malformed` case above, and a string
-  past the budget (`LimitExceeded`). A copy whose `av1C` is renamed fails `copy_readable`
-  `[6, 1]` with `codecs` `null`.
+- Codecs: `av01.2.13H.12`, `av01.0.08M.10`, `twelve_bit` without `high_bitdepth`
+  (`av01.0.31M.08`) and outside profile 2 (`av01.1.13H.10`); `esds` boxes of AAC-LC with 1-byte
+  and 4-byte descriptor sizes (`mp4a.40.2`), an escaped object type 31 (`mp4a.40.42`), object
+  type 0x6B (`mp4a.6B`) and an `ES_Descriptor` with all three optional fields; each `Malformed`
+  case above, each audio one read as the source too; the source read for its audio only, past
+  an `hvc1` video track; and a string past the budget (`LimitExceeded`). A copy whose `av1C` is
+  renamed fails `copy_readable` `[6, 1]` with `codecs` `null`.
 - `copy_readable`: a copy with a box smaller than its header (`[1, 1]`) and a copy without
   `moov` (`[1, 2]`), with every other copy check `ran: false` and the JSON `rate` and `q_idx`
   `null`; the class of each error, `Malformed` and `Container` raised on the source (an `Err`),

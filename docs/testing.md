@@ -57,8 +57,7 @@ copies of av1-rs encodes and hand-written AV1 headers, the AV1 Annex A vectors, 
 and metadata vectors (with `src/sei.rs`: MDCV, CLL, the type table, dropped frames and
 presentation order), listed with every check bit in `docs/av1.md`. The record has them in
 `src/record.rs` (`copy_readable`, the `ftyp` rule, the codecs strings, the pass rule and the
-JSON form), listed in
-`docs/record.md`.
+JSON form), listed in `docs/record.md`.
 
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in

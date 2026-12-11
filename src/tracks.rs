@@ -1733,8 +1733,8 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
 /// its version, flags and `entry_count`, a `meta` after a zero FullBox word or else at its
 /// payload (the QuickTime form; isobmff-rs's `MetaForm` rule). `None` for any other type, a
 /// `meta` whose first word is 1 to 7 or whose payload is under 4 bytes, and children that do not
-/// tile the rest of the box (a `meta` of unknown form included), but for a `udta` the 4 zero
-/// bytes of a QuickTime terminator after its children.
+/// tile the rest of the box (a `meta` of unknown form included), but for a `udta` a tail under 8
+/// bytes after its children, such as a QuickTime terminator (isobmff-rs's `lenient_tail`).
 fn item_kids<R: Read + Seek>(
     r: &mut R,
     h: &Header,
@@ -1766,9 +1766,8 @@ fn item_kids<R: Read + Seek>(
         match c.next(r, cancel) {
             Ok(Some(k)) => at = k.end,
             Ok(None) => return Ok(Some(within(h.end))),
-            Err(Error::Malformed) if h.kind == *b"udta" && h.end.checked_sub(at) == Some(4) => {
-                let zero = boxes::bytes::<_, 4>(r, at, h.end)? == [0; 4];
-                return Ok(zero.then(|| within(at)));
+            Err(Error::Malformed) if h.kind == *b"udta" && h.end.saturating_sub(at) < 8 => {
+                return Ok(Some(within(at)));
             }
             Err(Error::Malformed) => return Ok(None),
             Err(e) => return Err(e),
@@ -3003,6 +3002,40 @@ mod tests {
         }
         assert_eq!(at(hi).unwrap().items.len(), 1);
         assert_eq!(at(lo), Err(Error::LimitExceeded));
+        // The metadata walk alone, from a fixed budget: a `udta` that differs only in its tail
+        // walks the same boxes as one whose `meta` differs, less the item path, which keeps the
+        // 4 paths of a first push.
+        let udta = |v: &[u8], tail: &[u8]| {
+            let meta = fbx(b"meta", 1, &bx(b"ilst", &item(b"\xa9nam", v)));
+            moov(&[bx(b"udta", &cat(&[&meta[..], tail]))])
+        };
+        let left = |src: &[u8], copy: &[u8]| {
+            let len = |b: &[u8]| u64::try_from(b.len()).unwrap();
+            let files = (Children::file(len(src)), Children::file(len(copy)));
+            let (s, c) = (
+                RefCell::new(Cursor::new(src)),
+                RefCell::new(Cursor::new(copy)),
+            );
+            let mut m = Meta {
+                src: Shared(&s),
+                copy: Shared(&c),
+                cancel: &GO,
+                video: 1,
+                budget: L.max_alloc,
+                compared: 0,
+                unequal: Vec::new(),
+                items: Vec::new(),
+            };
+            m.level(Level::File, files, BoxPath::ROOT, false).unwrap();
+            (paths(&m.unequal), paths(&m.items), m.budget)
+        };
+        let (u, i, one) = left(&udta(b"a", &[]), &udta(b"b", &[]));
+        assert_eq!(u, ["moov/udta#0"]);
+        assert_eq!(i, ["moov/udta/meta#0"]);
+        let (u, i, none) = left(&udta(b"a", &[0; 4]), &udta(b"a", &[]));
+        assert_eq!(u, ["moov/udta#0"]);
+        assert!(i.is_empty());
+        assert_eq!(one + 4 * size_of::<BoxPath>(), none);
     }
 
     #[test]

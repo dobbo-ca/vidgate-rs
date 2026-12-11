@@ -407,19 +407,24 @@ fn copy_steps<S: Read + Seek, C: Read + Seek>(
     rec.ftyp = ftyp(c, cancel)?;
     boxes::check(cancel)?;
     *step = 6;
-    let mut budget = left.max_alloc;
-    rec.codecs = Some(codecs(c, &mut budget, cancel)?);
+    // The copy's audio entries are the source's bytes (`tracks.metadata`), so the source's are
+    // read first, and a fault in them is the source's; their strings are dropped.
+    let (mut spare, mut budget) = (left.max_alloc, left.max_alloc);
+    codecs(s, false, &mut spare, cancel)?;
+    rec.codecs = Some(codecs(c, true, &mut budget, cancel)?);
     Ok(())
 }
 
 /// The codecs strings of a copy (`docs/record.md`, Codecs), read with the crate's own box reader
 /// from the `av1C` of the first video track and the `esds` of each audio track, each string
-/// charged to `budget`. [`Error::Malformed`] when a string cannot be read: no video track, a
-/// video entry other than `av01` or one without an `av1C` that starts with 0x81, an audio entry
-/// other than `mp4a`, or one without an `esds` of the descriptors below; or a missing `mdia`,
-/// `hdlr`, `minf`, `stbl` or `stsd` in a video or audio track.
+/// charged to `budget`; with `copy` false, those of the audio tracks only, `video` left empty.
+/// [`Error::Malformed`] when a string cannot be read: no video track, a video entry other than
+/// `av01` or one without an `av1C` that starts with 0x81, an audio entry other than `mp4a`, or
+/// one without an `esds` of the descriptors below; or a missing `mdia`, `hdlr`, `minf`, `stbl`
+/// or `stsd` in a video or audio track.
 fn codecs<R: Read + Seek>(
     r: &mut R,
+    copy: bool,
     budget: &mut usize,
     cancel: &AtomicBool,
 ) -> Result<Codecs, Error> {
@@ -439,7 +444,7 @@ fn codecs<R: Read + Seek>(
             let hdlr = within(r, &mdia, b"hdlr", cancel)?;
             // Version and flags, `pre_defined`, then `handler_type`.
             let handler = boxes::bytes::<_, 4>(r, hdlr.body.saturating_add(8), hdlr.end)?;
-            if (handler != *b"vide" || video.is_some()) && handler != *b"soun" {
+            if (handler != *b"vide" || video.is_some() || !copy) && handler != *b"soun" {
                 continue;
             }
             let minf = within(r, &mdia, b"minf", cancel)?;
@@ -453,17 +458,18 @@ fn codecs<R: Read + Seek>(
                     let c = within(r, &skip(&e, 78), b"av1C", cancel)?;
                     // `marker` and `version`; `seq_profile` and `seq_level_idx_0`; `seq_tier_0`,
                     // `high_bitdepth`, `twelve_bit` and the chroma fields.
-                    let [marker, p, f] = boxes::bytes::<_, 3>(r, c.body, c.end)?;
+                    let [marker, p, f, _] = boxes::bytes::<_, 4>(r, c.body, c.end)?;
                     if marker != 0x81 {
                         return Err(Error::Malformed);
                     }
                     let tier = if f & 0x80 == 0 { 'M' } else { 'H' };
-                    let depth = match (f & 0x40 != 0, f & 0x20 != 0) {
+                    let (profile, level) = (p >> 5, p & 0x1F);
+                    // `twelve_bit` counts in profile 2 only (AV1 5.5.2, `color_config`).
+                    let depth = match (f & 0x40 != 0, f & 0x20 != 0 && profile == 2) {
                         (false, _) => 8,
                         (true, false) => 10,
                         (true, true) => 12,
                     };
-                    let (profile, level) = (p >> 5, p & 0x1F);
                     video = Some(text(
                         format_args!("av01.{profile}.{level:02}{tier}.{depth:02}"),
                         budget,
@@ -479,10 +485,12 @@ fn codecs<R: Read + Seek>(
             }
         }
     }
-    Ok(Codecs {
-        video: video.ok_or(Error::Malformed)?,
-        audio,
-    })
+    let video = match video {
+        Some(v) => v,
+        None if !copy => String::new(),
+        None => return Err(Error::Malformed),
+    };
+    Ok(Codecs { video, audio })
 }
 
 /// The first child of `h` of type `kind`; [`Error::Malformed`] when there is none.
@@ -810,6 +818,11 @@ mod tests {
     /// The codecs strings of a file with the video `entry` and an `mp4a` entry of each of
     /// `audio`, the children after the 28 bytes of an audio sample entry.
     fn codecs_of(entry: &[u8], audio: &[Vec<u8>]) -> Result<Codecs, Error> {
+        codecs_as(entry, audio, true)
+    }
+
+    /// [`codecs_of`], read as the copy or, with `copy` false, as the source.
+    fn codecs_as(entry: &[u8], audio: &[Vec<u8>], copy: bool) -> Result<Codecs, Error> {
         let mut traks = vec![trak(1, b"vide", entry, &[])];
         for (id, kids) in (2..).zip(audio) {
             let mut body = vec![0u8; 28];
@@ -819,7 +832,7 @@ mod tests {
         }
         let f = [bx(b"ftyp", b"iso6\0\0\0\0"), moov(&traks)].concat();
         let mut budget = L.max_alloc;
-        codecs(&mut Cursor::new(f), &mut budget, &GO)
+        codecs(&mut Cursor::new(f), copy, &mut budget, &GO)
     }
 
     fn av01(av1c: &[u8]) -> Vec<u8> {
@@ -829,18 +842,23 @@ mod tests {
     #[test]
     fn codecs_strings() {
         let lc = esds(0x40, &[0x11, 0x90], false);
-        // Profile 1, level 13, tier 1, 12 bits; AAC-LC (2) with 1-byte and 4-byte sizes, an
+        // Profile 2, level 13, tier 1, 12 bits; AAC-LC (2) with 1-byte and 4-byte sizes, an
         // escaped type (31: 32 + 10, USAC), and an object type other than MPEG-4 audio.
         let usac = esds(0x40, &[0xF9, 0x40], true);
         let mp3 = esds(0x6B, &[], false);
         let c = codecs_of(
-            &av01(&[0x81, 0x2D, 0xE0, 0]),
-            &[lc, esds(0x40, &[0x11, 0x90], true), usac, mp3],
+            &av01(&[0x81, 0x4D, 0xE0, 0]),
+            &[lc.clone(), esds(0x40, &[0x11, 0x90], true), usac, mp3],
         )
         .unwrap();
-        assert_eq!(c.video, "av01.1.13H.12");
+        assert_eq!(c.video, "av01.2.13H.12");
         assert_eq!(c.audio, ["mp4a.40.2", "mp4a.40.2", "mp4a.40.42", "mp4a.6B"]);
         let video = |av1c: &[u8]| codecs_of(&av01(av1c), &[]);
+        // `twelve_bit` outside profile 2.
+        assert_eq!(
+            video(&[0x81, 0x2D, 0xE0, 0]).unwrap().video,
+            "av01.1.13H.10"
+        );
         assert_eq!(
             video(&[0x81, 0x08, 0x40, 0]).unwrap().video,
             "av01.0.08M.10"
@@ -866,7 +884,7 @@ mod tests {
         let bad = Err(Error::Malformed);
         assert_eq!(codecs_of(&visual(b"av01", &[]), &[]), bad);
         assert_eq!(video(&[0x01, 0, 0, 0]), bad);
-        assert_eq!(video(&[0x81, 0]), bad);
+        assert_eq!(video(&[0x81, 0, 0]), bad);
         let ok_video = av01(&[0x81, 0, 0, 0]);
         let no_dsi = [&[4, 13, 0x40][..], &[0; 12]].concat();
         let size5 = [3, 0x80, 0x80, 0x80, 0x80, 0];
@@ -878,16 +896,23 @@ mod tests {
             fbx(b"esds", 0, &size5),
             esds(0x40, &[0xF9], false),
         ] {
-            assert_eq!(codecs_of(&ok_video, &[kids]), bad);
+            assert_eq!(codecs_of(&ok_video, from_ref(&kids)), bad);
+            // Read as the source: the same fault, which step 6 then reports as the source's.
+            assert_eq!(codecs_as(&ok_video, &[kids], false), bad);
         }
+        // The source: its audio only, so an HEVC video track is not read.
+        let hevc = visual(b"hvc1", &[]);
+        let src = codecs_as(&hevc, &[lc], false).unwrap();
+        assert_eq!(src.video, "");
+        assert_eq!(src.audio, ["mp4a.40.2"]);
         let file =
             |traks: &[Vec<u8>]| Cursor::new([bx(b"ftyp", b"iso6\0\0\0\0"), moov(traks)].concat());
         let mut budget = L.max_alloc;
-        assert_eq!(codecs(&mut file(&[]), &mut budget, &GO), bad);
+        assert_eq!(codecs(&mut file(&[]), true, &mut budget, &GO), bad);
         // Each string is charged.
         let mut budget = CODEC - 1;
         let one = [trak(1, b"vide", &ok_video, &[])];
-        let r = codecs(&mut file(&one), &mut budget, &GO);
+        let r = codecs(&mut file(&one), true, &mut budget, &GO);
         assert_eq!(r, Err(Error::LimitExceeded));
     }
 
