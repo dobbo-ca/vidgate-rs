@@ -450,12 +450,10 @@ impl Scan {
     /// `mdcv` and `clli` payloads.
     pub(crate) fn held(&self) -> usize {
         let hdr_bytes = self.hdr.iter().flatten().map(Vec::capacity).sum::<usize>();
-        self.sps
-            .iter()
-            .flatten()
-            .fold(cost(&self.pending).saturating_add(hdr_bytes), |a, (v, _)| {
-                a.saturating_add(v.capacity())
-            })
+        self.sps.iter().flatten().fold(
+            cost(&self.pending).saturating_add(hdr_bytes),
+            |a, (v, _)| a.saturating_add(v.capacity()),
+        )
     }
 
     /// Keeps the SPS (`kind` 33) or PPS (34) NAL unit `nal` under its id; an id that does not

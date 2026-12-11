@@ -193,8 +193,13 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let opt_in = params.full_frame_rate;
     let mut budget = limits.max_alloc;
     let src_movie = movie(&mut source, &mut budget, cancel)?;
-    let (src, scan) =
-        source_checks(&mut source, &src_movie, params.short_side_cap, budget, cancel)?;
+    let (src, scan) = source_checks(
+        &mut source,
+        &src_movie,
+        params.short_side_cap,
+        budget,
+        cancel,
+    )?;
     rate::charge::<u8>(scan.held(), &mut budget)?;
     let video = src_movie
         .tracks
@@ -517,7 +522,10 @@ fn source_checks<R: Read + Seek>(
     }
     let vui = info.vui.ok_or(COLOUR)?;
     let allowed = matches!(vui.colour_primaries, 1 | 2 | 5 | 6 | 9)
-        && matches!(vui.transfer_characteristics, 1 | 2 | 6 | 13 | 14 | 15 | 16 | 18)
+        && matches!(
+            vui.transfer_characteristics,
+            1 | 2 | 6 | 13 | 14 | 15 | 16 | 18
+        )
         && matches!(vui.matrix_coeffs, 1 | 2 | 5 | 6 | 9);
     if !allowed {
         return Err(COLOUR);
@@ -2694,7 +2702,12 @@ pub(crate) mod tests {
         // No presence rule: boxes without messages, and a box without its message.
         let r = run(&[], equal, &three, 20);
         assert_eq!(r, pass);
-        let r = run(&[(144, &[1, 2, 3, 4][..])], [Some(&m[..]), None], &three, 20);
+        let r = run(
+            &[(144, &[1, 2, 3, 4][..])],
+            [Some(&m[..]), None],
+            &three,
+            20,
+        );
         assert_eq!(r, pass);
         // A 23-byte MDCV message is `Malformed`, whatever the box.
         let r = run(&[(137, &m[..23])], [Some(&m[..]), None], &three, 20);
