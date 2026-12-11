@@ -3,5 +3,13 @@
 version = 4
 
 [[package]]
+name = "isobmff"
+version = "0.1.0"
+source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=4da7b292b6e3879706e98449e86b685f4edd97e8#4da7b292b6e3879706e98449e86b685f4edd97e8"
+
+[[package]]
 name = "vidgate"
 version = "0.1.0"
+dependencies = [
+ "isobmff",
+]

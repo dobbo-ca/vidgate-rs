@@ -1,6 +1,8 @@
 # vidgate-rs
 
-A quality gate for video copies, in pure Rust: std only, no dependencies, no `unsafe`.
+A quality gate for video copies, in pure Rust, with one dependency, isobmff-rs (the container
+parser it checks against, pinned by git rev). `unsafe` appears only in the SHA-256 kernel modules
+(`src/sha256.rs`), and each region is listed in `docs/safety.md`.
 
 Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjxl v0.11.2.
 
@@ -17,6 +19,15 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
 - `level::check`, `level::cpb` and `level::au_size` check a declared HEVC or AV1 level, the HEVC
   CPB and the H.265 A.4.2 access-unit sizes, from the H.265 and AV1 level tables
   (`docs/level.md`).
+- `census::census` reads each track's sample count and sample bytes with the crate's own box
+  reader and with the isobmff-rs sample walk and requires them equal; `entry::source` walks each
+  source video sample entry with the own reader, runs the sample-entry allow-list on it and
+  requires its child list to equal isobmff-rs `children()` (`docs/census.md`). CI runs both over
+  the fixtures of vidcopy-rs's recipe, fetched at a pinned commit (`docs/testing.md`).
+- `sha256::hash` is streaming SHA-256 (FIPS 180-4) of a reader, ported from Go `crypto/sha256`
+  with its x86_64 SHA-NI and aarch64 SHA2 kernels, picked at run time (`VIDGATE_SIMD=scalar`
+  forces the scalar kernel); `sha256::kernel` names the kernel in use. It takes `&Limits` and a
+  cancel flag, which it checks before every read.
 
 ## API
 

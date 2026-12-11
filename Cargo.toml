@@ -8,3 +8,17 @@ description = "A quality gate for video copies, in pure Rust: SSIMULACRA2 ported
 publish = false
 
 [dependencies]
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "4da7b292b6e3879706e98449e86b685f4edd97e8" }
+
+[features]
+# The fixture tests (tests/census.rs, tests/entry.rs) need the files that the fixtures stage of
+# .github/ci/Dockerfile makes, so a plain `cargo test` skips them.
+fixtures = []
+
+[[test]]
+name = "census"
+required-features = ["fixtures"]
+
+[[test]]
+name = "entry"
+required-features = ["fixtures"]
