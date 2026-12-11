@@ -570,11 +570,23 @@ mod tests {
         );
         let lower = below(codec, level).expect("a lower level");
         assert_eq!(
-            check(codec, lower, w, h, &t, &L),
-            Ok(Some(fail)),
+            table_limit(codec, lower, w, h, &t),
+            Some(fail),
             "{codec:?} {lower}"
         );
-        let want = if level > bounds(codec).0 {
+        // `check` reports a level above the ceiling before any table limit.
+        let above = |l: u8| l > bounds(codec).0;
+        let want_lower = if above(lower) {
+            Limit::AboveHighestAllowed
+        } else {
+            fail
+        };
+        assert_eq!(
+            check(codec, lower, w, h, &t, &L),
+            Ok(Some(want_lower)),
+            "{codec:?} {lower}"
+        );
+        let want = if above(level) {
             Some(Limit::AboveHighestAllowed)
         } else {
             None
