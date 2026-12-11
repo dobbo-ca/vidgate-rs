@@ -30,7 +30,7 @@ vidgate::timing::check(source: impl Read + Seek, copy: impl Read + Seek, opt_in:
 
 `opt_in` is the full-frame-rate opt-in. A problem in the source is an `Err`; a problem in the
 copy is a failed `Check`, never an `Err` (except a copy that cannot be read at all:
-`Container`, `Malformed`, `Io`, or that passes the limits or is cancelled: `LimitExceeded`,
+`Container`, `Malformed`, `Io`, or that goes past the limits or is cancelled: `LimitExceeded`,
 `Cancelled`). A copy without a video track fails `frame_count` with
 `summary = [K, 0]`, and the other three checks do not run (`ran: false`).
 

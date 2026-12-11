@@ -12,7 +12,7 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
   natively on arm64 (the aarch64 SHA2 kernel), then again with `VIDGATE_SIMD=scalar`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
-  tests over both (Fixtures and Copies, below).
+  tests over both and the timing checks over each copy (Fixtures and Copies, below).
 
 The one dependency, isobmff-rs, is fetched by `cargo fetch --locked` in its own image layer; every
 cargo step of the crate after it runs offline. The crate root denies `unsafe_code`,

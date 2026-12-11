@@ -112,7 +112,8 @@ RUN --mount=type=cache,id=vidgate-copies-target,sharing=locked,target=/vidcopy/t
     find src tests -type f -exec touch {} + \
     && cargo test --release --locked --offline --features fixtures --test pipeline
 
-# The sample census and the sample-entry walk over every fixture and every copy (tests/census.rs,
+# The sample census and the sample-entry walk over every fixture and every copy, and the timing
+# checks of every copy against its source (tests/census.rs,
 # tests/entry.rs, tests/copies.rs).
 FROM src AS fixture-tests
 COPY --from=fixtures /fixtures /fixtures
