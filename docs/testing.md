@@ -12,7 +12,7 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
   natively on arm64 (the aarch64 SHA2 kernel), then again with `VIDGATE_SIMD=scalar`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
-  tests over both and the timing checks over each copy (Fixtures and Copies, below).
+  tests over both and the timing and track checks over each copy (Fixtures and Copies, below).
 
 The one dependency, isobmff-rs, is fetched by `cargo fetch --locked` in its own image layer; every
 cargo step of the crate after it runs offline. The crate root denies `unsafe_code`,
@@ -48,7 +48,10 @@ In `src/ssimulacra2.rs`:
 Symmetry is not asserted: SSIMULACRA2 is not symmetric.
 
 The box reader, the sample census and the sample-entry walk have byte-builder unit tests in
-`src/boxes.rs`, `src/census.rs` and `src/entry.rs`, listed in `docs/census.md`.
+`src/boxes.rs`, `src/census.rs` and `src/entry.rs`, listed in `docs/census.md`. The timing
+checks and the track and box checks have them in `src/timing.rs`, `src/tracks.rs` and
+`src/dolby.rs`, each with a copy written by isobmff-rs's `MovieWriter`, listed in
+`docs/timing.md` and `docs/tracks.md`.
 
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
@@ -58,13 +61,13 @@ reader (cancel and a failed read), and the kernel parity and dispatch tests list
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`1b3366b403ad92b84d4cae414c555426ff47f69d` (a file fetch, not a Cargo dependency). The `fixtures`
+`4e21ecf9e4a7e1d63e7c4391416cfc187bf43329` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, the pins of vidcopy-rs's own fixture
 stage), and the script checks every file against `SHA256SUMS`, so a different file fails the job.
 The fixtures are small synthetic HEVC movies from ffmpeg's `testsrc2`: MOV files of video only,
-with PCM audio and with two video tracks, MP4 files with AAC audio and `udta`/`meta`, an HLG file
-and a file with a `tapt`.
+with PCM audio and with two video tracks, MP4 files with AAC audio and `udta`/`meta`, an HLG file,
+a file with a `tapt` and an HLG file with `mdcv` and `clli` boxes.
 
 The `fixture-tests` stage puts them in `/fixtures` (`VIDGATE_FIXTURES`) and runs the two tests,
 which need the `fixtures` feature, so a plain `cargo test` skips them:
@@ -78,24 +81,32 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `1b3366b403ad92b84d4cae414c555426ff47f69d` (the same commit as the fixture recipe) and
+commit `4e21ecf9e4a7e1d63e7c4391416cfc187bf43329` (the same commit as the fixture recipe) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
 
 The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and runs
-`tests/copies.rs` over the five copies (`m4`, `m4a`, `hdr`, `m4_full`, `m4a_full`, each
-`<stem>.av1.mp4`):
+`tests/copies.rs` over the seven copies (`m4`, `m4a`, `hdr`, `m4_full`, `m4a_full`, `tapt`,
+`hdr_boxes`, each `<stem>.av1.mp4`; the `tapt` copy is scaled to a short side of 180):
 
 - the census of every copy passes, and the video track (the first track) has the kept frame
-  count (60, 60, 30, 120 and 60) with a non-zero byte total;
+  count (60, 60, 30, 120, 60, 3 and 3) with a non-zero byte total;
 - every copy has one video sample entry, `av01` with an `av1C`, and it passes the sample-entry
   walk;
 - `timing::check` of each copy against its source fixture (`m4.mov`, `m4a.mov`, `hdr.mov`,
-  `m4_full.mp4`, `m4a_full.mp4`) without the full-frame-rate opt-in, as vidcopy-rs made them:
-  `frame_count`, `pts`, `edit_list` and `av_offset` all run and pass, `frame_count` is
-  `[K, K]` with K the kept frame count above, and `av_offset` compares the video track plus the
-  AAC track of the two `_full` fixtures.
+  `m4_full.mp4`, `m4a_full.mp4`, `tapt.mov`, `hdr_boxes.mov`) without the full-frame-rate
+  opt-in, as vidcopy-rs made them: `frame_count`, `pts`, `edit_list` and `av_offset` all run and
+  pass, `frame_count` is `[K, K]` with K the kept frame count above, and `av_offset` compares the
+  video track plus the AAC track of the two `_full` fixtures;
+- `tracks::check` of each copy against its source fixture: every check runs and passes,
+  `metadata` included (the QuickTime data handler in the `minf` of the MOV sources is left out
+  of a copy, `docs/tracks.md`), `aperture` on the scaled `tapt` copy, and `entry` on the
+  `mdcv`/`clli` boxes of the `hdr_boxes` copy. The `sidx` summaries are `[1, 0]`, `[1, 0]`,
+  `[1, 0]`, `[2, 0]`, `[1, 0]`, `[1, 0]` and `[1, 0]` (references), the `rotation` summaries
+  `[1, 0]`, `[1, 0]`, `[1, 0]`, `[2, 0]`, `[2, 0]`, `[1, 0]` and `[1, 0]` (tracks compared), and
+  the `dolby` summaries `[60, 0]`, `[60, 0]`, `[30, 0]`, `[120, 0]`, `[60, 0]`, `[3, 0]` and
+  `[3, 0]` (samples scanned).
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

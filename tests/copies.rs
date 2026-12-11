@@ -1,8 +1,8 @@
-//! The sample census, the sample-entry walk and the timing checks over real copies
-//! (`docs/testing.md`, Copies): fragmented AV1 copies made by vidcopy-rs's pipeline tests at a
-//! pinned commit, so the census reads `trun` boxes from real files. `VIDGATE_COPIES` is the
-//! directory that the `copies` stage of `.github/ci/Dockerfile` fills; the timing checks also
-//! read the source fixtures from `VIDGATE_FIXTURES`.
+//! The sample census, the sample-entry walk, the timing checks and the track and box checks over
+//! real copies (`docs/testing.md`, Copies): fragmented AV1 copies made by vidcopy-rs's pipeline
+//! tests at a pinned commit, so the census reads `trun` boxes from real files. `VIDGATE_COPIES`
+//! is the directory that the `copies` stage of `.github/ci/Dockerfile` fills; the timing and
+//! track checks also read the source fixtures from `VIDGATE_FIXTURES`.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -12,22 +12,26 @@ use std::sync::atomic::AtomicBool;
 use vidgate::Limits;
 
 /// Every copy, with its video sample count (the kept frames).
-const COPIES: [(&str, u64); 5] = [
+const COPIES: [(&str, u64); 7] = [
     ("m4.av1.mp4", 60),
     ("m4a.av1.mp4", 60),
     ("hdr.av1.mp4", 30),
     ("m4_full.av1.mp4", 120),
     ("m4a_full.av1.mp4", 60),
+    ("tapt.av1.mp4", 3),
+    ("hdr_boxes.av1.mp4", 3),
 ];
 
 /// The source fixture of each copy, in the order of `COPIES`, and whether it has an audio track
 /// (the `_full` fixtures carry AAC).
-const SOURCES: [(&str, bool); 5] = [
+const SOURCES: [(&str, bool); 7] = [
     ("m4.mov", false),
     ("m4a.mov", false),
     ("hdr.mov", false),
     ("m4_full.mp4", true),
     ("m4a_full.mp4", true),
+    ("tapt.mov", false),
+    ("hdr_boxes.mov", false),
 ];
 
 const LIMITS: Limits = Limits {
@@ -92,5 +96,34 @@ fn timing_passes_on_every_copy() {
         assert_eq!(t.frame_count.summary, [k, k], "{name}");
         // The video track, and the audio track when the source has one.
         assert_eq!(t.av_offset.summary, [1 + i64::from(audio), 0], "{name}");
+    }
+}
+
+/// Every track and box check runs and passes, `metadata` included: the QuickTime `minf` `hdlr`
+/// of the MOV sources is a data handler, which a copy leaves out.
+#[test]
+fn tracks_pass_on_every_copy() {
+    let cancel = AtomicBool::new(false);
+    // The `sidx`, `rotation` and `dolby` summaries of each copy.
+    let want: [[[i64; 2]; 3]; 7] = [
+        [[1, 0], [1, 0], [60, 0]],
+        [[1, 0], [1, 0], [60, 0]],
+        [[1, 0], [1, 0], [30, 0]],
+        [[2, 0], [2, 0], [120, 0]],
+        [[1, 0], [2, 0], [60, 0]],
+        [[1, 0], [1, 0], [3, 0]],
+        [[1, 0], [1, 0], [3, 0]],
+    ];
+    for (((source, _), (name, _)), summaries) in SOURCES.into_iter().zip(COPIES).zip(want) {
+        let t = vidgate::tracks::check(fixture(source), open(name), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for c in [
+            t.tracks, t.samples, t.headers, t.rotation, t.colour, t.entry, t.aperture, t.metadata,
+            t.sidx, t.dolby,
+        ] {
+            assert!(c.ran && c.pass, "{name}: {t:?}");
+        }
+        let got = [t.sidx.summary, t.rotation.summary, t.dolby.summary];
+        assert_eq!(got, summaries, "{name}");
     }
 }

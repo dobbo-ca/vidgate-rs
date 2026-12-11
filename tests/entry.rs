@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use vidgate::Limits;
 
-const FIXTURES: [&str; 11] = [
+const FIXTURES: [&str; 12] = [
     "m4.mov",
     "m4a.mov",
     "hdr.mov",
@@ -22,6 +22,7 @@ const FIXTURES: [&str; 11] = [
     "m4a_full.mp4",
     "m4_8s.mov",
     "tapt.mov",
+    "hdr_boxes.mov",
 ];
 
 fn open(name: &str) -> BufReader<File> {

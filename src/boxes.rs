@@ -4,10 +4,15 @@
 //! census and the sample-entry walk compare what it reads with what isobmff-rs reads from the
 //! same bytes. It reads headers and table fields where they are and keeps nothing but a 4 KiB
 //! stack buffer. The timing check reads two facts with it that isobmff-rs does not give: the
-//! `tkhd` duration and the `trun` flag 0x800.
+//! `tkhd` duration and the `trun` flag 0x800. The track checks read the `tkhd`, `mdhd` and
+//! `mvhd` fields (8.3.2, 8.4.2, 8.2.2), `mehd` (8.8.2), `sidx` (8.16.3) and `sbgp` (8.9.2) with
+//! it, and compare byte ranges of two files 4 KiB at a time.
 
+use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use isobmff::Extent;
 
 use crate::Error;
 
@@ -15,6 +20,8 @@ use crate::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Header {
     pub(crate) kind: [u8; 4],
+    /// The first byte of the box.
+    pub(crate) start: u64,
     /// The first byte after the header.
     pub(crate) body: u64,
     /// The byte after the box.
@@ -88,6 +95,7 @@ pub(crate) fn header<R: Read + Seek>(r: &mut R, pos: u64, end: u64) -> Result<He
         .ok_or(Error::Malformed)?;
     Ok(Header {
         kind: [k0, k1, k2, k3],
+        start: pos,
         body: pos.saturating_add(head),
         end,
     })
@@ -197,6 +205,7 @@ pub(crate) fn tkhd_duration<R: Read + Seek>(
 ) -> Result<u64, Error> {
     let h = Header {
         kind: *b"tkhd",
+        start: payload.offset,
         body: payload.offset,
         end: payload.end().ok_or(Error::Malformed)?,
     };
@@ -344,6 +353,240 @@ pub(crate) fn trun<R: Read + Seek>(
     Ok((n, size.checked_mul(n).ok_or(Error::Malformed)?))
 }
 
+/// The fields of a `tkhd`, `mdhd` or `mvhd` payload (version and flags first), version 0 or 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Times {
+    /// The 24 flag bits.
+    pub(crate) flags: u32,
+    pub(crate) created: u64,
+    pub(crate) modified: u64,
+    /// The bytes between the modification time and the duration.
+    pub(crate) mid: Extent,
+    pub(crate) duration: u64,
+    /// The bytes after the duration, to the end of the payload.
+    pub(crate) tail: Extent,
+}
+
+/// The [`Times`] of the payload `payload`, which has `pre` bytes between the modification time
+/// and the duration (8 in `tkhd`: `track_ID` and a reserved word; 4 in `mdhd` and `mvhd`: the
+/// timescale). The times and the duration are 32 bits in version 0 and 64 bits in version 1.
+pub(crate) fn timed<R: Read + Seek>(r: &mut R, payload: &Extent, pre: u64) -> Result<Times, Error> {
+    let end = payload.end().ok_or(Error::Malformed)?;
+    let word = be32(r, payload.offset, end)?;
+    let wide = match word >> 24 {
+        0 => 4,
+        1 => 8,
+        _ => return Err(Error::Malformed),
+    };
+    let created = time(r, payload.offset.saturating_add(4), wide, end)?;
+    let modified = time(r, payload.offset.saturating_add(4 + wide), wide, end)?;
+    let mid = payload.offset.saturating_add(4 + 2 * wide);
+    let at = mid.saturating_add(pre);
+    let duration = time(r, at, wide, end)?;
+    // The duration ended by `end`.
+    let rest = at.saturating_add(wide);
+    Ok(Times {
+        flags: word & 0xFF_FFFF,
+        created,
+        modified,
+        mid: Extent {
+            offset: mid,
+            length: pre,
+        },
+        duration,
+        tail: Extent {
+            offset: rest,
+            length: end.saturating_sub(rest),
+        },
+    })
+}
+
+/// A time field at `pos` of `wide` bytes (4 or 8).
+fn time<R: Read + Seek>(r: &mut R, pos: u64, wide: u64, end: u64) -> Result<u64, Error> {
+    if wide == 8 {
+        Ok(u64::from_be_bytes(bytes(r, pos, end)?))
+    } else {
+        Ok(u64::from(be32(r, pos, end)?))
+    }
+}
+
+/// The `fragment_duration` of the first `moov/mvex/mehd` among the top-level boxes before `end`,
+/// version 0 or 1; `None` without one.
+pub(crate) fn mehd<R: Read + Seek>(
+    r: &mut R,
+    end: u64,
+    cancel: &AtomicBool,
+) -> Result<Option<u64>, Error> {
+    let mut top = Children::file(end);
+    while let Some(moov) = top.next(r, cancel)? {
+        if moov.kind != *b"moov" {
+            continue;
+        }
+        let Some(mvex) = child(r, &moov, b"mvex", cancel)? else {
+            return Ok(None);
+        };
+        let Some(h) = child(r, &mvex, b"mehd", cancel)? else {
+            return Ok(None);
+        };
+        let [version]: [u8; 1] = bytes(r, h.body, h.end)?;
+        return match version {
+            0 => time(r, at(&h, 4), 4, h.end).map(Some),
+            1 => time(r, at(&h, 4), 8, h.end).map(Some),
+            _ => Err(Error::Malformed),
+        };
+    }
+    Ok(None)
+}
+
+/// A `sidx` (8.16.3) up to its references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sidx {
+    pub(crate) version: u8,
+    pub(crate) reference_id: u32,
+    pub(crate) timescale: u32,
+    pub(crate) ept: u64,
+    pub(crate) first_offset: u64,
+    pub(crate) count: u16,
+    /// The first reference.
+    pub(crate) refs: u64,
+}
+
+/// The `sidx` `h`: 32-bit times in version 0, 64-bit otherwise. The references must fit the box.
+pub(crate) fn sidx<R: Read + Seek>(r: &mut R, h: &Header) -> Result<Sidx, Error> {
+    let [version]: [u8; 1] = bytes(r, h.body, h.end)?;
+    let reference_id = be32(r, at(h, 4), h.end)?;
+    let timescale = be32(r, at(h, 8), h.end)?;
+    let wide = if version == 0 { 4 } else { 8 };
+    let ept = time(r, at(h, 12), wide, h.end)?;
+    let first_offset = time(r, at(h, 12 + wide), wide, h.end)?;
+    let pos = at(h, 12 + 2 * wide);
+    let [_, _, c0, c1]: [u8; 4] = bytes(r, pos, h.end)?;
+    let count = u16::from_be_bytes([c0, c1]);
+    let refs = pos.saturating_add(4);
+    fits(refs, u64::from(count), 12, h.end)?;
+    Ok(Sidx {
+        version,
+        reference_id,
+        timescale,
+        ept,
+        first_offset,
+        count,
+        refs,
+    })
+}
+
+/// The `sidx` reference at `pos`, which must end by `end`: `reference_type`,
+/// `referenced_size`, `subsegment_duration` and the SAP word (`starts_with_SAP`, `SAP_type`,
+/// `SAP_delta_time`).
+pub(crate) fn sidx_ref<R: Read + Seek>(
+    r: &mut R,
+    pos: u64,
+    end: u64,
+) -> Result<(bool, u32, u32, u32), Error> {
+    let [s0, s1, s2, s3, d0, d1, d2, d3, a0, a1, a2, a3]: [u8; 12] = bytes(r, pos, end)?;
+    let size = u32::from_be_bytes([s0, s1, s2, s3]);
+    Ok((
+        size >> 31 == 1,
+        size & 0x7FFF_FFFF,
+        u32::from_be_bytes([d0, d1, d2, d3]),
+        u32::from_be_bytes([a0, a1, a2, a3]),
+    ))
+}
+
+/// An `sbgp` (8.9.2) up to its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sbgp {
+    /// `grouping_type`, and `grouping_type_parameter` in version 1.
+    pub(crate) key: ([u8; 4], Option<u32>),
+    pub(crate) count: u32,
+    /// The first entry.
+    pub(crate) at: u64,
+}
+
+/// The `sbgp` `h`, version 0 or 1. The entries must fit the box.
+pub(crate) fn sbgp<R: Read + Seek>(r: &mut R, h: &Header) -> Result<Sbgp, Error> {
+    let [version]: [u8; 1] = bytes(r, h.body, h.end)?;
+    let kind: [u8; 4] = bytes(r, at(h, 4), h.end)?;
+    let (param, pos) = match version {
+        0 => (None, at(h, 8)),
+        1 => (Some(be32(r, at(h, 8), h.end)?), at(h, 12)),
+        _ => return Err(Error::Malformed),
+    };
+    let count = be32(r, pos, h.end)?;
+    let at = pos.saturating_add(4);
+    fits(at, u64::from(count), 8, h.end)?;
+    Ok(Sbgp {
+        key: (kind, param),
+        count,
+        at,
+    })
+}
+
+/// The `sbgp` entry at `pos`, which must end by `end`: `sample_count` and
+/// `group_description_index`.
+pub(crate) fn run<R: Read + Seek>(r: &mut R, pos: u64, end: u64) -> Result<(u32, u32), Error> {
+    let [c0, c1, c2, c3, i0, i1, i2, i3]: [u8; 8] = bytes(r, pos, end)?;
+    Ok((
+        u32::from_be_bytes([c0, c1, c2, c3]),
+        u32::from_be_bytes([i0, i1, i2, i3]),
+    ))
+}
+
+/// Whether the bytes `a` of `ra` equal the bytes `b` of `rb`: the lengths, then 4 KiB at a time
+/// into two stack buffers, `cancel` checked before each piece.
+pub(crate) fn same<A: Read + Seek, B: Read + Seek>(
+    ra: &mut A,
+    a: Extent,
+    rb: &mut B,
+    b: Extent,
+    cancel: &AtomicBool,
+) -> Result<bool, Error> {
+    if a.length != b.length {
+        return Ok(false);
+    }
+    let (mut x, mut y) = ([0u8; 4096], [0u8; 4096]);
+    let mut done = 0u64;
+    while done < a.length {
+        check(cancel)?;
+        let n = usize::try_from(a.length.saturating_sub(done)).map_or(4096, |n| n.min(4096));
+        let (px, py) = (
+            x.get_mut(..n).ok_or(Error::Malformed)?,
+            y.get_mut(..n).ok_or(Error::Malformed)?,
+        );
+        ra.seek(SeekFrom::Start(a.offset.saturating_add(done)))
+            .map_err(io)?;
+        ra.read_exact(px).map_err(io)?;
+        rb.seek(SeekFrom::Start(b.offset.saturating_add(done)))
+            .map_err(io)?;
+        rb.read_exact(py).map_err(io)?;
+        if *px != *py {
+            return Ok(false);
+        }
+        done = done.saturating_add(n as u64);
+    }
+    Ok(true)
+}
+
+/// A reader shared by an isobmff-rs sample walk and the crate's own reads between its steps.
+/// Every call borrows the cell for that call only, and every read of both readers seeks first.
+pub(crate) struct Shared<'a, R>(pub(crate) &'a RefCell<R>);
+
+fn busy() -> std::io::Error {
+    std::io::Error::from(std::io::ErrorKind::ResourceBusy)
+}
+
+impl<R: Read> Read for Shared<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.try_borrow_mut().map_err(|_| busy())?.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for Shared<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.0.try_borrow_mut().map_err(|_| busy())?.seek(pos)
+    }
+}
+
 /// The isobmff-rs limits of a call that may use `max_alloc` bytes: its defaults otherwise, on
 /// the calling thread.
 pub(crate) fn iso_limits(max_alloc: usize) -> isobmff::Limits {
@@ -449,7 +692,77 @@ pub(crate) mod build {
 
     /// `ftyp` (16 bytes), then an `mdat` of `n` bytes, whose payload starts at 24.
     pub(crate) fn head(n: usize) -> Vec<u8> {
-        [bx(b"ftyp", b"isom\0\0\0\0"), bx(b"mdat", &vec![7; n])].concat()
+        head_bytes(&vec![7; n])
+    }
+
+    /// [`head`] with the `mdat` payload `data`.
+    pub(crate) fn head_bytes(data: &[u8]) -> Vec<u8> {
+        [bx(b"ftyp", b"isom\0\0\0\0"), bx(b"mdat", data)].concat()
+    }
+
+    /// A `colr` of type `nclx` (19 bytes).
+    pub(crate) fn nclx(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Vec<u8> {
+        let codes = [primaries, transfer, matrix].map(u16::to_be_bytes).concat();
+        let range = if full_range { 0x80 } else { 0 };
+        bx(b"colr", &cat(&[b"nclx", &codes, &[range]]))
+    }
+
+    /// A `colr` of type `nclc` (18 bytes).
+    pub(crate) fn nclc(primaries: u16, transfer: u16, matrix: u16) -> Vec<u8> {
+        let codes = [primaries, transfer, matrix].map(u16::to_be_bytes).concat();
+        bx(b"colr", &cat(&[b"nclc", &codes]))
+    }
+
+    /// An `hvcC` of 23 bytes with no parameter set arrays and 4-byte NAL lengths.
+    pub(crate) fn hvcc() -> Vec<u8> {
+        let mut p = [0u8; 23];
+        p[0] = 1;
+        p[21] = 3;
+        bx(b"hvcC", &p)
+    }
+
+    /// A `tapt` child: type, version, flags, width and height.
+    pub(crate) type Dim = ([u8; 4], u8, u32, u32, u32);
+
+    /// A `tapt` with one 20-byte child per [`Dim`].
+    pub(crate) fn tapt(children: &[Dim]) -> Vec<u8> {
+        let kids: Vec<Vec<u8>> = children
+            .iter()
+            .map(|&(kind, v, f, w, h)| fbx(&kind, (u32::from(v) << 24) | f, &be(&[w, h])))
+            .collect();
+        bx(b"tapt", &kids.concat())
+    }
+
+    /// An `sbgp` of version 0 with the runs `(sample_count, group_description_index)`.
+    pub(crate) fn sbgp_box(kind: &[u8; 4], runs: &[(u32, u32)]) -> Vec<u8> {
+        let n = u32::try_from(runs.len()).unwrap();
+        let recs: Vec<u32> = runs.iter().flat_map(|&(c, i)| [c, i]).collect();
+        fbx(b"sbgp", 0, &cat(&[kind, &be(&[n]), &be(&recs)]))
+    }
+
+    /// An `sgpd` of version 1 with one 2-byte entry (a `roll_distance` of -1).
+    pub(crate) fn sgpd(kind: &[u8; 4]) -> Vec<u8> {
+        fbx(
+            b"sgpd",
+            0x0100_0000,
+            &cat(&[kind, &be(&[2, 1]), &[0xFF, 0xFF]]),
+        )
+    }
+
+    /// A `udta` holding a `meta` with an `hdlr` of type `mdir` and an empty `ilst`.
+    pub(crate) fn udta_meta() -> Vec<u8> {
+        let hdlr = fbx(b"hdlr", 0, &cat(&[&[0; 4][..], b"mdir", &[0; 13]]));
+        bx(
+            b"udta",
+            &fbx(b"meta", 0, &[hdlr, bx(b"ilst", &[])].concat()),
+        )
+    }
+
+    /// An AV1 metadata OBU (type 5) with a size field: `metadata_type` 4 (ITU-T T.35), the
+    /// country code and the 16-bit provider code.
+    pub(crate) fn t35(country: u8, provider: u16) -> Vec<u8> {
+        let [p0, p1] = provider.to_be_bytes();
+        vec![0x2A, 4, 4, country, p0, p1]
     }
 
     /// `mvhd` of version 0 with timescale `ts`.
@@ -480,17 +793,38 @@ pub(crate) mod build {
         pub(crate) tkhd: u32,
         /// The `mdhd` duration; `None` is the sum of `stts`.
         pub(crate) mdhd: Option<u32>,
+        /// The size of every sample.
+        pub(crate) size: u32,
     }
 
-    /// A `trak` with `tkhd`, `edts`, `mdhd`, `hdlr` and `stbl`: the samples of `stts` are 1 byte
-    /// each, in one chunk at 24, the payload of [`head`]'s `mdat`.
+    /// What [`trak_extra`] adds to the `trak` of [`trak_timed`].
+    #[derive(Clone, Default)]
+    pub(crate) struct Extra {
+        /// The 60 `tkhd` bytes after the duration (matrix, width, height); empty writes zeros.
+        pub(crate) tkhd: Vec<u8>,
+        /// Boxes right after `tkhd`.
+        pub(crate) trak: Vec<Vec<u8>>,
+        /// Boxes at the start of `minf`.
+        pub(crate) minf: Vec<Vec<u8>>,
+        /// Boxes at the end of `stbl`.
+        pub(crate) stbl: Vec<Vec<u8>>,
+    }
+
+    /// A `trak` with `tkhd`, `edts`, `mdhd`, `hdlr` and `stbl`: the samples of `stts` are
+    /// [`Timed::size`] bytes each, in one chunk at 24, the payload of [`head`]'s `mdat`.
     pub(crate) fn trak_timed(t: &Timed) -> Vec<u8> {
+        trak_extra(t, &Extra::default())
+    }
+
+    /// [`trak_timed`] with the boxes and `tkhd` fields of `x`.
+    pub(crate) fn trak_extra(t: &Timed, x: &Extra) -> Vec<u8> {
         let n = u32::try_from(t.stts.len()).unwrap();
-        let tkhd = fbx(
-            b"tkhd",
-            3,
-            &[be(&[0, 0, t.id, 0, t.tkhd]), vec![0; 60]].concat(),
-        );
+        let rest = if x.tkhd.is_empty() {
+            vec![0; 60]
+        } else {
+            x.tkhd.clone()
+        };
+        let tkhd = fbx(b"tkhd", 3, &[be(&[0, 0, t.id, 0, t.tkhd]), rest].concat());
         let edts = if t.edits.is_empty() {
             Vec::new()
         } else {
@@ -524,11 +858,13 @@ pub(crate) mod build {
             (be(&[1, 1, n, 1]), be(&[1, 24]))
         };
         tables.push(fbx(b"stsc", 0, &stsc));
-        tables.push(fbx(b"stsz", 0, &be(&[1, n])));
+        tables.push(fbx(b"stsz", 0, &be(&[t.size, n])));
         tables.push(fbx(b"stco", 0, &stco));
+        tables.extend(x.stbl.iter().cloned());
         let stbl = bx(b"stbl", &tables.concat());
-        let mdia = bx(b"mdia", &[mdhd, hdlr, bx(b"minf", &stbl)].concat());
-        bx(b"trak", &[tkhd, edts, mdia].concat())
+        let minf = bx(b"minf", &[x.minf.concat(), stbl].concat());
+        let mdia = bx(b"mdia", &[mdhd, hdlr, minf].concat());
+        bx(b"trak", &[tkhd, x.trak.concat(), edts, mdia].concat())
     }
 
     /// `mvex` with a `trex` of no defaults for each track id.

@@ -112,7 +112,7 @@ pub struct Timing {
     pub av_offset: Check,
 }
 
-const SKIPPED: Check = Check {
+pub(crate) const SKIPPED: Check = Check {
     ran: false,
     pass: false,
     summary: [0, 0],
@@ -135,7 +135,8 @@ const RING: usize = 18;
 /// fails and the other checks do not run.
 ///
 /// Errors, for the source: `Unsupported(Timing)` for a video timescale of 0, an empty edit
-/// before an edit at a `media_time` above 0 on the video or an audio track, and the
+/// before an edit at a `media_time` above 0 on the video or an audio track, an empty edit on
+/// any track in a movie of timescale 0, and the
 /// [`end`] and [`rate::plan`] rules; `Unsupported(EditListRate)` for an edit of any track
 /// with a media rate other than 1; `Unsupported(EditList)` for an edit list other than one
 /// edit, or one empty edit and one edit; `Unsupported(VideoTrackCount)` for no video track or
@@ -163,13 +164,12 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     for t in &src.tracks {
         shape(&t.edits)?;
     }
-    for t in src
-        .tracks
-        .iter()
-        .filter(|t| t.id == video.id || is_audio(t))
-    {
+    // An empty edit on any track in a movie of timescale 0 is `Timing` (`lead`), as in
+    // `tracks::check`.
+    for t in &src.tracks {
         let (e, last) = shape(&t.edits)?;
-        if last.is_some_and(|l| l.media_time > 0) && lead(e, t.timescale, src.timescale)? > 0 {
+        let l = lead(e, t.timescale, src.timescale)?;
+        if (t.id == video.id || is_audio(t)) && last.is_some_and(|l| l.media_time > 0) && l > 0 {
             return Err(TIMING);
         }
     }
@@ -413,7 +413,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
 }
 
 /// Reads a movie, charging what isobmff-rs keeps to `budget`.
-fn movie<R: Read + Seek>(
+pub(crate) fn movie<R: Read + Seek>(
     r: &mut R,
     budget: &mut usize,
     cancel: &AtomicBool,
@@ -425,7 +425,7 @@ fn movie<R: Read + Seek>(
     Ok(m)
 }
 
-fn is_audio(t: &Track) -> bool {
+pub(crate) fn is_audio(t: &Track) -> bool {
     t.handler.0 == *b"soun"
 }
 
@@ -435,7 +435,7 @@ fn rate_one(e: &Edit) -> bool {
 
 /// The empty edit's duration (0 without one) and the edit of an edit list of the supported
 /// shapes, `[]`, `[edit]` and `[empty, edit]`; `Unsupported(EditList)` for any other.
-fn shape(edits: &[Edit]) -> Result<(u64, Option<Edit>), Error> {
+pub(crate) fn shape(edits: &[Edit]) -> Result<(u64, Option<Edit>), Error> {
     match edits {
         [] => Ok((0, None)),
         [e] if e.media_time >= 0 => Ok((0, Some(*e))),
@@ -489,24 +489,24 @@ fn twice_gap(copy: (i128, i128), src: (i128, i128), lead: i128, m: i128) -> Opti
 }
 
 /// A count as a summary number.
-fn int(n: u64) -> i64 {
+pub(crate) fn int(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// The failed rules of a check, and where the first failure was.
 #[derive(Default)]
-struct Fails {
+pub(crate) struct Fails {
     bits: i64,
     at: Option<i64>,
 }
 
 impl Fails {
-    fn fail(&mut self, bit: u32, at: Option<i64>) {
+    pub(crate) fn fail(&mut self, bit: u32, at: Option<i64>) {
         self.bits |= 1 << bit;
         self.at = self.at.or(at);
     }
 
-    fn check(&self, none: i64) -> Check {
+    pub(crate) fn check(&self, none: i64) -> Check {
         Check {
             ran: true,
             pass: self.bits == 0,
@@ -712,6 +712,7 @@ mod tests {
             ctts: ctts.map(<[i32]>::to_vec),
             tkhd: 0,
             mdhd: None,
+            size: 1,
         }
     }
 
@@ -727,6 +728,7 @@ mod tests {
             ctts: None,
             tkhd: 0,
             mdhd: None,
+            size: 1,
         }
     }
 
