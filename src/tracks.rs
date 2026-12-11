@@ -2366,8 +2366,8 @@ mod tests {
         assert_eq!(patched(b"mdat", 0, 12, |b| *b ^= 1).samples, fails(2, 2));
         // The group index of the run of the second fragment's `sbgp`.
         assert_eq!(patched(b"sbgp", 1, 23, |b| *b = 2).samples, fails(64, 2));
-        // The `sidx` earliest presentation time.
-        assert_eq!(patched(b"sidx", 0, 19, |b| *b = 1).sidx, fails(2, 32));
+        // The `sidx` earliest presentation time, 4 ticks off (1 tick is allowed).
+        assert_eq!(patched(b"sidx", 0, 19, |b| *b ^= 4).sidx, fails(2, 32));
         assert_eq!(patched(b"soun", 0, 1, |b| *b = b'b').tracks, fails(4, 2));
         let t = patched(b"uuid", 0, 3, |b| *b = b'e');
         assert_eq!(t.metadata, fails(5, 2));
@@ -3234,7 +3234,13 @@ mod tests {
         assert_eq!(fields(&c), [25, 20, 20]);
         assert_eq!(go(&src, &c).unwrap().sidx, ok(2, 0));
         let p = find(&c, b"sidx", 0);
-        for (ept, pass) in [(24, true), (26, true), (23, false), (27, false), (10, false)] {
+        for (ept, pass) in [
+            (24, true),
+            (26, true),
+            (23, false),
+            (27, false),
+            (10, false),
+        ] {
             c[p + 19] = ept;
             let sidx = go(&src, &c).unwrap().sidx;
             assert_eq!(sidx, if pass { ok(2, 0) } else { fails(2, 32) }, "{ept}");

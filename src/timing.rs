@@ -948,7 +948,12 @@ mod tests {
         assert_eq!(t.edit_list.summary, [1 << 4, 1]);
         assert_eq!(t.av_offset.summary, [1, 1]);
         // A rate other than 1 on the empty edit.
-        let t = go(&src, &unshifted(&[(26, -1, 0x2_0000), (100, 0, R1)], 126), true).unwrap();
+        let t = go(
+            &src,
+            &unshifted(&[(26, -1, 0x2_0000), (100, 0, R1)], 126),
+            true,
+        )
+        .unwrap();
         assert_eq!(t.edit_list.summary, [1 << 2, 1]);
         // An `av01` copy with the samples shifted by E' = 16 (the old shape): S would be 0, so
         // the copy fails (`pts` bit 1), and the edit with it unless its `media_time` matches.
@@ -956,7 +961,10 @@ mod tests {
             let copy = av1_copy(1000, v_track(&[(26, -1, R1), (100, mt, R1)], 126), 26);
             let t = go(&src, &copy, true).unwrap();
             assert_eq!(t.pts.summary, [1 << 1, -1]);
-            assert_eq!(t.edit_list.summary, if mt == 0 { [1 << 4, 1] } else { [0, 0] });
+            assert_eq!(
+                t.edit_list.summary,
+                if mt == 0 { [1 << 4, 1] } else { [0, 0] }
+            );
         }
         // A source with p0 < 0 (pts -10 to 30) and a lead, copied as `av01`, has S = 10 > 0:
         // refused.
