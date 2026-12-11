@@ -133,8 +133,8 @@ const fn hevc(idc: u8, a8: (u64, u32, u32, u32, u32), a9: (u64, u32, u32)) -> He
 }
 
 /// H.265 V9 (09/2023) Tables A.8 and A.9, Main tier, every level but 8.5 (which has no limits).
-/// Every value is from the spec text. Rate design section 6 lists `MaxLumaPs` and `MaxLumaSr`
-/// for 2.1 to 5.2 and `MaxBR` for 2.1 to 5.2 (as the cap), and they agree with these rows.
+/// Every value is from the spec text. Rate design section 6 lists `MaxLumaPs`, `MaxLumaSr` and
+/// `MaxBR` (as the cap) for 2.1, 3, 4, 4.1, 5, 5.1 and 5.2, and those values agree with these rows.
 pub const HEVC: [HevcLevel; 17] = [
     hevc(30, (36_864, 350, 16, 1, 1), (552_960, 128, 2)),
     hevc(60, (122_880, 1_500, 16, 1, 1), (3_686_400, 1_500, 2)),
@@ -228,8 +228,8 @@ const AV1_5: (u64, u32, u32) = (8_912_896, 8192, 4352);
 const AV1_6: (u64, u32, u32) = (35_651_584, 16384, 8704);
 
 /// AV1 Annex A.3, every defined level (2.0 to 6.3), Main tier. Every value is from the spec
-/// text. Rate design section 6 lists the size, display, decode and header rates, `MainMbps` and
-/// `MainCR` it uses, and they agree with these rows.
+/// text. Rate design section 6 lists `MaxPicSize`, the display, decode and header rates and
+/// `MainCR` it uses, and `MainMbps` for 2.0 to 5.2; those values agree with these rows.
 pub const AV1: [Av1Level; 14] = [
     av1(0, AV1_2, (4_423_680, 5_529_600, 150), (1_500, 2), (8, 4)),
     av1(1, AV1_21, (8_363_520, 10_454_400, 150), (3_000, 2), (8, 4)),
