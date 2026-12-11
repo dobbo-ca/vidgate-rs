@@ -53,8 +53,9 @@ The box reader, the sample census and the sample-entry walk have byte-builder un
 checks and the track and box checks have them in `src/timing.rs`, `src/tracks.rs` and
 `src/dolby.rs`, each with a copy written by isobmff-rs's `MovieWriter`, listed in
 `docs/timing.md` and `docs/tracks.md`. The AV1 bitstream checks have them in `src/av1.rs`, with
-copies of av1-rs encodes and hand-written AV1 headers and the AV1 Annex A vectors, listed in
-`docs/av1.md`.
+copies of av1-rs encodes and hand-written AV1 headers, the AV1 Annex A vectors, and the SEI
+and metadata vectors (with `src/sei.rs`: MDCV, CLL, the type table, dropped frames and
+presentation order), listed with every check bit in `docs/av1.md`.
 
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
@@ -111,7 +112,8 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   the `dolby` summaries `[60, 0]`, `[60, 0]`, `[30, 0]`, `[120, 0]`, `[60, 0]`, `[3, 0]` and
   `[3, 0]` (samples scanned);
 - `av1::check` of each copy against its source fixture at the cap it was made with (360, and
-  180 for `tapt`): every check runs and passes, and the `level` summary is `[0, 1]` (level 2.1)
+  180 for `tapt`, without the rate opt-in): every check runs and passes, `metadata` included
+  (the source SEI as metadata OBUs), and the `level` summary is `[0, 1]` (level 2.1)
   for the six 640x360 copies and `[0, 0]` (level 2.0, the lowest level the level table allows
   for the small `tapt` copy).
 

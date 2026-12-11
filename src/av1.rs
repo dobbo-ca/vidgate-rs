@@ -1,9 +1,10 @@
 //! The AV1 bitstream checks of a copy against its source (`docs/av1.md`): the `av1C` and the
 //! sequence header, the colour, the frame size, the frame structure, the sample flags, the
-//! declared level, the AV1 Annex A limits with the byte-rate cap, and the `btrt`. The source
-//! facts come from its `hvcC` (hevc-rs `probe_hvcc`); the copy is read with av1-rs's
-//! `HeaderReader` and with the crate's own OBU walk. A problem in the source is an `Err`; a
-//! problem in the copy is a failed [`Check`].
+//! declared level, the AV1 Annex A limits with the byte-rate cap, the `btrt`, and the metadata
+//! OBUs against the source's SEI messages. The source facts come from its `hvcC` (hevc-rs
+//! `probe_hvcc`) and the crate's own SEI scan of its samples (`sei`); the copy is read with
+//! av1-rs's `HeaderReader` and with the crate's own OBU walk. A problem in the source is an
+//! `Err`; a problem in the copy is a failed [`Check`].
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -15,10 +16,10 @@ use isobmff::{Av1c, Btrt, Colr, Extent, Movie, PropValue, SampleEntry, Track};
 
 use crate::boxes::{self, Shared};
 use crate::level::{self, Av1Level, Codec};
-use crate::rate::{self, Gaps};
-use crate::timing::{Fails, SKIPPED, int, movie};
+use crate::rate::{self, Gaps, Keep, Order};
+use crate::timing::{self, Fails, SKIPPED, int, movie};
 use crate::tracks::is_video;
-use crate::{Check, Error, Feature, Limits, scale};
+use crate::{Check, Error, Feature, Limits, scale, sei};
 
 const SAMPLE_ENTRY: Error = Error::Unsupported(Feature::SampleEntryBox);
 const CODEC: Error = Error::Unsupported(Feature::Codec);
@@ -86,6 +87,11 @@ pub struct Av1 {
     /// The `btrt`. Bits: 0 none; 1 `bufferSizeDB`; 2 `maxBitrate`; 3 `avgBitrate`.
     /// `summary[1]` is the `maxBitrate` worked out from the samples.
     pub btrt: Check,
+    /// The metadata OBUs against the source's SEI messages, copy sample `i` against kept frame
+    /// `i`. Bits: 0 the metadata OBU payloads differ from the expected list; 1 a persisting
+    /// message changes on a sample that is not a sync key frame; 2 the copy sample count is not
+    /// the kept frame count.
+    pub metadata: Check,
 }
 
 /// What the source checks keep.
@@ -99,20 +105,25 @@ struct Source {
     position: u8,
 }
 
-/// Checks the AV1 bitstream of `copy` against `source` (`docs/av1.md`). `cap` is the copy's
-/// short-side cap (`None`: the full-resolution opt-in).
+/// Checks the AV1 bitstream of `copy` against `source` (`docs/av1.md`). `opt_in` is the
+/// full-frame-rate opt-in, as for [`timing::check`]; `cap` is the copy's short-side cap
+/// (`None`: the full-resolution opt-in).
 ///
-/// Memory: what isobmff-rs charges for the two movies, the `s_max` window of 301 and the window
-/// ring of 301 entries (about 20 KiB), all within `limits.max_alloc`; of the rest, a quarter
-/// each for the copy sample walk, the av1-rs reader (half its working memory, half its
-/// metadata) and the `configOBUs`, the copy sample buffer and the facts av1-rs returns for one
-/// unit. The source `hvcC` is read whole, and hevc-rs gets what is left for its probe. Nothing
-/// grows with the number of samples. The cancel flag is checked by every isobmff-rs walk, by
-/// av1-rs before every OBU and at every copy sample.
+/// Memory: what isobmff-rs charges for the two movies, the reorder heap of 17, the 17 entries
+/// of held SEI messages, the `s_max` window of 301 and the window ring of 301 entries (about
+/// 20 KiB), all within `limits.max_alloc`; of the rest, a quarter each for the copy sample
+/// walk, the av1-rs reader (half its working memory, half its metadata) and the source sample
+/// walk, and the last quarter half for the `configOBUs`, the copy sample buffer and the facts
+/// av1-rs returns for one unit, half for the SEI messages held, the persisting ones in effect,
+/// one frame's expected metadata and the NAL unit being read. The source `hvcC` is read whole,
+/// and hevc-rs gets what is left for its probe. Nothing grows with the number of samples. The
+/// cancel flag is checked by every isobmff-rs walk, by av1-rs before every OBU, at every copy
+/// sample and at every source NAL unit.
 ///
 /// A copy that breaks a rule fails a [`Check`]. With no single `av01` video track with an
 /// `av1C`, `config` fails and the other checks do not run. When the reader refuses a unit,
-/// `frames` fails, the bitstream walk stops there and `flags` and `limits` do not run.
+/// `frames` fails, the bitstream walk stops there and `flags`, `limits` and `metadata` do not
+/// run. The source is read to its end in every case.
 ///
 /// Errors, for the source, in this order: `Unsupported(VideoTrackCount)` for not exactly one
 /// video track; `Unsupported(SampleEntryBox)` for other than one sample entry;
@@ -126,21 +137,53 @@ struct Source {
 /// Main 10 Intra; `Unsupported(Colour)` for no VUI, code points outside the allow-list, a
 /// chroma sample location type above 5, or a `colr` that differs from the VUI;
 /// `Unsupported(SampleEntryBox)` for an entry size other than the SPS's cropped size;
-/// `Unsupported(Size)` for [`scale::size`]. These run before the copy is read. For either file:
-/// [`Error::Container`], [`Error::LimitExceeded`], [`Error::Cancelled`], [`Error::Io`].
+/// `Unsupported(Size)` for [`scale::size`]; the `hvcC` arrays: a record or a parameter set id
+/// that does not parse `Malformed`. These run before the copy is read. Then the source walks:
+/// the [`timing::check`] source errors of its first walk (`Unsupported(Timing)`,
+/// `Unsupported(EditList)`); and in the SEI scan of each sample, `Malformed` for a NAL unit
+/// length, header or parameter set id that does not parse or a slice whose PPS or SPS is
+/// missing, an MDCV SEI other than 24 bytes or a CLL SEI other than 4,
+/// `Unsupported(DolbyVision)` for a Dolby Vision T.35 SEI, `Unsupported(Sei)` for a
+/// `payloadType` outside the table or an MDCV value AV1 cannot hold, and for the SPS a picture
+/// uses: `Unsupported(ChromaOrDepth)` for another format or depth, `Unsupported(Size)` for
+/// another cropped size, `Unsupported(Colour)` for no VUI or another colour (`docs/av1.md`). For
+/// either file: [`Error::Container`], [`Error::LimitExceeded`], [`Error::Cancelled`],
+/// [`Error::Io`].
 pub fn check<S: Read + Seek, C: Read + Seek>(
     mut source: S,
     copy: C,
+    opt_in: bool,
     cap: Option<u32>,
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Av1, Error> {
     let mut budget = limits.max_alloc;
     let src_movie = movie(&mut source, &mut budget, cancel)?;
-    let src = source_checks(&mut source, &src_movie, cap, budget)?;
+    let (src, scan) = source_checks(&mut source, &src_movie, cap, budget)?;
+    rate::charge::<u8>(scan.held(), &mut budget)?;
+    let video = src_movie
+        .tracks
+        .iter()
+        .find(|t| is_video(t))
+        .ok_or(Error::Unsupported(Feature::VideoTrackCount))?;
+    if video.timescale == 0 {
+        return Err(Error::Unsupported(Feature::Timing));
+    }
+    let edit = timing::shape(&video.edits)?.1.is_some();
+    let mut order = Order::new(&mut budget)?;
+    let (_, _, class) = timing::pass1(video, &mut source, &mut order, edit, budget, cancel)?;
+    let target = if opt_in { None } else { rate::target(class) };
+    let keep = Keep::new(i128::from(video.timescale), target, opt_in);
+    rate::charge::<(u64, Vec<sei::Message>)>(sei::HELD, &mut budget)?;
+    let src_cell = RefCell::new(source);
     let cell = RefCell::new(copy);
     let dst = movie(&mut Shared(&cell), &mut budget, cancel)?;
     let Some((cv, centry, av1c)) = copy_track(&dst) else {
+        let quarter = budget / 4;
+        let iso = boxes::iso_limits(quarter);
+        let samples = video.samples(Shared(&src_cell), &iso, cancel);
+        let r = Shared(&src_cell);
+        sei::Frames::new(samples, r, cancel, order, keep, scan, quarter)?.finish()?;
         return Ok(Av1 {
             config: Check {
                 ran: true,
@@ -154,6 +197,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
             level: SKIPPED,
             limits: SKIPPED,
             btrt: SKIPPED,
+            metadata: SKIPPED,
         });
     };
     let ts = cv.timescale;
@@ -161,6 +205,11 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let mut gaps = Gaps::new(tsi, &mut budget)?;
     let mut window = Window::new(&mut budget)?;
     let quarter = budget / 4;
+    let half = quarter / 2;
+    let src_iso = boxes::iso_limits(quarter);
+    let samples = video.samples(Shared(&src_cell), &src_iso, cancel);
+    let r = Shared(&src_cell);
+    let mut frames = sei::Frames::new(samples, r, cancel, order, keep, scan, quarter - half)?;
     let reader_limits = ::av1::Limits {
         max_alloc: quarter / 2,
         max_threads: 1,
@@ -172,8 +221,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let mut reader = HeaderReader::new(&reader_limits);
     let mut cr = Shared(&cell);
     let mut cfg = Vec::new();
-    read_into(&mut cr, av1c.config_obus, &mut cfg, quarter)?;
-    let room = quarter.saturating_sub(cfg.len());
+    read_into(&mut cr, av1c.config_obus, &mut cfg, half)?;
+    let room = half.saturating_sub(cfg.len());
     let mut w = Walk {
         exp: src.size,
         cfg: &cfg,
@@ -205,10 +254,13 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let mut ahead = Lookahead::default();
     let (mut prev_pts, mut ordered) = (None, true);
     let (mut largest, mut total, mut tile_area, mut most) = (0u64, 0u128, 0u64, 0u64);
+    let mut meta = Fails::default();
+    let (mut count, mut changes) = (0u64, 0u64);
     let iso = boxes::iso_limits(quarter);
     for (i, s) in (0u64..).zip(cv.samples(Shared(&cell), &iso, cancel)) {
         let s = s.map_err(boxes::iso_err)?;
         boxes::check(cancel)?;
+        count = i + 1;
         let at = Some(int(i));
         // An i64 plus an i32 in i128: no overflow.
         let pts = i128::from(s.dts) + i128::from(s.cto);
@@ -225,7 +277,17 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         let mut unit = Unit::default();
         if !w.broken {
             read_into(&mut cr, s.range, &mut buf, room)?;
-            let o = obus(&buf);
+            let want = frames.next()?;
+            let list = match &want {
+                Some(e) => e.obus.as_slice(),
+                None => &[],
+            };
+            // The metadata OBU payloads, raw, against the expected list in order.
+            let (mut seen, mut same) = (0usize, true);
+            let o = obus(&buf, |p| {
+                same &= list.get(seen).is_some_and(|x| x.as_slice() == p);
+                seen += 1;
+            });
             if !o.ok {
                 w.frames.fail(5, at);
             }
@@ -234,8 +296,21 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
             }
             match reader.read_unit(&buf, ::av1::Format::Section5, cancel) {
                 Ok(u) => {
-                    charge_facts(&u, room.saturating_sub(buf.capacity()))?;
+                    let held = buf
+                        .capacity()
+                        .saturating_add(want.as_ref().map_or(0, sei::Expected::bytes));
+                    charge_facts(&u, room.saturating_sub(held))?;
                     unit = w.unit(&buf, &u, &o, s.flags, at);
+                    if let Some(e) = &want {
+                        if !same || seen != list.len() {
+                            meta.fail(0, at);
+                        }
+                        let sync = s.flags.is_some_and(|f| f & NON_SYNC == 0);
+                        if e.changes != changes && !(sync && keyed(&u)) {
+                            meta.fail(1, at);
+                        }
+                        changes = e.changes;
+                    }
                 }
                 Err(e) => {
                     av1_fatal(e)?;
@@ -334,6 +409,15 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     } else {
         w.limits.check(-1)
     };
+    let kept = frames.finish()?;
+    let metadata = if w.broken {
+        SKIPPED
+    } else {
+        if kept != count {
+            meta.fail(2, None);
+        }
+        meta.check(-1)
+    };
     Ok(Av1 {
         config: w.config.check(-1),
         colour,
@@ -347,17 +431,18 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
             pass: bits == 0,
             summary: [bits, max],
         },
+        metadata,
     })
 }
 
-/// The source checks (`docs/av1.md`, Errors), in order. `budget` is what is left of
-/// `max_alloc`.
+/// The source checks (`docs/av1.md`, Errors), in order, and the SEI scan of the source samples
+/// that its `hvcC` starts. `budget` is what is left of `max_alloc`.
 fn source_checks<R: Read + Seek>(
     r: &mut R,
     src: &Movie,
     cap: Option<u32>,
     budget: usize,
-) -> Result<Source, Error> {
+) -> Result<(Source, sei::Scan), Error> {
     let mut videos = src.tracks.iter().filter(|t| is_video(t));
     let (Some(video), None) = (videos.next(), videos.next()) else {
         return Err(Error::Unsupported(Feature::VideoTrackCount));
@@ -408,16 +493,24 @@ fn source_checks<R: Read + Seek>(
     if entry.size.map(|(w, h)| (u32::from(w), u32::from(h))) != Some(size) {
         return Err(SAMPLE_ENTRY);
     }
-    Ok(Source {
+    let copy_size = scale::size(size.0, size.1, cap)?;
+    let first = sei::First {
+        depth: info.bit_depth_luma,
+        size,
+        colour: sei::colour(&vui),
+    };
+    let scan = sei::Scan::new(&bytes, first, budget.saturating_sub(bytes.len()))?;
+    let s = Source {
         depth: info.bit_depth_luma,
         vui,
-        size: scale::size(size.0, size.1, cap)?,
+        size: copy_size,
         position,
-    })
+    };
+    Ok((s, scan))
 }
 
-/// A hevc-rs error of the `hvcC` probe as a crate error.
-fn hevc_err(e: ::hevc::Error) -> Error {
+/// A hevc-rs error of an SPS probe as a crate error.
+pub(crate) fn hevc_err(e: ::hevc::Error) -> Error {
     use ::hevc::Error as E;
     match e {
         E::Unsupported(
@@ -517,7 +610,7 @@ fn copy_track(m: &Movie) -> Option<(&Track, &SampleEntry, Av1c)> {
 }
 
 /// Reads the bytes of `e` into `buf`; more than `cap` bytes is [`Error::LimitExceeded`].
-fn read_into<R: Read + Seek>(
+pub(crate) fn read_into<R: Read + Seek>(
     r: &mut R,
     e: Extent,
     buf: &mut Vec<u8>,
@@ -655,13 +748,9 @@ fn frame_bits(u: &UnitFacts) -> i64 {
     bits
 }
 
-/// The `flags` bits of a sample with fragment flags `flags` and facts `u`. Sync: the first frame
-/// header is a shown key frame (not a `show_existing_frame`) after a sequence header OBU.
-fn flag_bits(flags: Option<u32>, u: &UnitFacts) -> i64 {
-    let Some(f) = flags else {
-        return 1;
-    };
-    let mut bits = 0;
+/// The first frame header of `u` is a shown key frame (not a `show_existing_frame`) after a
+/// sequence header OBU.
+fn keyed(u: &UnitFacts) -> bool {
     let first = u.frames.first();
     let key = first.is_some_and(|x| {
         let i = &x.info;
@@ -672,7 +761,16 @@ fn flag_bits(flags: Option<u32>, u: &UnitFacts) -> i64 {
             .first()
             .is_some_and(|h| h.start < x.obu.start)
     });
-    if (f & NON_SYNC == 0) != (key && after_seq) {
+    key && after_seq
+}
+
+/// The `flags` bits of a sample with fragment flags `flags` and facts `u`. Sync: [`keyed`].
+fn flag_bits(flags: Option<u32>, u: &UnitFacts) -> i64 {
+    let Some(f) = flags else {
+        return 1;
+    };
+    let mut bits = 0;
+    if (f & NON_SYNC == 0) != keyed(u) {
         bits |= 1 << 1;
     }
     let intra = u
@@ -710,7 +808,8 @@ struct Obus {
     placed: bool,
 }
 
-fn obus(data: &[u8]) -> Obus {
+/// The own walk of `data`; `meta` gets the payload of each metadata OBU, in order.
+fn obus(data: &[u8], mut meta: impl FnMut(&[u8])) -> Obus {
     let mut o = Obus {
         ok: true,
         frames: 0,
@@ -752,6 +851,7 @@ fn obus(data: &[u8]) -> Obus {
             OBU_METADATA => {
                 o.metadata += 1;
                 o.bytes = o.bytes.saturating_add(len);
+                meta(data.get(pos..end).unwrap_or_default());
                 if !seq || frame {
                     o.placed = false;
                 }
@@ -1133,9 +1233,10 @@ fn btrt_bits(b: Option<Btrt>, rates: (u64, u64, u128), ts: u32, duration: u64) -
 mod tests {
     use super::*;
     use crate::boxes::build::{
-        Bits, SPS, Sps, Timed, Vui, entry as visual, head, hvcc, hvcc_sps, moov, nclc, nclx,
-        trak_timed,
+        Bits, SPS, Sps, Timed, Vui, bx, entry as visual, escape, head_bytes, hvcc, hvcc_sps, moov,
+        nclc, nclx, trak_timed,
     };
+    use crate::sei::tests::{bt2020, bt2020_av1, mdcv_bytes};
     use ::av1::{ColorInfo, EncodeOptions, Encoded, Image, Layout, VideoTiming};
     use std::io::Cursor;
 
@@ -1171,17 +1272,61 @@ mod tests {
             ctts: None,
             tkhd: 60,
             mdhd: None,
-            size: 6,
+            size: 7,
         })
     }
 
+    /// The first slice segment of an IDR picture (`IDR_W_RADL`, H.265 7.3.6.1) of PPS 0, its
+    /// payload cut after `slice_pic_parameter_set_id`.
+    const SLICE: [u8; 3] = [0x26, 0x01, 0xA0];
+
+    /// A PPS NAL unit (H.265 7.3.2.3.1): PPS 0 of SPS 0, every flag 0 and every value 0.
+    fn pps_nal() -> Vec<u8> {
+        let mut b = Bits::default();
+        b.ue(0); // pps_pic_parameter_set_id
+        b.ue(0); // pps_seq_parameter_set_id
+        b.put(7, 0); // dependent_slice_segments_enabled_flag .. cabac_init_present_flag
+        b.ue(0); // num_ref_idx_l0_default_active_minus1
+        b.ue(0); // num_ref_idx_l1_default_active_minus1
+        b.ue(0); // init_qp_minus26, se(v) 0
+        b.put(3, 0); // constrained_intra_pred, transform_skip_enabled, cu_qp_delta_enabled
+        b.ue(0); // pps_cb_qp_offset, se(v) 0
+        b.ue(0); // pps_cr_qp_offset, se(v) 0
+        // slice_chroma_qp_offsets_present .. lists_modification_present: ten flags.
+        b.put(10, 0);
+        b.ue(0); // log2_parallel_merge_level_minus2
+        b.put(2, 0); // slice_segment_header_extension_present, pps_extension_present
+        [vec![34 << 1, 1], escape(&b.trailing())].concat()
+    }
+
+    /// The `hvcC` of `s` with one more array for [`pps_nal`] and each NAL unit of `extra`.
+    fn hvcc_of(s: &Sps, extra: &[Vec<u8>]) -> Vec<u8> {
+        let extra = [vec![pps_nal()], extra.to_vec()].concat();
+        let mut p = hvcc_sps(s)[8..].to_vec();
+        p[22] += u8::try_from(extra.len()).unwrap();
+        for n in &extra {
+            p.extend([(n[0] >> 1) & 0x3F, 0, 1]);
+            p.extend(u16::try_from(n.len()).unwrap().to_be_bytes());
+            p.extend(n);
+        }
+        bx(b"hvcC", &p)
+    }
+
+    /// The NAL units `nals` with 4-byte lengths.
+    fn au(nals: &[&[u8]]) -> Vec<u8> {
+        nals.iter()
+            .flat_map(|n| [&(n.len() as u32).to_be_bytes()[..], n].concat())
+            .collect()
+    }
+
+    /// Three samples of [`SLICE`] in the `mdat` of [`head_bytes`], then the `moov` of `traks`.
     fn file(traks: &[Vec<u8>]) -> Vec<u8> {
-        [head(18), moov(traks)].concat()
+        [head_bytes(&au(&[&SLICE[..]; 3])), moov(traks)].concat()
     }
 
     /// A source with a 64x48 `hvc1` entry of the `hvcC` of `s` and the children `extra`.
     fn source_of(s: &Sps, extra: &[Vec<u8>]) -> Vec<u8> {
-        let kids = [vec![hvcc_sps(s)], extra.to_vec()].concat();
+        let kids = [vec![hvcc_of(s, &[])], extra.to_vec()].concat();
         file(&[video_trak(1, visual(b"hvc1", &kids))])
     }
 
@@ -1294,7 +1439,14 @@ mod tests {
     }
 
     fn go(src: &[u8], copy: &[u8]) -> Result<Av1, Error> {
-        check(Cursor::new(src), Cursor::new(copy), Some(24), &L, &GO)
+        check(
+            Cursor::new(src),
+            Cursor::new(copy),
+            false,
+            Some(24),
+            &L,
+            &GO,
+        )
     }
 
     fn ok(a: i64, b: i64) -> Check {
@@ -1312,7 +1464,7 @@ mod tests {
         }
     }
 
-    fn named(a: &Av1) -> [(&'static str, Check); 8] {
+    fn named(a: &Av1) -> [(&'static str, Check); 9] {
         [
             ("config", a.config),
             ("colour", a.colour),
@@ -1322,6 +1474,7 @@ mod tests {
             ("level", a.level),
             ("limits", a.limits),
             ("btrt", a.btrt),
+            ("metadata", a.metadata),
         ]
     }
 
@@ -1339,6 +1492,11 @@ mod tests {
         from + f[from..].windows(4).position(|w| w == kind).unwrap()
     }
 
+    /// The own walk of `data`.
+    fn walk(data: &[u8]) -> Obus {
+        obus(data, |_| {})
+    }
+
     /// An OBU with a one-byte size field.
     fn obu(kind: u8, payload: &[u8]) -> Vec<u8> {
         let size = u8::try_from(payload.len()).unwrap();
@@ -1349,6 +1507,11 @@ mod tests {
     /// BT.709 limited range, `chroma_sample_position` 1, 64x64 superblocks, no order hints,
     /// screen content tools, CDEF or loop restoration; `level`, superres and film grain given.
     fn toy_seq(level: u8, superres: bool, grain: bool) -> Vec<u8> {
+        toy_seq_idc(level, superres, grain, 0)
+    }
+
+    /// [`toy_seq`] with `operating_point_idc[0]` `idc`.
+    fn toy_seq_idc(level: u8, superres: bool, grain: bool, idc: u16) -> Vec<u8> {
         let mut w = Bits::default();
         w.put(3, 0); // seq_profile
         w.put(1, 0); // still_picture
@@ -1356,7 +1519,7 @@ mod tests {
         w.put(1, 0); // timing_info_present_flag
         w.put(1, 0); // initial_display_delay_present_flag
         w.put(5, 0); // operating_points_cnt_minus_1
-        w.put(12, 0); // operating_point_idc[0]
+        w.put(12, u64::from(idc)); // operating_point_idc[0]
         w.put(5, u64::from(level)); // seq_level_idx[0]
         if level > 7 {
             w.put(1, 0); // seq_tier[0]
@@ -1481,7 +1644,15 @@ mod tests {
     fn source_errors() {
         let copy = write(&source(), &spec(&enc()));
         let run = |src: &[u8], cap: Option<u32>| {
-            check(Cursor::new(src), Cursor::new(copy.as_slice()), cap, &L, &GO).map(|_| ())
+            check(
+                Cursor::new(src),
+                Cursor::new(copy.as_slice()),
+                false,
+                cap,
+                &L,
+                &GO,
+            )
+            .map(|_| ())
         };
         let err = |f: Feature| -> Result<(), Error> { Err(Error::Unsupported(f)) };
         let with = |s: Sps| source_of(&s, &[]);
@@ -1759,15 +1930,21 @@ mod tests {
         let twice = [e.sample(), &e.sample()[h..]].concat();
         let delimited = [&[0x12, 0][..], e.sample()].concat();
         let late = [e.sample(), &obu(OBU_METADATA, &[6, 1, 2, 3, 0x80])[..]].concat();
-        for (unit, bits) in [(twice, 16), (delimited, 32), (late, 128)] {
+        // The late metadata OBU is also one the source does not have (`metadata` bit 0).
+        for (unit, bits, meta) in [
+            (twice, 16, ok(0, -1)),
+            (delimited, 32, ok(0, -1)),
+            (late, 128, fails(1, 1)),
+        ] {
             let mut c = spec(&e);
             c.samples[1].0 = unit;
             let a = run(&c);
             assert_eq!(a.frames, fails(bits, 1));
-            pass_but(&a, &["frames"]);
+            assert_eq!(a.metadata, meta);
+            pass_but(&a, &["frames", "metadata"]);
         }
         // A unit the reader refuses (a truncated metadata OBU, bit 0) and an inter frame
-        // (bit 1): the walk stops, and `flags` and `limits` do not run.
+        // (bit 1): the walk stops, and `flags`, `limits` and `metadata` do not run.
         for (tail, bits) in [
             (obu(OBU_METADATA, &[]), 1),
             (obu(OBU_FRAME_HEADER, &[0x30]), 2),
@@ -1776,9 +1953,22 @@ mod tests {
             c.samples[1].0 = [e.sequence_header.clone(), tail].concat();
             let a = run(&c);
             assert_eq!(a.frames, fails(bits, 1));
-            assert_eq!((a.flags, a.limits), (SKIPPED, SKIPPED));
-            pass_but(&a, &["frames", "flags", "limits"]);
+            assert_eq!((a.flags, a.limits, a.metadata), (SKIPPED, SKIPPED, SKIPPED));
+            pass_but(&a, &["frames", "flags", "limits", "metadata"]);
         }
+        // Bit 6: operating point 0 of `operating_point_idc` 0x101 holds temporal layer 0 only,
+        // so the reader drops a metadata OBU of `temporal_id` 1 that the own walk counts. The
+        // sequence header fails `config` bit 3, and the OBU `metadata` bit 0.
+        let seq = toy_seq_idc(0, false, false, 0x101);
+        let key = [seq.clone(), toy_frame(0, true, 0, None, None)].concat();
+        let mut c = toy(&seq, 0, &key);
+        let layered = vec![(OBU_METADATA << 3) | 6, 0x20, 4, 6, 1, 2, 0x80];
+        c.samples[1].0 = [seq.clone(), layered, toy_frame(0, true, 0, None, None)].concat();
+        let a = run(&c);
+        assert_eq!(a.frames, fails(64, 1));
+        assert_eq!(a.config, fails(8, -1));
+        assert_eq!(a.metadata, fails(1, 1));
+        pass_but(&a, &["frames", "config", "metadata"]);
     }
 
     #[test]
@@ -1786,7 +1976,7 @@ mod tests {
         let e = enc();
         let s = e.sample();
         let h = e.sequence_header.len();
-        let o = obus(s);
+        let o = walk(s);
         let frame = Obus {
             ok: true,
             frames: 1,
@@ -1803,17 +1993,20 @@ mod tests {
             bytes: (with.len() - h) as u64,
             ..o
         };
-        assert_eq!(obus(&with), want);
+        assert_eq!(walk(&with), want);
+        let mut payloads = Vec::new();
+        obus(&with, |p| payloads.push(p.to_vec()));
+        assert_eq!(payloads, [vec![6, 1, 2, 3, 0x80]]);
         // Before the sequence header or after the frame it is not placed.
-        assert!(!obus(&[&meta[..], s].concat()).placed);
-        assert!(!obus(&[s, &meta[..]].concat()).placed);
+        assert!(!walk(&[&meta[..], s].concat()).placed);
+        assert!(!walk(&[s, &meta[..]].concat()).placed);
         // A size past the sample, a truncated LEB128, padding and tile list OBUs.
-        assert!(!obus(&s[..s.len() - 1]).ok);
-        assert!(!obus(&[0x32, 0x80]).ok);
-        assert!(!obus(&obu(15, &[])).ok);
-        assert!(!obus(&obu(8, &[0])).ok);
+        assert!(!walk(&s[..s.len() - 1]).ok);
+        assert!(!walk(&[0x32, 0x80]).ok);
+        assert!(!walk(&obu(15, &[])).ok);
+        assert!(!walk(&obu(8, &[0])).ok);
         // Without a size field a tile group runs to the end of the sample.
-        let bare = obus(&[OBU_TILE_GROUP << 3, 1, 2, 3]);
+        let bare = walk(&[OBU_TILE_GROUP << 3, 1, 2, 3]);
         let want = Obus {
             frames: 0,
             bytes: 4,
@@ -2087,39 +2280,399 @@ mod tests {
 
     #[test]
     fn budget_and_cancel() {
-        let src = source();
-        let c = write(&src, &spec(&enc()));
-        let at = |max_alloc: usize| {
-            let limits = Limits { max_alloc };
-            check(
-                Cursor::new(src.as_slice()),
-                Cursor::new(c.as_slice()),
-                Some(24),
-                &limits,
-                &GO,
-            )
-        };
-        assert_eq!(at(0), Err(Error::LimitExceeded));
-        // `lo` fails and `hi` passes.
-        let (mut lo, mut hi) = (0, L.max_alloc);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if at(mid).is_ok() {
-                hi = mid;
-            } else {
-                lo = mid;
+        // A plain source, and one with SEI messages in its `hvcC` and samples.
+        let (sei_src, sei_copy) = hdr_pair();
+        let plain = source();
+        let plain_copy = write(&plain, &spec(&enc()));
+        for (src, c) in [(plain, plain_copy), (sei_src, sei_copy)] {
+            let at = |max_alloc: usize| {
+                let limits = Limits { max_alloc };
+                let (s, c) = (Cursor::new(src.as_slice()), Cursor::new(c.as_slice()));
+                check(s, c, false, Some(24), &limits, &GO)
+            };
+            assert_eq!(at(0), Err(Error::LimitExceeded));
+            // `lo` fails and `hi` passes.
+            let (mut lo, mut hi) = (0, L.max_alloc);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if at(mid).is_ok() {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
             }
+            assert!(at(hi).is_ok_and(|a| a.metadata == ok(0, -1)));
+            assert_eq!(at(lo), Err(Error::LimitExceeded));
+            let stop = AtomicBool::new(true);
+            let (s, c) = (Cursor::new(src.as_slice()), Cursor::new(c.as_slice()));
+            assert_eq!(
+                check(s, c, false, Some(24), &L, &stop),
+                Err(Error::Cancelled)
+            );
         }
-        assert!(at(hi).is_ok());
-        assert_eq!(at(lo), Err(Error::LimitExceeded));
-        let stop = AtomicBool::new(true);
+    }
+
+    // The metadata OBUs against the source's SEI messages.
+
+    /// A NAL unit of `nal_type` (layer 0, `nuh_temporal_id_plus1` 1) with the RBSP `rbsp`,
+    /// escaped.
+    fn nal(nal_type: u8, rbsp: &[u8]) -> Vec<u8> {
+        [vec![nal_type << 1, 1], escape(rbsp)].concat()
+    }
+
+    /// A `payloadType` or `payloadSize` (H.265 7.3.5): bytes of 0xFF, then the rest.
+    fn ff(mut v: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while v >= 255 {
+            out.push(0xFF);
+            v -= 255;
+        }
+        out.push(v as u8);
+        out
+    }
+
+    /// A prefix (39) or suffix (40) SEI NAL unit of the messages `msgs`.
+    fn sei_nal(nal_type: u8, msgs: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut rbsp = Vec::new();
+        for &(ty, p) in msgs {
+            rbsp.extend(ff(ty as usize));
+            rbsp.extend(ff(p.len()));
+            rbsp.extend_from_slice(p);
+        }
+        rbsp.push(0x80);
+        nal(nal_type, &rbsp)
+    }
+
+    /// The SPS NAL unit of the [`hvcc_sps`] of `s`.
+    fn sps_nal(s: &Sps) -> Vec<u8> {
+        hvcc_sps(s)[8 + 28..].to_vec()
+    }
+
+    /// The [`hvcc_of`] of [`SPS`].
+    fn hvcc_with(extra: &[Vec<u8>]) -> Vec<u8> {
+        hvcc_of(&SPS, extra)
+    }
+
+    /// A 64x48 `hvc1` source of the `hvcC` `hvcc` whose samples are `samples` (NAL units with
+    /// 4-byte lengths), each padded with a filler NAL unit to one size, `gap` ticks apart at
+    /// 600, with the composition offsets `ctts`.
+    fn sei_source(hvcc: Vec<u8>, samples: &[Vec<u8>], gap: u32, ctts: Option<Vec<i32>>) -> Vec<u8> {
+        let size = samples.iter().map(Vec::len).max().unwrap() + 8;
+        let data: Vec<u8> = samples
+            .iter()
+            .flat_map(|s| {
+                let fill = [vec![38 << 1, 1], vec![0xFF; size - s.len() - 6]].concat();
+                [s.clone(), au(&[fill.as_slice()])].concat()
+            })
+            .collect();
+        let n = u32::try_from(samples.len()).unwrap();
+        let t = Timed {
+            id: 1,
+            handler: *b"vide",
+            entry: visual(b"hvc1", &[hvcc]),
+            ts: 600,
+            edits: Vec::new(),
+            stts: vec![gap; samples.len()],
+            ctts,
+            tkhd: n * gap,
+            mdhd: None,
+            size: u32::try_from(size).unwrap(),
+        };
+        [head_bytes(&data), moov(&[trak_timed(&t)])].concat()
+    }
+
+    /// The sample of `e` with metadata OBUs of the payloads `md` after its sequence header.
+    fn with_md(e: &Encoded, md: &[Vec<u8>]) -> Vec<u8> {
+        let h = e.sequence_header.len();
+        let obus: Vec<u8> = md.iter().flat_map(|p| obu(OBU_METADATA, p)).collect();
+        [&e.sample()[..h], &obus[..], &e.sample()[h..]].concat()
+    }
+
+    /// A copy of [`enc`] whose sample `i` carries the metadata OBU payloads `md[i]`.
+    fn md_copy(src: &[u8], md: &[Vec<Vec<u8>>]) -> Vec<u8> {
+        let e = enc();
+        let mut c = spec(&e);
+        c.samples = md.iter().map(|m| (with_md(&e, m), 20, KEY)).collect();
+        write(src, &c)
+    }
+
+    /// `[metadata_type] ++ data ++ [0x80]`.
+    fn md(metadata_type: u8, data: &[u8]) -> Vec<u8> {
+        [&[metadata_type][..], data, &[0x80][..]].concat()
+    }
+
+    /// `[6, payloadType] ++ data ++ [0x80]`.
+    fn private(ty: u8, data: &[u8]) -> Vec<u8> {
+        md(6, &[&[ty][..], data].concat())
+    }
+
+    const CLL: [u8; 4] = [0x03, 0xE8, 0x01, 0x90];
+
+    /// The MDCV and CLL of [`hdr_pair`] as metadata OBU payloads.
+    fn hdr() -> Vec<Vec<u8>> {
+        vec![md(2, &bt2020_av1()), md(1, &CLL)]
+    }
+
+    /// The metadata OBU payloads of frame 0 of [`hdr_pair`].
+    fn hdr_frame0() -> Vec<Vec<u8>> {
+        let udu = vec![private(5, b"x265 build"), private(5, b"first")];
+        [hdr(), udu].concat()
+    }
+
+    /// A source of three pictures with an MDCV, a CLL and a user data unregistered SEI (5) in
+    /// the `hvcC`, a 132 suffix SEI on each picture and a second 5 on picture 0, and its copy.
+    fn hdr_pair() -> (Vec<u8>, Vec<u8>) {
+        let pre = sei_nal(
+            39,
+            &[
+                (137, &bt2020()[..]),
+                (144, &CLL[..]),
+                (5, &b"x265 build"[..]),
+            ],
+        );
+        let hash = sei_nal(40, &[(132, &[0; 17][..])]);
+        let own = sei_nal(39, &[(5, &b"first"[..])]);
+        let first = au(&[&own[..], &SLICE[..], &hash[..]]);
+        let next = au(&[&SLICE[..], &hash[..]]);
+        let src = sei_source(hvcc_with(&[pre]), &[first, next.clone(), next], 20, None);
+        let copy = md_copy(&src, &[hdr_frame0(), hdr(), hdr()]);
+        (src, copy)
+    }
+
+    #[test]
+    fn metadata_passes() {
+        let (src, copy) = hdr_pair();
+        let a = go(&src, &copy).unwrap();
+        pass_but(&a, &[]);
+        assert_eq!(a.metadata, ok(0, -1));
+        // No SEI, no metadata.
+        let a = go(&source(), &write(&source(), &spec(&enc()))).unwrap();
+        assert_eq!(a.metadata, ok(0, -1));
+    }
+
+    #[test]
+    fn metadata_copy_failures() {
+        let (src, _) = hdr_pair();
+        let run = |f0: Vec<Vec<u8>>| go(&src, &md_copy(&src, &[f0, hdr(), hdr()])).unwrap();
+        let f0 = hdr_frame0();
+        let swapped = [vec![f0[1].clone(), f0[0].clone()], f0[2..].to_vec()].concat();
+        let hash = [f0.clone(), vec![private(132, &[0; 17])]].concat();
+        let mut flipped = f0.clone();
+        flipped[0][5] ^= 1;
+        let mut cut = f0.clone();
+        cut[1].pop();
+        let timecode = [f0.clone(), vec![md(5, &[1, 2, 3])]].concat();
+        // CLL before MDCV, a 132 carried, one byte flipped, the trailing 0x80 missing, a
+        // TIMECODE OBU, and the MDCV missing.
+        for x in [swapped, hash, flipped, cut, timecode, f0[1..].to_vec()] {
+            let a = run(x);
+            assert_eq!(a.metadata, fails(1, 0));
+            pass_but(&a, &["metadata"]);
+        }
+        // Two samples for three kept frames.
+        let e = enc();
+        let mut c = spec(&e);
+        c.samples = vec![(with_md(&e, &f0), 20, KEY), (with_md(&e, &hdr()), 40, KEY)];
+        let a = go(&src, &write(&src, &c)).unwrap();
+        assert_eq!(a.metadata, fails(4, -1));
+        // An MDCV from picture 1 on, whose copy sample 1 is not sync: `metadata` bit 1 and the
+        // `flags` sync bit.
+        let mdcv = sei_nal(39, &[(137, &bt2020()[..])]);
+        let plain = au(&[&SLICE[..]]);
+        let with = au(&[&mdcv[..], &SLICE[..]]);
+        let src = sei_source(hvcc_with(&[]), &[plain, with.clone(), with], 20, None);
+        let one = vec![md(2, &bt2020_av1())];
+        let mut c = spec(&e);
+        c.samples = vec![
+            (with_md(&e, &[]), 20, KEY),
+            (with_md(&e, &one), 20, 0x0241_0000),
+            (with_md(&e, &one), 20, KEY),
+        ];
+        let a = go(&src, &write(&src, &c)).unwrap();
+        assert_eq!(a.metadata, fails(2, 1));
+        assert_eq!(a.flags, fails(2, 1));
+        pass_but(&a, &["metadata", "flags"]);
+    }
+
+    #[test]
+    fn dropped_frames_carry_persisting_messages() {
+        // 60 fps at 600, decimated to 30: pictures 0, 2 and 4 are kept. The MDCV of dropped
+        // picture 1 goes on kept frames 1 and 2; the 5 of dropped picture 3 is lost, the 5 of
+        // picture 2 stays on its own frame.
+        let mdcv = sei_nal(39, &[(137, &bt2020()[..])]);
+        let udu = |text: &[u8]| sei_nal(39, &[(5, text)]);
+        let plain = au(&[&SLICE[..]]);
+        let samples = [
+            plain.clone(),
+            au(&[&mdcv[..], &SLICE[..]]),
+            au(&[&udu(&b"two"[..])[..], &SLICE[..]]),
+            au(&[&udu(&b"three"[..])[..], &SLICE[..]]),
+            plain.clone(),
+            plain,
+        ];
+        let src = sei_source(hvcc_with(&[]), &samples, 10, None);
+        let one = md(2, &bt2020_av1());
+        let frames = [vec![], vec![one.clone(), private(5, b"two")], vec![one]];
+        let copy = md_copy(&src, &frames);
+        let a = go(&src, &copy).unwrap();
+        pass_but(&a, &[]);
+        // With the full-frame-rate opt-in all six are kept: frames 1 and 2 differ, and the
+        // count.
         let r = check(
-            Cursor::new(src.as_slice()),
-            Cursor::new(c.as_slice()),
+            Cursor::new(&src),
+            Cursor::new(&copy),
+            true,
             Some(24),
             &L,
-            &stop,
+            &GO,
         );
-        assert_eq!(r, Err(Error::Cancelled));
+        assert_eq!(r.unwrap().metadata, fails(5, 1));
+    }
+
+    #[test]
+    fn persisting_messages_follow_presentation_order() {
+        // Decode order 0, 1, 2 at presentation times 0, 60, 40: the MDCV of decode sample 2
+        // (Display P3 primaries) is in effect before that of sample 1 (BT.2020).
+        let p3 = mdcv_bytes(
+            [13250, 34500, 7500, 3000, 34000, 16000, 15635, 16450],
+            10_000_000,
+            50,
+        );
+        let p3_av1 = mdcv_bytes(
+            [44564, 20972, 17367, 45220, 9830, 3932, 20493, 21561],
+            256_000,
+            82,
+        );
+        let mdcv = |p: &[u8]| sei_nal(39, &[(137, p)]);
+        let samples = [
+            au(&[&SLICE[..]]),
+            au(&[&mdcv(&bt2020()[..])[..], &SLICE[..]]),
+            au(&[&mdcv(&p3[..])[..], &SLICE[..]]),
+        ];
+        let src = sei_source(hvcc_with(&[]), &samples, 20, Some(vec![0, 40, 0]));
+        let frames = [vec![], vec![md(2, &p3_av1)], vec![md(2, &bt2020_av1())]];
+        let a = go(&src, &md_copy(&src, &frames)).unwrap();
+        assert_eq!(a.metadata, ok(0, -1));
+        // In decode order instead.
+        let frames = [vec![], vec![md(2, &bt2020_av1())], vec![md(2, &p3_av1)]];
+        let a = go(&src, &md_copy(&src, &frames)).unwrap();
+        assert_eq!(a.metadata, fails(1, 1));
+    }
+
+    #[test]
+    fn sei_grouped_by_picture() {
+        // A suffix SEI in the `hvcC` has no picture. A prefix SEI after the last slice of
+        // sample 0 waits for picture 1; a suffix SEI before the slice of sample 1 has no
+        // picture; one after it is picture 1's. A prefix SEI between two slice segments of
+        // picture 2 is its own, an SEI of layer 1 is skipped, and a suffix SEI after an end of
+        // sequence NAL unit has no picture. The payload of `own` needs emulation prevention.
+        let in_hvcc = sei_nal(40, &[(5, &b"hvcC suffix"[..])]);
+        let late = sei_nal(39, &[(5, &b"late"[..])]);
+        let early = sei_nal(40, &[(5, &b"early"[..])]);
+        let own_payload = [0, 0, 1, 0, 0, 2, 0, 0];
+        let own = sei_nal(40, &[(5, &own_payload[..])]);
+        let mid = sei_nal(39, &[(5, &b"mid"[..])]);
+        let mut layer1 = sei_nal(39, &[(5, &b"layer 1"[..])]);
+        layer1[1] = 0x09;
+        let next_slice = [0x26, 0x01, 0x00];
+        let eos = [36u8 << 1, 1];
+        let after = sei_nal(40, &[(5, &b"after"[..])]);
+        let samples = [
+            au(&[&SLICE[..], &late[..]]),
+            au(&[&early[..], &SLICE[..], &own[..]]),
+            au(&[
+                &layer1[..],
+                &SLICE[..],
+                &mid[..],
+                &next_slice[..],
+                &eos[..],
+                &after[..],
+            ]),
+        ];
+        let src = sei_source(hvcc_with(&[in_hvcc]), &samples, 20, None);
+        let frames = [
+            vec![],
+            vec![private(5, b"late"), private(5, &own_payload)],
+            vec![private(5, b"mid")],
+        ];
+        let a = go(&src, &md_copy(&src, &frames)).unwrap();
+        pass_but(&a, &[]);
+    }
+
+    #[test]
+    fn source_sei_errors() {
+        let copy = write(&source(), &spec(&enc()));
+        let run = |samples: Vec<Vec<u8>>, gap: u32| {
+            let src = sei_source(hvcc_with(&[]), &samples, gap, None);
+            go(&src, &copy).map(|_| ())
+        };
+        let one = |n: &[u8]| vec![au(&[n, &SLICE[..]]); 3];
+        let err = |f: Feature| -> Result<(), Error> { Err(Error::Unsupported(f)) };
+        let msg = |ty: u32, p: &[u8]| sei_nal(39, &[(ty, p)]);
+        let t35 = msg(4, &[0xB5, 0x00, 0x3B, 0x00, 0x01][..]);
+        assert_eq!(run(one(&t35[..]), 20), err(Feature::DolbyVision));
+        // Another T.35 message (HDR10+), frame packing (45) and an extended type (256).
+        let hdr10plus = msg(4, &[0xB5, 0x00, 0x3C, 0x00, 0x01][..]);
+        for m in [hdr10plus, msg(45, &[0u8][..]), msg(256, &[0u8][..])] {
+            assert_eq!(run(one(&m[..]), 20), err(Feature::Sei));
+        }
+        // An MDCV of 23 or 25 bytes, a CLL of 3 or 5.
+        let b = bt2020();
+        let long = [b.clone(), vec![0]].concat();
+        for m in [
+            msg(137, &b[..23]),
+            msg(137, &long[..]),
+            msg(144, &CLL[..3]),
+            msg(144, &[1u8, 2, 3, 4, 5][..]),
+        ] {
+            assert_eq!(run(one(&m[..]), 20), Err(Error::Malformed));
+        }
+        // A message on a dropped picture (60 fps, picture 1) is an error too.
+        let mut samples = vec![au(&[&SLICE[..]]); 6];
+        samples[1] = au(&[&msg(45, &[0u8][..])[..], &SLICE[..]]);
+        assert_eq!(run(samples, 10), err(Feature::Sei));
+        // A NAL unit length past the sample, and a `forbidden_zero_bit`.
+        assert_eq!(
+            run(vec![vec![0u8, 0, 0xFF, 0xFF]; 3], 20),
+            Err(Error::Malformed)
+        );
+        let forbidden = [0xA6u8, 0x01, 0x80];
+        assert_eq!(run(one(&forbidden[..]), 20), Err(Error::Malformed));
+        // An SPS in a sample: the same one passes; another size, depth or colour does not.
+        assert_eq!(run(one(&sps_nal(&SPS)[..]), 20), Ok(()));
+        let vui = Some(Vui {
+            full_range: false,
+            codes: Some((9, 14, 9)),
+            loc: None,
+        });
+        for (s, f) in [
+            (Sps { width: 48, ..SPS }, Feature::Size),
+            (
+                Sps {
+                    depth: (10, 10),
+                    ..SPS
+                },
+                Feature::ChromaOrDepth,
+            ),
+            (Sps { vui: None, ..SPS }, Feature::Colour),
+            (Sps { vui, ..SPS }, Feature::Colour),
+        ] {
+            assert_eq!(run(one(&sps_nal(&s)[..]), 20), err(f));
+        }
+        // Only the SPS a picture uses is checked: one replaced before the next slice, or one
+        // after the last slice, passes.
+        let wide = sps_nal(&Sps { width: 48, ..SPS });
+        let replaced = vec![au(&[&wide[..], &sps_nal(&SPS)[..], &SLICE[..]]); 3];
+        assert_eq!(run(replaced, 20), Ok(()));
+        let mut unused = vec![au(&[&SLICE[..]]); 3];
+        unused[2] = au(&[&SLICE[..], &wide[..]]);
+        assert_eq!(run(unused, 20), Ok(()));
+        // A slice of PPS 1, which was never sent.
+        let pps1 = [0x26u8, 0x01, 0x90];
+        assert_eq!(run(one(&pps1[..]), 20), Err(Error::Malformed));
+        // A second, equal SPS in the `hvcC` passes.
+        let slices = vec![au(&[&SLICE[..]]); 3];
+        let src = sei_source(hvcc_with(&[sps_nal(&SPS)]), &slices, 20, None);
+        assert_eq!(go(&src, &copy).map(|_| ()), Ok(()));
     }
 }

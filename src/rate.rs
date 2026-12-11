@@ -160,13 +160,18 @@ impl Order {
     /// `Unsupported(Timing)` for a `pts` outside `i64` or below the last one popped (a reorder
     /// deeper than 16 frames).
     pub(crate) fn push(&mut self, p: i128) -> Result<Option<i128>, Error> {
+        Ok(self.push_indexed(p)?.map(|(p, _)| p))
+    }
+
+    /// [`push`](Self::push), returning the `pts` with its decode index.
+    pub(crate) fn push_indexed(&mut self, p: i128) -> Result<Option<(i128, u64)>, Error> {
         if i64::try_from(p).is_err() || self.last.is_some_and(|last| p < last) {
             return Err(Error::Unsupported(Feature::Timing));
         }
         self.heap.push(Reverse((p, self.index)));
         self.index = self.index.saturating_add(1);
         Ok(if self.heap.len() == ORDER {
-            self.pop()
+            self.pop_indexed()
         } else {
             None
         })
@@ -174,9 +179,14 @@ impl Order {
 
     /// Pops the smallest `pts`: after the last push, this drains the heap.
     pub(crate) fn pop(&mut self) -> Option<i128> {
-        let Reverse((p, _)) = self.heap.pop()?;
+        self.pop_indexed().map(|(p, _)| p)
+    }
+
+    /// [`pop`](Self::pop), returning the `pts` with its decode index.
+    pub(crate) fn pop_indexed(&mut self) -> Option<(i128, u64)> {
+        let Reverse((p, i)) = self.heap.pop()?;
         self.last = Some(p);
-        Some(p)
+        Some((p, i))
     }
 
     /// Empties the order for another walk, keeping its buffer.
