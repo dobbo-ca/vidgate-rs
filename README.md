@@ -1,5 +1,38 @@
 # vidgate-rs
 
-A pure-Rust quality gate for video copies. Status: first module in progress (SSIMULACRA2).
+A quality gate for video copies, in pure Rust: std only, no dependencies, no `unsafe`.
 
-Licence: MIT (see LICENSE).
+Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjxl v0.11.2.
+
+## Status
+
+- SSIMULACRA2 is ported operation for operation: f32 and f64 where libjxl uses them, and fused
+  multiply-adds where libjxl's x86-64 build fuses them (`docs/ssimulacra2.md`).
+- CI compares it with the libjxl tool on 272 synthetic pairs, with a bound of 0.001 on the score
+  difference (`docs/testing.md`).
+- Alpha input and score histograms are not implemented yet.
+
+## API
+
+```rust,ignore
+use std::sync::atomic::AtomicBool;
+use vidgate::{Image, Limits, Ssimulacra2};
+
+// Buffers for one frame size, allocated once: 72·W·H + 24·W bytes (142 MiB at 1080p).
+let mut scorer = Ssimulacra2::new(1920, 1080, &Limits { max_alloc: 160 << 20 })?;
+let cancel = AtomicBool::new(false);
+// Interleaved sRGB RGB, 8-bit (Image::Rgb8) or 16-bit (Image::Rgb16); reused for every pair.
+let score: f64 = scorer.score(Image::Rgb8(&reference), Image::Rgb8(&distorted), &cancel)?;
+```
+
+The score is 100 for identical frames and lower for worse ones. It is not symmetric: the
+reference goes first.
+
+The errors are the codes `TooSmall`, `SizeMismatch`, `LimitExceeded` and `Cancelled`.
+
+`examples/score.rs` scores two PPM files the way `ssimulacra2 a.ppm b.ppm` does.
+
+## Licence
+
+MIT (`LICENSE`). `src/ssimulacra2.rs` is a port of libjxl code. libjxl is under the BSD-3-Clause
+licence, and its copyright notice and licence text are in `NOTICE`.
