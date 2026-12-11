@@ -297,7 +297,8 @@ every copy sample and at every source NAL unit.
   extensions are `Codec`. The hevc-rs size limits are `Size`.
 - An SEI NAL unit, in a sample or in the `hvcC`, that is not one or more whole
   `sei_message()`s followed by exactly the 0x80 trailing byte is `Malformed`: the rule vidcopy-rs
-  applies through the hevc-rs `strict_sei` option, so a source the copy would refuse is refused.
+  applies through the hevc-rs `strict_sei` option. That option also refuses a picture hash that no
+  check could use; this check does not look at picture hashes (the reference path does).
   An `hvcC` suffix SEI is left out, as by vidcopy-rs.
 - The SPS of a picture is checked in decode order as the sample is scanned, and its SEI
   messages in presentation order, so for a source with several errors the one returned can

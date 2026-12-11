@@ -156,7 +156,8 @@ pub(crate) struct Source {
 /// sample and at every source NAL unit.
 ///
 /// A copy that breaks a rule fails a [`Check`]. With no single `av01` video track with an
-/// `av1C`, `config` fails and the other checks do not run. When the reader refuses a unit,
+/// `av1C`, `config` fails and the other checks do not run. When the reader refuses a unit or finds
+/// an inter or switch frame,
 /// `frames` fails, the bitstream walk stops there and `flags`, `limits` and `metadata` do not
 /// run. The source is read to its end in every case.
 ///
@@ -763,7 +764,7 @@ struct Walk<'a> {
     limits: Fails,
     /// The sequence header of `configOBUs`, else of the first unit that has one.
     seq: Option<SequenceFacts>,
-    /// The reader refused a unit: the bitstream walk stopped there.
+    /// The reader refused a unit or found an inter or switch frame: the bitstream walk stopped.
     broken: bool,
     /// The `base_q_idx` of [`Params::q`].
     q: u8,

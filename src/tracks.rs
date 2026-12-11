@@ -2829,14 +2829,15 @@ mod tests {
         let p = find(&c, b"sgpd", 0);
         c[p + 21] = 0xFE;
         assert_eq!(unequal(&src, &c), one("moov/trak@2/mdia/minf/stbl/sgpd#0"));
-        // A source `tref`, which a copy does not have.
+        // A source `tref`: the writer copies it, and a copy without it fails.
         let tref = bx(b"tref", &bx(b"chap", &be(&[2])));
         let x = Extra {
             trak: vec![tapt(&DIMS), tref],
             ..video_extra()
         };
         let s = src_of(&video(&kids()), &x, &audio(), &audio_extra());
-        assert_eq!(unequal(&s, &copy(&s)), one("moov/trak@1/tref#0"));
+        assert_eq!(unequal(&s, &copy(&s)), (ok(7, 0), Vec::new()));
+        assert_eq!(unequal(&s, &good), one("moov/trak@1/tref#0"));
         // Boxes of the audio track that a copy does not carry: one in `stbl` that is not a sample
         // table, and a video media header. Padding is not compared.
         let with = |x: Extra| src_of(&video(&kids()), &video_extra(), &audio(), &x);
