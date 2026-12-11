@@ -140,8 +140,7 @@ const RING: usize = 18;
 /// Errors, for the source: `Unsupported(Timing)` for a video timescale of 0, an empty edit
 /// before an edit at a `media_time` above 0 on the video or an audio track, a video empty edit
 /// with a shift `S` above 0 (the copy would carry `[(E, -1), (seg, S)]`; for an `av01` copy `S`
-/// is the source's `max(0, -p0)`), an empty edit on
-/// any track in a movie of timescale 0, and the
+/// is the source's `max(0, -p0)`), an empty edit on any track in a movie of timescale 0, and the
 /// [`end`] and [`rate::plan`] rules; `Unsupported(EditListRate)` for an edit of any track
 /// with a media rate other than 1; `Unsupported(EditList)` for an edit list other than one
 /// edit, or one empty edit and one edit, or for a track that is not video whose media ends at
@@ -959,7 +958,8 @@ mod tests {
             assert_eq!(t.pts.summary, [1 << 1, -1]);
             assert_eq!(t.edit_list.summary, if mt == 0 { [1 << 4, 1] } else { [0, 0] });
         }
-        // A source with p0 < 0 (pts -10 to 30) and a lead, copied as `av01` has S = 10 > 0: refused.
+        // A source with p0 < 0 (pts -10 to 30) and a lead, copied as `av01`, has S = 10 > 0:
+        // refused.
         let mut v = video(600, &[10; 5], Some(&[-10; 5][..]));
         v.edits = vec![(26, -1, R1), (100, 0, R1)];
         v.tkhd = 126;

@@ -91,9 +91,7 @@ presentation walk or edit-copy helpers.
    `-1` on the empty edit): `Unsupported(EditList)`.
 3. The video track and every `soun` track: with `E` the empty edit's duration (0 without one),
    `E > 0` and the edit's `media_time > 0` is `Unsupported(Timing)` (an empty edit with
-   `media_time`; rate design section 7.3). A video track with `E > 0` and a shift `S > 0` is the
-   same error (the copy would carry `[(E, -1), (seg, S)]`): for an `av01` copy `S` is the
-   expected `max(0, -p0)` of the source, for another codec the measured one. An empty edit on any
+   `media_time`; rate design section 7.3). An empty edit on any
    track with `mvhd_ts = 0` is `Unsupported(Timing)`; for a track that is not video
    `tracks::check` gives the same error.
 4. Every track that is not video, with an edit whose `segment_duration` is above 0: the media ends
@@ -102,6 +100,10 @@ presentation walk or edit-copy helpers.
    An edit that is the media rounded up to the next movie tick is accepted.
 5. No video samples: `Unsupported(VideoTrackCount)`; the `timing::end` and `rate::plan` timing
    rules: `Unsupported(Timing)`.
+6. After the copy walk: a video track with `E > 0` and a shift `S > 0` is `Unsupported(Timing)`
+   (the copy would carry `[(E, -1), (seg, S)]`). For an `av01` copy `S` is the expected
+   `max(0, -p0)` of the source; for another codec it is the measured one, so this check uses the
+   copy.
 
 ## Rules
 
@@ -178,10 +180,11 @@ copy written by isobmff-rs's `MovieWriter`):
   `media_time` 1 (bit 4 and the A/V offset), a media rate 2 on the empty edit (bit 2), an empty
   edit in the copy of a source with none or with `E = 0` (bits 0 and 3). An `av01` copy with the
   samples shifted by `E'` = 16 fails `pts` bit 1, and bit 4 when its edit is not shifted to match;
-  shifted by 1 at `ts` 100, it fails `pts` bit 1 and bit 4. A source with `p0 < 0` and a lead is
-  `Timing`.
+  shifted by 1 at `ts` 100, it fails `pts` bit 1 and bit 4. A source with `p0 < 0` and a lead,
+  copied as `av01`, is `Timing`.
 - A lead before `media_time` (video and audio) is `Timing`, and so is the same vector with `S` 10
-  (copy `[(26, -1), (100, 10)]`); with `E = 0` the edit is copied with `media_time` 15. `ts` 100
+  copied by a non-`av01` copy (`[(26, -1), (100, 10)]`); with `E = 0` the edit is copied with
+  `media_time` 15. `ts` 100
   and `E = 5` keep the 5 and the media unshifted.
 - Audio edit lengths (`ts` 48000, 2048 ticks after the priming, 25.6 ticks at `mvhd_ts` 600): 20 and
   26 copied, another length fails bit 7, 27 is `EditList`; an edit of 50 after an empty edit of 26 is
