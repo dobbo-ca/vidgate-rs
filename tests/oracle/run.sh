@@ -5,8 +5,8 @@
 # CI only: the `oracle` stage of .github/ci/Dockerfile runs
 #   sh run.sh SCORE_BIN SSIMULACRA2_BIN WORK_DIR
 # on the Debian 12.0 snapshot image with ffmpeg 7:5.1.3-1. The images are ffmpeg lavfi sources
-# written as 8-bit binary PPM (P6), so both scorers read the same sRGB samples; nothing is
-# downloaded.
+# written as 8-bit binary PPM (P6), and as 16-bit P6 (maxval 65535) for the pairs of 10-bit
+# HLG, PQ and SDR frames, so both scorers read the same sRGB samples; nothing is downloaded.
 set -eu
 
 score=$1
@@ -81,6 +81,54 @@ done
 for size in 1280x720 1920x1080; do
 	for name in testsrc2 mandelbrot noise; do
 		pairs "$name" "$size"
+	done
+done
+
+# The zscale graph from 10-bit narrow-range Y'CbCr of matrix $1 and transfer $2 (zscale's names)
+# to 16-bit sRGB-encoded RGB: the graph of tests/oracle/colour.sh, which holds it to the crate's
+# conversion (docs/reference.md, Conversion to the SSIMULACRA2 input).
+rgb16() {
+	echo "zscale=f=point:cin=center:min=$1:tin=$2:rin=limited:pin=2020:t=$2:p=2020,format=gbrp16le,zscale=agamma=0:npl=1000:tin=$2:pin=2020:t=iec61966-2-1:p=2020"
+}
+
+# Writes ref.yuv (10-bit, size $1) through the Y'CbCr graph $2 and the conversion $3 to $4, a P6
+# PPM with maxval 65535.
+ppm16() {
+	ff -filter_threads 1 -f rawvideo -pix_fmt yuv420p10le -video_size "$1" -i ref.yuv \
+		-vf "$2,$3" -frames:v 1 -update 1 -pix_fmt rgb48be "$4"
+}
+
+# 16-bit pairs: one frame of reference source $2 at size $3 as 10-bit Y'CbCr read with the codes
+# of $1 (matrix $4, transfer $5), each distortion made in Y'CbCr, both images converted.
+pairs16() {
+	conv=$(rgb16 "$4" "$5")
+	ff -f lavfi -i "$(source_graph "$2" "$3")" -frames:v 1 -pix_fmt yuv420p10le -f rawvideo ref.yuv
+	ppm16 "$3" null "$conv" ref.ppm
+	w=${3%x*}
+	h=${3#*x}
+	for d in same blur rescale bits8 shift; do
+		case $d in
+		same) g=null ;;
+		blur) g=gblur=sigma=1.5 ;;
+		rescale) g="scale=$((w / 2)):$((h / 2)):flags=bicubic,scale=$w:$h:flags=bicubic" ;;
+		bits8) g=format=yuv420p,format=yuv420p10le ;;
+		shift) g="pad=iw+2:ih:2:0,crop=iw-2:ih:0:0" ;;
+		esac
+		ppm16 "$3" "$g" "$conv" dist.ppm
+		a=$("$oracle" ref.ppm dist.ppm 2>/dev/null) || a=fail
+		b=$("$score" ref.ppm dist.ppm 2>/dev/null) || b=fail
+		printf '%s %s %s\n' "${1}_${2}_${3}_$d" "$a" "$b" >> results.txt
+		rm -f dist.ppm
+	done
+	rm -f ref.yuv ref.ppm
+}
+
+# HLG and PQ with the BT.2020 matrix, SDR with BT.709; even sizes, as zimg needs for 4:2:0.
+for size in 32x18 640x360; do
+	for name in testsrc2 gradients noise; do
+		pairs16 hlg "$name" "$size" 2020_ncl arib-std-b67
+		pairs16 pq "$name" "$size" 2020_ncl smpte2084
+		pairs16 sdr "$name" "$size" 709 709
 	done
 done
 

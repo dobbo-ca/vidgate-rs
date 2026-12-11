@@ -48,6 +48,10 @@
 pub mod av1;
 mod boxes;
 pub mod census;
+// The conversion to the SSIMULACRA2 input (`docs/reference.md`, step 3). Its caller, the scoring
+// of `reference::check` inside `check_av1`, comes with step 4 of that plan.
+#[allow(dead_code)]
+mod colour;
 mod dolby;
 pub mod entry;
 mod hash;
@@ -60,6 +64,10 @@ pub mod record;
 #[allow(dead_code)]
 mod reference;
 pub mod scale;
+// The scores of the reference path (`docs/reference.md`, step 3). Their caller,
+// `reference::check` inside `check_av1`, comes with step 4 of that plan.
+#[allow(dead_code)]
+mod score;
 mod sei;
 pub mod sha256;
 pub mod ssimulacra2;
