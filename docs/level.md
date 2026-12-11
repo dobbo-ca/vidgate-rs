@@ -89,7 +89,9 @@ this schedule the buffer never holds more than `buffer` bits, so the run is equi
 
 For a copy, `bit_rate` is the cap (`MaxBR * 1000` of the level, or a lower cap) and `buffer` is
 `MaxCPB * 1000` of the level (`CpbVclFactor` 1000 for Main and Main 10; every row's products fit
-`u32`). The result is `Ok(None)`, or `Ok(Some(n))` for the first unit that underflows.
+`u32`). `HevcLevel::cpb_vcl` gives the pair `(MaxBR * 1000, MaxCPB * 1000)`: the rate from
+`MaxBR`, the size from `MaxCPB`. The VCL factors (1000) are below the NAL factors (1100), so a
+stream that passes with them also passes the NAL-unit limits. The result is `Ok(None)`, or `Ok(Some(n))` for the first unit that underflows.
 
 ## `level::au_size`
 
