@@ -63,11 +63,16 @@ among same-type siblings after the last step and after any other step whose inde
    provider 0x003B is Dolby Vision). A prefix or OBU that runs past its sample, a truncated
    LEB128 or a T.35 payload too short for its codes is `Malformed`. AVC samples are not
    scanned.
-7. Any edit list other than `[]`, `[edit]` or `[empty, edit]`, or an empty edit on a track that
-   is not video in a movie whose `mvhd` timescale is 0: `Unsupported(EditList)`.
-8. An `mvhd`, `tkhd` or `mdhd` not of version 0 or 1 or too short for its fields, an `stbl`
-   `sbgp` whose runs do not fit it, or top-level boxes that do not tile the file (a damaged
-   tail): `Malformed`, from the crate's own reader.
+7. Any edit list other than `[]`, `[edit]` or `[empty, edit]`: `Unsupported(EditList)`. An
+   empty edit on a track that is not video in a movie whose `mvhd` timescale is 0:
+   `Unsupported(Timing)`, as `timing::check` reports it (its lead in the track timescale cannot
+   be worked out).
+8. An `mvhd`, `tkhd` or `mdhd` not of version 0 or 1 or too short for its fields, or an `stbl`
+   `sbgp` whose runs do not fit it: `Malformed`, from the crate's own reader.
+9. In one walk of the top-level boxes, in file order: a `trak/mdia/minf/hdlr` whose component
+   type (the 4 bytes after version and flags) is not `dhlr`, the QuickTime data handler:
+   `Unsupported(SampleTable)`; one too short for that field, or top-level boxes that do not
+   tile the file (a damaged tail): `Malformed`.
 
 All of them run before the copy is read, so a source error is reported even when the copy
 cannot be read.
@@ -115,7 +120,7 @@ has not, fails.
 | 2 | the copy video `tkhd` width or height is not the source's scaled by the entry sizes, `(2 * v * new + src) / (2 * src)` |
 | 3 | an `mdhd`'s flags, times, timescale, language or `pre_defined` differ |
 | 4 | the `mdhd` duration of a copy track that is not video is not the sum of its sample durations |
-| 5 | a copy `tkhd` duration is not, in the movie timescale, the media duration rounded up (no edits), or the sum of the edit durations, where a last edit of 0 runs from its `media_time` to the end of the media, rounded up; a copy `mdhd` timescale of 0 fails |
+| 5 | a copy `tkhd` duration is not, in the movie timescale, the media duration rounded up (no edits), or the sum of the edit durations, where a last edit with `segment_duration` 0 runs from its `media_time` to the end of the media, rounded up (for every track, video included); a copy `mdhd` timescale of 0 fails |
 | 6 | the copy `mvhd` duration or `mehd` `fragment_duration` is not the largest copy `tkhd` duration, or there is no `mehd` |
 
 **`rotation`**: the `tkhd` matrix of each source track equals its copy's.
@@ -167,9 +172,17 @@ real size there; a box in one file only is unequal. The boxes the writer rebuild
 | `minf` | `vmhd`, `smhd`, `dinf`; the video `stbl` |
 | `stbl` | everything but `stsd` and `sgpd` |
 
-So `udta`, `meta`, `uuid`, each `hdlr`, the audio `stsd` and `sgpd` are compared. A QuickTime
-`minf` `hdlr` (the data handler of a MOV file) is not in a copy, so the copies of MOV sources
-fail with that one path.
+Some boxes are removed because they would be invalid in the copy. They are skipped in the source
+and must be absent from the copy, where each one is unequal:
+
+| Level | Removed | Why |
+|---|---|---|
+| top | `pnot` | it points to a QuickTime preview atom, which is not copied |
+| `moov` | `iods` | its values describe the source codecs |
+| `minf` | `hdlr` | the QuickTime data handler; the copy rebuilds `minf` like `dinf`, without one, and source check 9 holds the source's to `dhlr` |
+
+So `udta`, `meta`, `uuid`, the `mdia` `hdlr`, the audio `stsd` and `sgpd` are compared. Any
+other box the walk does not list is compared too, so one in one file only is unequal.
 
 **`sidx`**
 
@@ -222,19 +235,34 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
   sample byte, a group index of the second fragment, the `sidx` earliest presentation time, an
   audio handler, a renamed `uuid` (paths `uuid#0` and `uuie#0`), Dolby T.35 OBUs and a broken
   OBU in the copy samples, a copy with no video track.
-- One copy failure per rule bit, with its exact bitmask, except `samples` bit 5 (the writer's
-  `tfhd` has no `sample_description_index` to patch): tracks added, dropped or renumbered and an `sbgp` in a
-  video `traf`; audio sample counts, durations, flags, decode times, sample groups, tables and
-  the edit of a track that is neither video nor audio; `mvhd`, `tkhd` and `mdhd` fields, a
-  `tkhd` duration rounded down (62.5 ms is 63) or past an offset edit, `mehd` wrong or missing;
-  an identity and an audio matrix; each `colr` bit; each `entry` bit, including a `dvvC` that
-  also fails `dolby`, and a `clap` of 3832/3 that passes at 1916/3; each `aperture` bit; the
-  metadata paths of a changed `udta`, an added `moov` `uuid`, the audio entry and `sgpd`, a
-  source `tref` and a QuickTime `minf` `hdlr`; each `sidx` bit.
+- One copy failure per rule bit, with its exact bitmask: tracks added, dropped or renumbered
+  and an `sbgp` in a video `traf`; audio sample counts, durations, flags, decode times, sample
+  groups, tables and the edit of a track that is neither video nor audio; `samples` bit 5 on a
+  hand-built pair, an audio track of two entries whose fragment takes entry 2 from its `trex`
+  default `sample_description_index` (the writer's `tfhd` has none); `mvhd`, `tkhd` and `mdhd`
+  fields, a `tkhd` duration rounded down (62.5 ms is 63; 1001 ticks at 600 are 1669 at 1000,
+  not 1668, which also fails the `mvhd` and `mehd` durations) or past an offset edit, a copy
+  `mdhd` timescale of 0 past an offset edit, `mehd` wrong or missing, and a video width whose
+  scaled value is fractional (64 + 1/65536 at 64 is 32 + 1/65536 at 32, half up, not 32); an
+  identity and an audio matrix; each `colr` bit; each `entry` bit, including a `dvvC` that also
+  fails `dolby`, no `av1C`, and a `clap` of 3832/3 that passes at 1916/3; each `aperture` bit;
+  the metadata paths of a changed `udta`, an added `moov` `uuid`, the audio entry and `sgpd`, a
+  source `tref`, and a `minf` `hdlr`, an `iods` and a `pnot` in the copy (the same three in the
+  source pass); each `sidx` bit, and a wrong timescale, `first_offset` 4, a reference count of
+  1 for 2 `moof` boxes, the first `referenced_size` 1 more or 1 less, a second `sidx` at the end
+  of the file, the one `sidx` after the `moof` boxes and a first video sample that is not sync.
+- `scale` rounds half up: a `clef` width of 1916.0 from 1920 to 1280 is `0x04FD5555`
+  (1277.33..), and 3 from 2 to 1 is 2.
+- The `sidx` of copies whose video edit has `media_time` 10, 30 and 50 with the first sample at
+  decode time 20: EPT 10 and durations 20, 20; EPT 0 and 10, 20; EPT 0 and 0, 10, the 30 ticks
+  before the edit carried from the first reference into the second. An EPT of 20 for the first
+  and a second duration of 20 for the last fail.
 - Sources that pass: `udta` boxes of size 0 at the top level and at the end of `moov`, a
-  `skip` in `moov`, an `avc1` entry (not scanned). More source errors: an ICC `colr`, two
-  entries, a `dvh1` entry, a `dvvC` child, Dolby T.35 OBUs in AV1 samples, `tapt` boxes with an
-  `abcd` child, a repeated `clef`, two `tapt` and a 21-byte child, and an empty edit in a movie
-  of timescale 0 against a copy that cannot be read.
+  `skip` in `moov`, an `avc1` entry (not scanned), a `dhlr` `minf` `hdlr`, an `iods` and a
+  `pnot`. More source errors: an ICC `colr`, two entries, a `dvh1` entry, a `dvvC` child, Dolby
+  T.35 OBUs in AV1 samples, `tapt` boxes with an `abcd` child, a repeated `clef`, two `tapt` and
+  a 21-byte child, an `mhlr` `minf` `hdlr`, an audio `traf` with an `sbgp` or an `sgpd` (a copy
+  as the source), and an empty edit in a movie of timescale 0 against a copy that cannot be
+  read: `Timing`, and with the edit at media time 10 `timing::check` says `Timing` too.
 - The HEVC NAL and AV1 OBU scans; `BoxPath` printing; `max_alloc` 0, the budget one byte below
   what the check needs, and the cancel flag.

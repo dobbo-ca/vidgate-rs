@@ -88,7 +88,8 @@ pub enum Feature {
     /// Timescale 0, a presentation time outside `i64`, a reorder deeper than 16 frames, an end
     /// of the source before the last presentation time (or at or before 0 with no edit list), or
     /// an empty edit that shifts a video or audio track whose next edit starts past media time 0
-    /// (or with a movie timescale of 0).
+    /// (or with a movie timescale of 0); for [`tracks::check`], an empty edit on any track that
+    /// is not video in a movie of timescale 0.
     Timing,
     /// No video track, or no video samples.
     VideoTrackCount,
@@ -107,7 +108,8 @@ pub enum Feature {
     /// one each of `clef`, `prof` and `enof` of 20 bytes.
     ApertureBox,
     /// A track that is not video with a sample table the copy does not carry (`sdtp`, `padb`,
-    /// `stdp`, `subs`, `stps`, `stsh`, `saiz`, `saio`) or a sample group box in a fragment.
+    /// `stdp`, `subs`, `stps`, `stsh`, `saiz`, `saio`) or a sample group box in a fragment, or a
+    /// `minf` `hdlr` that is not a QuickTime data handler (`dhlr`).
     SampleTable,
     /// A Dolby Vision sample entry, configuration box, HEVC RPU NAL unit or AV1 metadata OBU.
     DolbyVision,

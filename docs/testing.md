@@ -99,9 +99,9 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   `frame_count`, `pts`, `edit_list` and `av_offset` all run and pass, `frame_count` is
   `[K, K]` with K the kept frame count above, and `av_offset` compares the video track plus the
   AAC track of the two `_full` fixtures;
-- `tracks::check` of each copy against its source fixture: every check runs and passes, except
-  `metadata` on the copies of the three MOV sources, which fails with the one unequal path
-  `moov/trak@1/mdia/minf/hdlr#0` (the QuickTime data handler a copy does not carry). The `sidx`
+- `tracks::check` of each copy against its source fixture: every check runs and passes,
+  `metadata` included (the QuickTime data handler in the `minf` of the three MOV sources is
+  left out of a copy, `docs/tracks.md`). The `sidx`
   summaries are `[1, 0]`, `[1, 0]`, `[1, 0]`, `[2, 0]` and `[1, 0]` (references), the
   `rotation` summaries `[1, 0]`, `[1, 0]`, `[1, 0]`, `[2, 0]` and `[2, 0]` (tracks compared),
   and the `dolby` summaries `[60, 0]`, `[60, 0]`, `[30, 0]`, `[120, 0]` and `[60, 0]` (samples

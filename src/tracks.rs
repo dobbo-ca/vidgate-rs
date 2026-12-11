@@ -197,9 +197,12 @@ struct Source<'m> {
 /// box in a fragment; `Unsupported(DolbyVision)` for any Dolby Vision signal,
 /// `Unsupported(Codec)` for a video entry the scan cannot read, and [`Error::Malformed`] for an
 /// HEVC or AV1 sample whose framing does not tile it; `Unsupported(EditList)` for an edit list
-/// shape other than `[]`, `[edit]` or `[empty, edit]`, or an empty edit on a track that is not
-/// video in a movie of timescale 0; [`Error::Malformed`] for an `mvhd`, `tkhd`, `mdhd` or `stbl`
-/// `sbgp` the own reader cannot read, or a damaged tail. These run before the copy is read. For
+/// shape other than `[]`, `[edit]` or `[empty, edit]`; `Unsupported(Timing)` for an empty edit
+/// on a track that is not video in a movie of timescale 0; [`Error::Malformed`] for an `mvhd`,
+/// `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read; then, in one walk of the top-level
+/// boxes, `Unsupported(SampleTable)` for a `minf` `hdlr` that is not a QuickTime data handler
+/// (`dhlr`) and [`Error::Malformed`] for one too short to say or a damaged tail. These run
+/// before the copy is read. For
 /// either file: [`Error::Container`], [`Error::Malformed`] (the own reader),
 /// [`Error::LimitExceeded`], [`Error::Cancelled`], [`Error::Io`].
 pub fn check<S: Read + Seek, C: Read + Seek>(
@@ -472,9 +475,10 @@ fn source_checks<'m, S: Read + Seek, C>(
     }
     for t in &src.tracks {
         let (e, _) = shape(&t.edits)?;
-        // The empty edit of a track that is not video becomes a lead in the track timescale.
-        if t.id != video.id && lead(e, t.timescale, src.timescale).is_err() {
-            return Err(Error::Unsupported(Feature::EditList));
+        // The empty edit of a track that is not video becomes a lead in the track timescale:
+        // `Timing` in a movie of timescale 0, as `timing::check` says.
+        if t.id != video.id {
+            lead(e, t.timescale, src.timescale)?;
         }
     }
     // The own reads of the headers and the `stbl` `sbgp` boxes the copy is compared with.
@@ -492,10 +496,46 @@ fn source_checks<'m, S: Read + Seek, C>(
             boxes::sbgp(&mut r, &h)?;
         }
     }
-    // The own top-level walk: a damaged tail is `Malformed`.
+    // The own top-level walk: a damaged tail is `Malformed`, and each `minf` `hdlr` of the
+    // `moov` must be a data handler.
     let mut top = Children::file(boxes::len(&mut r)?);
-    while top.next(&mut r, io.cancel)?.is_some() {}
+    while let Some(h) = top.next(&mut r, io.cancel)? {
+        if h.kind == *b"moov" && !data_handlers(&mut r, &h, io.cancel)? {
+            return Err(SAMPLE_TABLE);
+        }
+    }
     Ok(Source { video, walk, size })
+}
+
+/// Every `hdlr` in the `minf` of each `trak` of `moov` is a QuickTime data handler: component
+/// type `dhlr`, the 4 bytes after the version and flags. A copy rebuilds the `minf` without one.
+fn data_handlers<R: Read + Seek>(
+    r: &mut R,
+    moov: &Header,
+    cancel: &AtomicBool,
+) -> Result<bool, Error> {
+    let mut traks = Children::of(moov);
+    while let Some(trak) = traks.next(r, cancel)? {
+        if trak.kind != *b"trak" {
+            continue;
+        }
+        let Some(mdia) = boxes::child(r, &trak, b"mdia", cancel)? else {
+            continue;
+        };
+        let Some(minf) = boxes::child(r, &mdia, b"minf", cancel)? else {
+            continue;
+        };
+        let mut c = Children::of(&minf);
+        while let Some(h) = c.next(r, cancel)? {
+            if h.kind == *b"hdlr" {
+                let kind: [u8; 4] = boxes::bytes(r, h.body.saturating_add(4), h.end)?;
+                if kind != *b"dhlr" {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn is_video(t: &Track) -> bool {
@@ -1473,6 +1513,20 @@ impl Level {
         }
     }
 
+    /// A box the copy leaves out because it would be invalid there: skipped in the source, and
+    /// unequal when the copy has one.
+    fn removed(self, kind: &[u8; 4]) -> bool {
+        match self {
+            // A QuickTime preview atom: it points to a preview that is not copied.
+            Level::File => kind == b"pnot",
+            // The MPEG-4 object descriptor: its values describe the source codecs.
+            Level::Moov => kind == b"iods",
+            // The QuickTime data handler, checked to be `dhlr` in the source.
+            Level::Minf => kind == b"hdlr",
+            _ => false,
+        }
+    }
+
     /// The level inside a box of type `kind`, when the walk descends into it.
     fn inner(self, kind: &[u8; 4]) -> Option<Level> {
         match (self, kind) {
@@ -1537,11 +1591,17 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
         path: BoxPath,
         video: bool,
     ) -> Result<(), Error> {
-        let a = list(&mut self.src, s, (lv, video), &mut self.budget, self.cancel)?;
+        let a = list(
+            &mut self.src,
+            s,
+            (lv, video, true),
+            &mut self.budget,
+            self.cancel,
+        )?;
         let b = list(
             &mut self.copy,
             c,
-            (lv, video),
+            (lv, video, false),
             &mut self.budget,
             self.cancel,
         )?;
@@ -1620,17 +1680,18 @@ fn step(path: BoxPath, lv: Level, n: &Node) -> BoxPath {
 }
 
 /// The boxes of one level the copy does not rebuild, each charged to `budget`; `video` in the
-/// video `trak`. The rebuilt boxes (`moof`, `mdat`, ...) are not kept.
+/// video `trak`, `src` in the source. The rebuilt boxes (`moof`, `mdat`, ...) are not kept, nor
+/// the removed ones of the source.
 fn list<R: Read + Seek>(
     r: &mut R,
     mut c: Children,
-    (lv, video): (Level, bool),
+    (lv, video, src): (Level, bool, bool),
     budget: &mut usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<Node>, Error> {
     let mut out: Vec<Node> = Vec::new();
     while let Some(h) = c.next(r, cancel)? {
-        if lv.rebuilt(&h.kind, video) {
+        if lv.rebuilt(&h.kind, video) || (src && lv.removed(&h.kind)) {
             continue;
         }
         let key = if lv == Level::Moov && h.kind == *b"trak" {
@@ -1656,8 +1717,8 @@ fn list<R: Read + Seek>(
 mod tests {
     use super::*;
     use crate::boxes::build::{
-        Dim, Extra, RATE1, Timed, be, bx, cat, entry as visual, fbx, head_bytes, hvcc, moov, mp4a,
-        nclc, nclx, sbgp_box, sgpd, t35, tapt, trak_extra, udta_meta,
+        Dim, Extra, RATE1, Timed, be, bx, cat, entry as visual, fbx, frag, head_bytes, hvcc, moov,
+        mp4a, mvex, nclc, nclx, sbgp_box, sgpd, t35, tapt, trak_extra, udta_meta,
     };
     use std::io::Cursor;
 
@@ -2183,15 +2244,40 @@ mod tests {
         });
         assert_eq!(go(&avc, &copy(&avc)).unwrap().dolby, ok(4, 0));
         // An audio empty edit in a movie of timescale 0, reported before the copy is read.
-        let lead = Timed {
-            edits: vec![(10, -1, RATE1), (10, 0, RATE1)],
-            ..audio()
+        let zero = |media_time: i32| {
+            let lead = Timed {
+                edits: vec![(10, -1, RATE1), (10, media_time, RATE1)],
+                ..audio()
+            };
+            let mut f = src_of(&video(&k), &video_extra(), &lead, &audio_extra());
+            let p = find(&f, b"mvhd", 0);
+            f[p + 16..p + 20].copy_from_slice(&[0; 4]);
+            f
         };
-        let mut zero = src_of(&video(&k), &video_extra(), &lead, &audio_extra());
-        let p = find(&zero, b"mvhd", 0);
-        zero[p + 16..p + 20].copy_from_slice(&[0; 4]);
-        let edit_list = Err(Error::Unsupported(Feature::EditList));
-        assert_eq!(go(&zero, &[0; 16]), edit_list);
+        let timing = Some(Error::Unsupported(Feature::Timing));
+        assert_eq!(go(&zero(0), &[0; 16]).err(), timing);
+        // With the edit at media time 10 the timing check says `Timing` too.
+        let src = zero(10);
+        assert_eq!(go(&src, &[0; 16]).err(), timing);
+        let t = crate::timing::check(
+            Cursor::new(src.as_slice()),
+            Cursor::new(&[0u8; 16][..]),
+            false,
+            &L,
+            &GO,
+        );
+        assert_eq!(t.err(), timing);
+        // A `minf` `hdlr` that is not a data handler.
+        let x = Extra {
+            minf: vec![fbx(b"hdlr", 0, &cat(&[&b"mhlr"[..], b"vide", &[0; 13]]))],
+            ..video_extra()
+        };
+        let mhlr = src_of(&video(&k), &x, &audio(), &audio_extra());
+        assert_eq!(go(&mhlr, &good), Err(SAMPLE_TABLE));
+        // A copy as the source: its audio `traf` has an `sbgp`; then an `sgpd` in its place.
+        assert_eq!(go(&good, &good), Err(SAMPLE_TABLE));
+        let sgpd = renamed(&good, b"sbgp", 0, b"sgpd");
+        assert_eq!(go(&sgpd, &good), Err(SAMPLE_TABLE));
     }
 
     #[test]
@@ -2252,6 +2338,47 @@ mod tests {
         assert_eq!(t.samples, fails(256, 2));
     }
 
+    /// `samples` bit 5 on a hand-built copy: an audio track of two `mp4a` entries whose three
+    /// 1-byte samples are in `moov` at entry 1 in the source and in a fragment at entry 2 (the
+    /// `trex` default `sample_description_index`) in the copy. The video entry is `avc1`, whose
+    /// samples are not scanned, so both files can hold bytes of 1.
+    #[test]
+    fn sample_entry_index() {
+        let k = kids();
+        let avc = Timed {
+            entry: visual(b"avc1", &k),
+            ..video(&k)
+        };
+        let two = Timed {
+            entry: [mp4a(), mp4a()].concat(),
+            size: 1,
+            ..audio()
+        };
+        let fragmented = Timed {
+            stts: Vec::new(),
+            mdhd: Some(3072),
+            ..two.clone()
+        };
+        let build = |a: &Timed, rest: &[Vec<u8>]| {
+            let mut traks = vec![
+                trak_extra(&avc, &video_extra()),
+                trak_extra(a, &Extra::default()),
+            ];
+            traks.extend_from_slice(rest);
+            let mut f = [head_bytes(&[1; 24]), moov(&traks)].concat();
+            let p = find(&f, b"stsd", 1);
+            f[p + 11] = 2;
+            f
+        };
+        let src = build(&two, &[]);
+        let mut c = build(&fragmented, &[mvex(&[1, 2])]);
+        c.extend(frag(2, 0, 0x300, &[1024, 1, 1024, 1, 1024, 1], 3));
+        let p = find(&c, b"trex", 1);
+        assert_eq!(go(&src, &c).unwrap().samples, ok(0, 0));
+        c[p + 15] = 2;
+        assert_eq!(go(&src, &c).unwrap().samples, fails(32, 2));
+    }
+
     #[test]
     fn header_failures() {
         let src = source();
@@ -2296,6 +2423,44 @@ mod tests {
         let p = find(&c, b"elst", 0);
         c[p + 19] = 48;
         assert_eq!(go(&edited, &c).unwrap().headers, fails(32, 2));
+        // A copy audio `mdhd` timescale of 0 past the offset edit: the `tkhd` duration and the
+        // `mdhd` timescale fail.
+        let mut c = copy(&edited);
+        let p = find(&c, b"mdhd", 1);
+        c[p + 16..p + 20].copy_from_slice(&[0; 4]);
+        assert_eq!(go(&edited, &c).unwrap().headers, fails(0b10_1000, 2));
+        // 1001 ticks at 600 are 1668.33 ticks at 1000: the `tkhd` duration is 1669, not 1668.
+        // The audio track is the longest, so the `mvhd` and `mehd` durations fail with it.
+        let long = Timed {
+            ts: 600,
+            stts: vec![334, 334, 333],
+            ..audio()
+        };
+        let long = src_of(&video(&kids()), &video_extra(), &long, &audio_extra());
+        let mut c = copy(&long);
+        let p = find(&c, b"tkhd", 1);
+        assert_eq!(c[p + 24..p + 28], 1669u32.to_be_bytes());
+        assert_eq!(go(&long, &c).unwrap().headers, ok(0, 0));
+        c[p + 27] = 0x84;
+        assert_eq!(go(&long, &c).unwrap().headers, fails(0b110_0000, 2));
+        // A source width of 64 + 1/65536 is 32 + 0.5/65536 at 32: half up, 32 + 1/65536.
+        let mut x = video_extra();
+        x.tkhd[52..56].copy_from_slice(&((64 << 16) + 1u32).to_be_bytes());
+        let odd = src_of(&video(&kids()), &x, &audio(), &audio_extra());
+        let width = |w: u32| {
+            let c = copy_with(&odd, &[0x12, 0], move |v| v.width = w);
+            go(&odd, &c).unwrap().headers
+        };
+        assert_eq!(width((32 << 16) + 1), ok(0, 0));
+        assert_eq!(width(32 << 16), fails(4, 1));
+    }
+
+    #[test]
+    fn scale_rounds_half_up() {
+        // A `clef` width of 1916.0 at 1920 to 1280: 1277.33.. in 16.16 is 0x04FD5555.
+        assert_eq!(scale(1916 << 16, 1280, 1920), Some(0x04FD_5555));
+        // 3 * 1 / 2 = 1.5 rounds up to 2.
+        assert_eq!(scale(3, 1, 2), Some(2));
     }
 
     #[test]
@@ -2359,6 +2524,9 @@ mod tests {
         assert_eq!(entry_of(&c), fails(0b10_0100, code(b"pasp")));
         let c = renamed(&good, b"mdcv", 0, b"uuid");
         assert_eq!(entry_of(&c), fails(0b1_0100, code(b"uuid")));
+        // No `av1C`: renamed `fiel`, also outside the list.
+        let c = renamed(&good, b"av1C", 0, b"fiel");
+        assert_eq!(entry_of(&c), fails(0b1100, code(b"fiel")));
         // No `mdcv`, and one the source has not.
         let c = copy_with(&src, &[0x12, 0], |v| v.mdcv = None);
         assert_eq!(entry_of(&c), fails(16, code(b"mdcv")));
@@ -2443,7 +2611,7 @@ mod tests {
         let p = find(&c, b"sgpd", 0);
         c[p + 21] = 0xFE;
         assert_eq!(unequal(&src, &c), one("moov/trak@2/mdia/minf/stbl/sgpd#0"));
-        // A source `tref` and a QuickTime `minf` `hdlr`, which a copy does not have.
+        // A source `tref`, which a copy does not have.
         let tref = bx(b"tref", &bx(b"chap", &be(&[2])));
         let x = Extra {
             trak: vec![tapt(&DIMS), tref],
@@ -2451,13 +2619,30 @@ mod tests {
         };
         let s = src_of(&video(&kids()), &x, &audio(), &audio_extra());
         assert_eq!(unequal(&s, &copy(&s)), one("moov/trak@1/tref#0"));
-        let alis = fbx(b"hdlr", 0, &cat(&[&[0; 4][..], b"alis", &[0; 13]]));
+        // A QuickTime `minf` data handler, an `iods` and a `pnot` are left out of a copy: in the
+        // source they are not compared, in the copy each is unequal.
+        let dhlr = fbx(b"hdlr", 0, &cat(&[&b"dhlr"[..], b"alis", &[0; 13]]));
         let x = Extra {
-            minf: vec![alis],
+            minf: vec![dhlr],
             ..video_extra()
         };
-        let s = src_of(&video(&kids()), &x, &audio(), &audio_extra());
-        assert_eq!(unequal(&s, &copy(&s)), one("moov/trak@1/mdia/minf/hdlr#0"));
+        let iods = fbx(
+            b"iods",
+            0,
+            &[0x10, 7, 0, 0x4F, 0xFF, 0xFF, 0x29, 0x15, 0xFF],
+        );
+        let pnot = bx(b"pnot", &[0; 12]);
+        let mut s = src_of(&video(&kids()), &x, &audio(), &audio_extra());
+        grow_moov(&mut s, &iods);
+        s.extend_from_slice(&pnot);
+        assert_eq!(unequal(&s, &copy(&s)), (ok(6, 0), Vec::new()));
+        let c = renamed(&good, b"vmhd", 0, b"hdlr");
+        assert_eq!(unequal(&src, &c), one("moov/trak@1/mdia/minf/hdlr#0"));
+        let mut c = good.clone();
+        grow_moov(&mut c, &iods);
+        assert_eq!(unequal(&src, &c), one("moov/iods#0"));
+        let c = [&good[..], &pnot[..]].concat();
+        assert_eq!(unequal(&src, &c), one("pnot#0"));
     }
 
     #[test]
@@ -2494,6 +2679,79 @@ mod tests {
         assert_eq!(patched(28, |b| *b |= 0x80), fails(2, 4));
         assert_eq!(patched(35, |b| *b ^= 1), fails(2, 8));
         assert_eq!(patched(36, |b| *b = 0x80), fails(2, 16));
+        // The timescale, `first_offset` 4, and a reference count of 1 for 2 `moof` boxes.
+        assert_eq!(patched(15, |b| *b ^= 1), fails(2, 2));
+        assert_eq!(patched(23, |b| *b = 4), fails(2, 2));
+        assert_eq!(patched(27, |b| *b = 1), fails(1, 4));
+        // The first `referenced_size` 1 more and 1 less: the samples still fall in their
+        // references.
+        let resized = |d: i32| {
+            let mut c = good.clone();
+            let p = find(&good, b"sidx", 0) + 28;
+            let size = u32::from_be_bytes(c[p..p + 4].try_into().unwrap());
+            c[p..p + 4].copy_from_slice(&size.wrapping_add_signed(d).to_be_bytes());
+            go(&src, &c).unwrap().sidx
+        };
+        assert_eq!(resized(1), fails(2, 4));
+        assert_eq!(resized(-1), fails(2, 4));
+        // A second `sidx` at the end of the file.
+        let p = find(&good, b"sidx", 0) - 4;
+        let n = u32::from_be_bytes(good[p..p + 4].try_into().unwrap()) as usize;
+        let sidx = &good[p..p + n];
+        let twice = [&good[..], sidx].concat();
+        assert_eq!(go(&src, &twice).unwrap().sidx, fails(2, 0b101));
+        // The one `sidx` after the `moof` boxes: its references start at the end of the file,
+        // so every sample is before its reference and each reference holds none.
+        let after = [&none[..], sidx].concat();
+        assert_eq!(go(&src, &after).unwrap().sidx, fails(2, 0b1_1101));
+        // The first video sample not sync (`trun` flags of sample 0).
+        let mut c = good.clone();
+        let p = find(&good, b"trun", 0);
+        c[p + 25] |= 1;
+        assert_eq!(go(&src, &c).unwrap().sidx, fails(2, 16));
+    }
+
+    /// The `sidx` of copies with an edit at `media_time` 10, 30 and 50, the first video sample
+    /// at decode time 20 and two references of 20 ticks: EPT `max(0, 20 - media_time)`, and
+    /// `max(0, media_time - 20)` off the references, carried into the second past the first.
+    #[test]
+    fn sidx_after_an_edit() {
+        let src = source();
+        let at = |media_time: i64| {
+            let e: &'static [Edit] = Box::leak(Box::new([Edit {
+                segment_duration: 67,
+                media_time,
+                rate_integer: 1,
+                rate_fraction: 0,
+            }]));
+            copy_with(&src, &[0x12, 0], move |v| {
+                v.header.edits = e;
+                v.header.start = 20;
+            })
+        };
+        let word = |c: &[u8], i: usize| u32::from_be_bytes(c[i..i + 4].try_into().unwrap());
+        // `[EPT, first subsegment_duration, second subsegment_duration]`.
+        let fields = |c: &[u8]| {
+            let p = find(c, b"sidx", 0);
+            [word(c, p + 16), word(c, p + 32), word(c, p + 44)]
+        };
+        let mut c = at(10);
+        assert_eq!(fields(&c), [10, 20, 20]);
+        assert_eq!(go(&src, &c).unwrap().sidx, ok(2, 0));
+        // An EPT of the first composition time, as if there were no edit.
+        let p = find(&c, b"sidx", 0);
+        c[p + 19] = 20;
+        assert_eq!(go(&src, &c).unwrap().sidx, fails(2, 32));
+        let c = at(30);
+        assert_eq!(fields(&c), [0, 10, 20]);
+        assert_eq!(go(&src, &c).unwrap().sidx, ok(2, 0));
+        // 30 ticks before the edit: 20 off the first reference, 10 carried into the second.
+        let mut c = at(50);
+        assert_eq!(fields(&c), [0, 0, 10]);
+        assert_eq!(go(&src, &c).unwrap().sidx, ok(2, 0));
+        let p = find(&c, b"sidx", 0);
+        c[p + 47] = 20;
+        assert_eq!(go(&src, &c).unwrap().sidx, fails(2, 8));
     }
 
     #[test]

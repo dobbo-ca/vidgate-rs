@@ -95,8 +95,8 @@ fn timing_passes_on_every_copy() {
     }
 }
 
-/// Every track and box check passes, except `metadata` on the copies of the MOV sources: their
-/// video `minf` holds a QuickTime `hdlr` that the copy does not carry.
+/// Every track and box check runs and passes, `metadata` included: the QuickTime `minf` `hdlr`
+/// of the MOV sources is a data handler, which a copy leaves out.
 #[test]
 fn tracks_pass_on_every_copy() {
     let cancel = AtomicBool::new(false);
@@ -112,20 +112,11 @@ fn tracks_pass_on_every_copy() {
         let t = vidgate::tracks::check(fixture(source), open(name), &LIMITS, &cancel)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         for c in [
-            t.tracks, t.samples, t.headers, t.rotation, t.colour, t.entry, t.aperture, t.sidx,
-            t.dolby,
+            t.tracks, t.samples, t.headers, t.rotation, t.colour, t.entry, t.aperture, t.metadata,
+            t.sidx, t.dolby,
         ] {
             assert!(c.ran && c.pass, "{name}: {t:?}");
         }
-        let mov = source.ends_with(".mov");
-        assert!(t.metadata.ran && t.metadata.pass != mov, "{name}: {t:?}");
-        let unequal: Vec<String> = t.unequal.iter().map(ToString::to_string).collect();
-        let hdlr: &[&str] = if mov {
-            &["moov/trak@1/mdia/minf/hdlr#0"]
-        } else {
-            &[]
-        };
-        assert_eq!(unequal, hdlr, "{name}");
         let got = [t.sidx.summary, t.rotation.summary, t.dolby.summary];
         assert_eq!(got, summaries, "{name}");
     }
