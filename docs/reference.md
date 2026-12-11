@@ -1,0 +1,244 @@
+# The reference path
+
+The four reference checks of a `Record` (`reference.ssimulacra2`, `reference.temporal`,
+`reference.source_hash`, `reference.decode`) compare the copy with a reference that this crate
+builds from the source bytes itself. Until they land they report `ran: false`, so no record
+passes (`docs/record.md`). This note is the design and the implementation plan; no code of the
+path is merged before it.
+
+```text
+source samples, decode order        source timestamps        copy samples
+  |                                 (cursor ahead)             |
+  +--> own SEI scan --> SEI 132 --+    |                       +--> av1-rs Decoder
+  |                               |    +--> rate::Order               | shown frames
+  +--> hevc-rs Decoder            |         rate::Keep                |
+       (uncropped output)         |         | kept? per rank          |
+         | pictures, output order |         |                         |
+         +--> source picture hash <+        |                         |
+         |    (own MD5, CRC, checksum)      |                         |
+         +--> kept? <-----------------------+                         |
+                | kept pictures                                       |
+                +--> crop, yuvscale-rs (size and siting rules)        |
+                        | reference frame                copy frame   |
+                        +----------------------+----------------------+
+                                               |
+                  luma MAD --> temporal        +--> Y'CbCr -> linear -> RGB16 --> SSIMULACRA2
+```
+
+## What "own" means
+
+The path calls the shared libraries directly and never the pipeline crate (the CI grep on
+`Cargo.toml` stays). The sample walk, the kept-frame decision, the picture pairing, the hash,
+the colour conversion, the scores and every pass/fail rule are this crate's code. The decoders
+(hevc-rs, av1-rs) and the scaler (yuvscale-rs) are shared with the pipeline; that is the
+shared-code risk the gate accepts and documents.
+
+## Inputs
+
+`reference::check(src, copy, timing, params, limits, cancel)` runs inside `check_av1` as the
+last step, after the sizes and hashes. It needs the source class and target that
+`timing::check` found (`Timing.rate`), so it runs only when `timing` ran. When `copy_readable`
+fails or `timing` is `None`, the four reference checks stay `ran: false`.
+
+Source problems are an `Err`, as in every other step: a source picture that does not decode, a
+source sample that gives other than one picture (P2: `Unsupported(Timing)`), a malformed SEI
+(`Malformed`). Copy problems are failed checks.
+
+## Source decode and the kept set
+
+- **Decode walk.** One walk of the source video samples in decode order. Each sample is one
+  access unit: it goes to `hevc::Decoder::push` with `tag` = its decode index, and to the
+  crate's own SEI scan (`sei::Scan`), which gives the SEI messages of the sample's picture. The
+  own scan is what refuses a malformed SEI NAL unit (`Malformed`, as in `docs/av1.md`); the
+  decoder runs with `Options::metadata` off, so its `strict_sei` has no effect and is not relied
+  on.
+- **Timestamp cursor.** A second walk of the same samples reads only the presentation times. It
+  feeds `rate::Order` and `rate::Keep::new(ts, Timing.rate.target, params.full_frame_rate)` (the
+  same construction as `timing::check`) and runs ahead of the decode walk until the kept
+  decision of the next presentation rank is known (about 18 samples ahead: `Order` releases a
+  time once it holds 17, and `Keep` decides a frame when the next one arrives). Only the
+  decisions are held, so no decoded picture waits for its decision.
+- **Pairing (P2).** `Decoder::pull` gives pictures in output order. The `k`-th picture pulled is
+  rank `k` of the presentation times. Every tag must be pulled exactly once: a tag pulled twice
+  is `Unsupported(Timing)` at once, and after `flush` the count pulled must equal the sample
+  count, else `Unsupported(Timing)`. Together these make pictures and samples one to one. A kept
+  picture goes on to the scale; a dropped one is only hashed.
+- `flush` takes no cancel flag; the flag is read before it.
+
+## Source picture hash (`reference.source_hash`)
+
+- Every source picture whose access unit has a decoded picture hash SEI (payloadType 132, a
+  suffix SEI) is checked, kept or dropped. The payload comes from the own SEI scan of that
+  sample, matched to the picture by its `tag`. The scan never drops a 132 message: one that
+  would pass the scan's per-picture cap is `LimitExceeded`, not a silent skip.
+- The hash is computed by this crate (`src/md5.rs`, `src/hash.rs`) over the **uncropped**
+  decoded picture, as H.265 D.3.19 defines it, with samples above 8 bits as two bytes, low byte
+  first, one value per colour component:
+  - `hash_type` 0: MD5 (RFC 1321), 16 bytes per component;
+  - `hash_type` 1: CRC-16, polynomial 0x1021, initial value 0xFFFF, over the sample bytes
+    followed by two zero bytes (the D.3.19 augmentation; check value of `"123456789"`
+    0xE5CC, CRC-16/AUG-CCITT), 2 bytes per component;
+  - `hash_type` 2: checksum with the D.3.19 position mask, 4 bytes per component.
+- The payload must be exactly `1 + 3 * n` bytes (`n` = 16, 2 or 4): three components, since only
+  4:2:0 sources pass the allow-list. Any other length is `Malformed`. A `hash_type` above 2
+  (reserved) is `Unsupported(Sei)`: a hash the crate cannot check is not a hash that passed.
+- hevc-rs's own `Options::check_hash` is not used: the check must be this crate's.
+- `summary = [pictures checked, decode index of the first mismatch or -1]`. A source with no
+  SEI 132 passes with `[0, -1]`; this is the record's "no source hash".
+- Needs hevc-rs to give the uncropped picture and the conformance window offsets (a small
+  opt-in hevc-rs option, default output unchanged; plan step H below). The reference crops by
+  those offsets before the scale.
+
+## Scale
+
+- Target size: this crate's `scale::size` of the source sample-entry size and
+  `params.short_side_cap`. Chroma siting: source siting from the source VUI
+  `chroma_sample_loc_type`, target siting `scale::siting` of it. Filter Lanczos-3.
+- The `yuvscale::Scaler` always runs, also at an unchanged size: `scale::siting` maps types 1,
+  3, 4 and 5 to 0, and yuvscale resamples chroma whenever the siting changes. At an unchanged
+  size and siting it returns the input byte for byte. It is built once for the size pair and
+  reads borrowed planes with strides, so the crop is an offset, not a copy.
+
+## Copy decode (`reference.decode`)
+
+- The copy's video samples in decode order, one temporal unit each, through
+  `av1::Decoder::decode_temporal_unit` with film grain off and metadata not kept; frames are
+  recycled. av1-rs decodes intra frames only until its inter decode lands (it returns
+  `InterFrame`), which is enough for the all-intra copies of this milestone.
+- The check passes when every unit decodes, each gives one shown frame, the frame count equals
+  the kept count, and each frame has the expected size, 4:2:0 and the source bit depth.
+- `summary = [frames decoded, index of the first failing frame or -1]`. When it fails,
+  `reference.ssimulacra2` and `reference.temporal` do not run.
+- In CI the copy is also decoded by dav1d and must be bit-exact with av1-rs (plan, Decode row).
+
+## SSIMULACRA2 (`reference.ssimulacra2`)
+
+- Per kept frame, `Ssimulacra2::score(reference, copy)` (the C1 port), both images converted
+  as below. One scorer for the copy size, built once.
+- Histogram: 10 000 bins of 0.01 over `[0, 100)`; a score below 0 goes in bin 0, a score of 100
+  or more in bin 9 999. `p1` is the lower edge of the first bin at which the cumulative count
+  reaches `ceil(N / 100)`. `min` and `mean` are exact, from the scores (`mean` over a running
+  f64 sum).
+- Figures as integers in hundredths: `floor(100 * score)`. `summary = [min, index of the min
+  frame]`; `p1` and `mean` are figures in the record JSON (`docs/record.md`). The check passes
+  when `min` and `p1` meet their floors.
+
+### Conversion to the SSIMULACRA2 input
+
+Both frames go through the same conversion. The CI oracle (libjxl `ssimulacra2`) reads the same
+RGB, written as 16-bit PPM, so the oracle checks the metric; a separate CI check holds the
+conversion against ffmpeg `zscale` (point chroma resampling, `npl=1000` for HLG, the source
+matrix, range and transfer; PSNR per channel at least 50 dB).
+
+1. Chroma to 4:4:4 by replication: each chroma sample covers its 2x2 luma block (the same for
+   both frames, so the siting does not matter here).
+2. Y'CbCr to R'G'B' with the source VUI matrix and range (the copy carries the same values; the
+   colour checks hold it): matrix 1 BT.709 (KR 0.2126, KB 0.0722), matrix 9 BT.2020
+   non-constant luminance (KR 0.2627, KB 0.0593). Then clamp each of R', G', B' to `[0, 1]`.
+3. R'G'B' to linear:
+   - transfer 1, 14, 15 (SDR): BT.1886, `L = E'^2.4` (Lw = 1, Lb = 0);
+   - transfer 13: the sRGB EOTF;
+   - transfer 18 (HLG): BT.2100 HLG inverse OETF, then the OOTF for a 1000 cd/m2 display
+     (system gamma 1.2, luminance `Ys` with the BT.2020 coefficients 0.2627, 0.6780, 0.0593,
+     whatever the signalled primaries) with Lw = 1000, Lb = 0, and `L = Fd / 1000`.
+4. No gamut mapping: BT.2020 primaries are scored as they are, in both frames and the oracle.
+5. Encode with the sRGB OETF to 16 bits: `round(65535 * oetf(clamp(L, 0, 1)))`, as
+   `Image::Rgb16`.
+
+Every power, exponent and logarithm of the conversion goes through a deterministic port
+(fdlibm `pow`, `exp`, `log`, as yuvscale-rs ports `sin`; its notice goes in `NOTICE`), not
+`f64::powf`, so the conversion does not depend on the host's libm. The scorer itself keeps the
+libm calls `docs/ssimulacra2.md` lists; making those host-independent is a separate item.
+
+**PQ (agreed for the colour extension, not in this version).** Transfer 16: SMPTE ST 2084 /
+BT.2100 PQ EOTF per R, G and B (no OOTF: PQ is display-referred), `m1 = 2610/16384`,
+`m2 = 2523/4096 * 128`, `c1 = 3424/4096`, `c2 = 2413/4096 * 32`, `c3 = 2392/4096 * 32`, peak
+10 000 cd/m2, applied after the step 2 clamp; then `L = min(Fd, 1000) / 1000` in linear light,
+before the step 5 encode. PQ sources stay rejected until the colour extension adds PQ fixtures;
+the codes the extension adds (matrix 5 and 6, transfer 6, code 2) join this table with it.
+
+## Temporal (`reference.temporal`)
+
+- Per kept frame `f`: `d(f) = floor(4000 * sum |Y_copy - Y_ref| / (W * H))` for 8-bit frames and
+  `floor(1000 * sum |Y_copy - Y_ref| / (W * H))` for 10-bit frames: the mean absolute luma
+  difference in 10-bit code values, times 1000.
+- The check passes when `|d(f) - d(f - 1)| <= T` for every `f > 0`.
+- `summary = [max |d(f) - d(f - 1)|, the f of that maximum, or -1 with one frame]`.
+- Why: a copy whose quality steps between frames (the AV1 byte-cap ladder can move one frame
+  from q85 to q70) shows as pumping; this check sees it. The M4a report gives the per-frame
+  `d(f)` around each such step.
+
+## Floors
+
+One table in `src/reference.rs`. Every value is a **proposal** until the floors are fixed after
+the worst-frame crops (sign-off item S2):
+
+| Floor | Value | Unit |
+|---|---|---|
+| SSIMULACRA2 min | 6000 | hundredths (60.00) |
+| SSIMULACRA2 p1 | 7000 | hundredths (70.00) |
+| Temporal `T` | 8000 | 10-bit code values x 1000 (8 at 10 bit, 2 at 8 bit) |
+
+## Memory, threads, cancel
+
+- `Limits` gains `max_threads` (finite default 1). The stages run one after another per frame,
+  so each library call gets `max_threads` threads; none runs beside another.
+- **Split.** The base is `max_alloc` less what the record already holds (the `unequal` paths, as
+  `check_av1` does for its other steps). It is split by the gate rows of the plan's budget
+  table, in parts: source decode 256, scale 32, copy decode 160, SSIMULACRA2 160, walks and
+  buffers 64 (672 parts) at the default caps; with the full-resolution opt-in
+  (`short_side_cap: None`) the plan's other column, source decode 256, scale 0, copy decode
+  512, SSIMULACRA2 640, walks and buffers 128 (1536 parts). Each library gets its share as its
+  own `max_alloc`; a library's alloc error is `LimitExceeded`.
+- **The crate's own buffers**, charged to the walks-and-buffers part: the pulled source picture
+  (it leaves hevc-rs's ledger on `pull`), the sample buffer for `push`, the scaled reference,
+  two RGB16 frames of `6 * W * H` bytes each, the histogram of 80 000 bytes, the SEI scan, and
+  the two timestamp walks. The SSIMULACRA2 scorer (`72 * W * H + 24 * W` bytes) is charged to its
+  own part. At most one decoded source picture is held. Nothing grows with the video length.
+- **Before any decode** the crate allocates the scorer, the RGB16 frames and the scaled
+  reference, and books the largest source sample; a `max_alloc` too small for them is
+  `LimitExceeded` before the first `push`. The libraries check their own shares as they go.
+- The cancel flag is read once per frame here and inside every library call.
+
+Cost: the PR that wires the path in reports the time per frame of each stage (source decode,
+scale, conversion, SSIMULACRA2, copy decode) on the M4 fixtures on GitHub-hosted runners,
+x86_64 and arm64, 1 and 4 threads.
+
+## Decisions (accepted in review, 2026-12-11)
+
+- The source hash is this crate's own, over the uncropped picture from a new hevc-rs option,
+  not hevc-rs `hash_ok`.
+- The temporal figure and floor as above, a proposal under S2; the first figures come from the
+  M4a run, with the per-frame values around a quality step.
+- The conversion: own Y'CbCr to linear to 16-bit sRGB-encoded RGB, the same RGB to the oracle;
+  HLG at 1000 cd/m2.
+- `Limits::max_threads`, finite default 1.
+
+## Plan
+
+Each step is one PR, with its tests, docs and CI in the same PR.
+
+| Step | Repo | What | Size |
+|---|---|---|---|
+| 0 | vidgate-rs | This note | docs |
+| H | hevc-rs | Opt-in uncropped output and the conformance window offsets; default output byte-identical; a test with a cropped stream (1920x1080 coded 1088) | S |
+| 1 | vidgate-rs | `src/md5.rs` (RFC 1321 A.5 vectors), `src/hash.rs` (D.3.19 MD5, CRC, checksum on planes; synthetic vectors for each `hash_type`, the CRC check value, payload-length and reserved-type cases) | about 400 lines |
+| 2 | vidgate-rs | `src/reference.rs` source side: decode walk, timestamp cursor, own SEI 132, pairing, kept set, crop, scale; `Limits::max_threads`; the split; pin hevc-rs (step H) and add yuvscale-rs; CI: the hevc-rs conformance streams with SEI 132 (cropped ones included) through the own hash | about 700 lines |
+| 3 | vidgate-rs | `src/colour.rs` (conversion, fdlibm ports, `NOTICE`), histogram, temporal, floor table; CI: libjxl `ssimulacra2` on the PPM pairs, the conversion against `zscale` | about 600 lines |
+| 4 | vidgate-rs | Copy decode, the four checks in `Record` and the JSON (`docs/record.md`), alloc and cancel tests, dav1d bit-exact in CI, the cost report | about 500 lines |
+
+Tests that must exist when the path is wired in:
+
+- a copy equal to the reference passes every reference check;
+- a copy with one frame changed fails `ssimulacra2`, and its summary names that frame;
+- a copy with a quality step between two frames above `T` fails `temporal`;
+- a copy with one frame missing fails `decode`;
+- the M4a source with one byte of one SEI 132 changed fails `source_hash`; a source with no SEI
+  132 gives `[0, -1]`; a cropped source (coded 1088) is hashed uncropped and cropped for the
+  reference; a one-component hash payload is `Malformed`;
+- the P2 fixtures (RASL after a starting CRA, `pic_output_flag` 0, `no_output_of_prior_pics_flag`
+  1) are each `Unsupported(Timing)`;
+- with the full-frame-rate opt-in, a 120 fps source keeps the same frames as `timing::check`;
+- a source with chroma siting type 1 at an unchanged size gives a resampled reference;
+- a `max_alloc` below the own buffers gives `LimitExceeded` before any `push`;
+- the cancel flag set before frame `k` gives `Cancelled`.
