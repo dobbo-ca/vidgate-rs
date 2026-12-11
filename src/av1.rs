@@ -2627,6 +2627,13 @@ mod tests {
         ] {
             assert_eq!(run(one(&m[..]), 20), Err(Error::Malformed));
         }
+        // An SEI NAL unit without exactly the 0x80 trailing byte, in a sample or in the hvcC.
+        let mut bad = msg(144, &CLL[..]);
+        *bad.last_mut().unwrap() = 0x81;
+        assert_eq!(run(one(&bad[..]), 20), Err(Error::Malformed));
+        let plain = vec![au(&[&SLICE[..]]); 3];
+        let src = sei_source(hvcc_with(&[bad]), &plain, 20, None);
+        assert_eq!(go(&src, &copy).map(|_| ()), Err(Error::Malformed));
         // A message on a dropped picture (60 fps, picture 1) is an error too.
         let mut samples = vec![au(&[&SLICE[..]]); 6];
         samples[1] = au(&[&msg(45, &[0u8][..])[..], &SLICE[..]]);

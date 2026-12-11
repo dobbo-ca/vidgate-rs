@@ -266,9 +266,27 @@ fn number(b: &[u8], pos: &mut usize) -> Option<usize> {
     }
 }
 
-/// The `sei_message()`s of an SEI RBSP (H.265 7.3.5), as hevc-rs walks them: up to the byte that
-/// holds `rbsp_stop_one_bit` (the last byte other than 0); a message that does not fit ends the
-/// walk, and the messages before it stay.
+/// Whether an SEI RBSP is well formed (H.265 7.3.2.4, 7.3.5): one or more whole `sei_message()`s
+/// followed by exactly `rbsp_trailing_bits`: the last byte is 0x80, and the messages end just
+/// before it. This is the rule hevc-rs applies with `strict_sei`.
+fn well_formed(rbsp: &[u8]) -> bool {
+    let Some((&0x80, body)) = rbsp.split_last() else {
+        return false;
+    };
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let ty = number(body, &mut pos).and_then(|t| u32::try_from(t).ok());
+        let end = number(body, &mut pos).and_then(|s| pos.checked_add(s));
+        match (ty, end) {
+            (Some(_), Some(end)) if end <= body.len() => pos = end,
+            _ => return false,
+        }
+    }
+    pos > 0
+}
+
+/// The `sei_message()`s of a well formed SEI RBSP (H.265 7.3.5): up to the byte that holds
+/// `rbsp_stop_one_bit` (the last byte other than 0).
 fn walk(rbsp: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     let mut pos = 0usize;
     let stop = rbsp.iter().rposition(|&b| b != 0).unwrap_or(0);
@@ -308,6 +326,9 @@ fn sei(nal: &[u8], into: &mut Vec<Message>, cap: usize) -> Result<(), Error> {
     rbsp.try_reserve_exact(payload.len())
         .map_err(|_| Error::LimitExceeded)?;
     unescape(payload, &mut rbsp);
+    if !well_formed(&rbsp) {
+        return Err(Error::Malformed);
+    }
     let start = meta_of(into);
     let (n, bytes) = kept(&rbsp, start).fold((0usize, 0usize), |(n, b), (_, p)| {
         (n.saturating_add(1), b.saturating_add(p.len()))
@@ -963,6 +984,34 @@ pub(crate) mod tests {
         sei(&[0x4E, 0x01, 0xFF, 0x01, 1, 9, 0x80], &mut out, 1 << 10).unwrap();
         assert_eq!(out, [msg(256, &[9])]);
         assert_eq!(State::default().update(&out), Err(SEI));
+    }
+
+    #[test]
+    fn malformed_sei() {
+        let good: &[u8] = &[144, 1, 7, 0x80];
+        assert!(well_formed(good));
+        let bad: [&[u8]; 8] = [
+            // Empty, or only the trailing byte: no message.
+            &[],
+            &[0x80],
+            // The last byte is not 0x80, or a zero byte follows it.
+            &[144, 1, 7, 0x81],
+            &[144, 1, 7, 0x80, 0],
+            // A payload that runs into the trailing byte, or a size past the end.
+            &[144, 2, 7, 0x80],
+            &[144, 0xFF, 7, 0x80],
+            // A stray byte before the trailing byte.
+            &[144, 1, 7, 9, 0x80],
+            // A truncated second message: the first one does not save it.
+            &[144, 1, 7, 137, 5, 1, 0x80],
+        ];
+        for b in bad {
+            assert!(!well_formed(b), "{b:?}");
+            let nal = [&[0x4E, 0x01][..], b].concat();
+            let mut out = Vec::new();
+            assert_eq!(sei(&nal, &mut out, 1 << 10), Err(Error::Malformed), "{b:?}");
+            assert!(out.is_empty());
+        }
     }
 
     #[test]
