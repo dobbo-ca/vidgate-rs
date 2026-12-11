@@ -12,7 +12,7 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
   natively on arm64 (the aarch64 SHA2 kernel), then again with `VIDGATE_SIMD=scalar`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
-  tests over both (Fixtures and Copies, below).
+  tests over both and the timing checks over each copy (Fixtures and Copies, below).
 
 The one dependency, isobmff-rs, is fetched by `cargo fetch --locked` in its own image layer; every
 cargo step of the crate after it runs offline. The crate root denies `unsafe_code`,
@@ -90,7 +90,12 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
 - the census of every copy passes, and the video track (the first track) has the kept frame
   count (60, 60, 30, 120 and 60) with a non-zero byte total;
 - every copy has one video sample entry, `av01` with an `av1C`, and it passes the sample-entry
-  walk.
+  walk;
+- `timing::check` of each copy against its source fixture (`m4.mov`, `m4a.mov`, `hdr.mov`,
+  `m4_full.mp4`, `m4a_full.mp4`) without the full-frame-rate opt-in, as vidcopy-rs made them:
+  `frame_count`, `pts`, `edit_list` and `av_offset` all run and pass, `frame_count` is
+  `[K, K]` with K the kept frame count above, and `av_offset` compares the video track plus the
+  AAC track of the two `_full` fixtures.
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

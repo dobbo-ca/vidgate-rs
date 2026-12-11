@@ -5,7 +5,9 @@
 //!   operation for operation (`docs/ssimulacra2.md`). One value holds the buffers for one frame
 //!   size and scores any number of pairs of that size.
 //! - [`rate::plan`]: the frame rate class, target rate and expected kept set of a copy
-//!   (`docs/rate.md`); [`timing::end`]: the end of the source; [`scale::size`] and
+//!   (`docs/rate.md`); [`timing::end`]: the end of the source; [`timing::check`]: the frame
+//!   count, presentation times, edit list and A/V offset of a copy against its source
+//!   (`docs/timing.md`); [`scale::size`] and
 //!   [`scale::siting`]: the copy's size and chroma siting.
 //! - [`level::check`]: a declared HEVC or AV1 level against the copy's size and timing;
 //!   [`level::cpb`] and [`level::au_size`]: the HEVC CPB and access-unit size checks
@@ -78,15 +80,33 @@ pub enum Error {
 /// The feature behind an [`Error::Unsupported`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
-    /// Timescale 0, a presentation time outside `i64`, a reorder deeper than 16 frames, or an end
-    /// of the source before the last presentation time (or at or before 0 with no edit list).
+    /// Timescale 0, a presentation time outside `i64`, a reorder deeper than 16 frames, an end
+    /// of the source before the last presentation time (or at or before 0 with no edit list), or
+    /// an empty edit that shifts a video or audio track whose next edit starts past media time 0
+    /// (or with a movie timescale of 0).
     Timing,
-    /// No video samples.
+    /// No video track, or no video samples.
     VideoTrackCount,
     /// A short side outside 16..=2160, or a short-side cap outside 16..=1080.
     Size,
     /// Colour metadata outside the allow-list: a chroma sample location type above 5.
     Colour,
+    /// An edit list shape other than one edit, or one empty edit and one edit.
+    EditList,
+    /// An edit whose media rate is not 1.
+    EditListRate,
+}
+
+/// One gate check. `summary` holds two numbers whose meaning each check documents
+/// ([`timing::Timing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Check {
+    /// The check ran.
+    pub ran: bool,
+    /// The check ran and passed.
+    pub pass: bool,
+    /// Two numbers that say what the check found.
+    pub summary: [i64; 2],
 }
 
 impl std::fmt::Display for Error {

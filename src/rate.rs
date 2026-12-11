@@ -61,8 +61,28 @@ const RATES: [(u32, u32); 16] = [
 
 const S_MAX_CAP: u32 = 301;
 
+/// The rate figures of a copy: a [`Plan`] without the per-frame kept flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// The rate class.
+    pub class: RateClass,
+    /// The target rate `(tn, td)`, as in [`Plan::target`].
+    pub target: Option<(u32, u32)>,
+    /// The number of kept frames.
+    pub kept: u64,
+    /// As in [`Plan::short_gap`].
+    pub short_gap: u64,
+    /// As in [`Plan::g_min`].
+    pub g_min: Option<i128>,
+    /// As in [`Plan::s_max`].
+    pub s_max: u32,
+}
+
 /// Plans the copy's frames from the video `pts` in decode order and the `mdhd` timescale `ts`.
 /// `opt_in` is the full-frame-rate opt-in: every frame kept, nothing decimated.
+///
+/// It runs the same streaming parts as [`timing::check`](crate::timing::check), over a list of
+/// the frames in presentation order that it keeps for the kept flags (memory is not charged).
 ///
 /// Errors: `Unsupported(Timing)` for `ts = 0` (checked first), a `pts` outside `i64`, a reorder
 /// deeper than 16 frames; `Unsupported(VideoTrackCount)` for no samples.
@@ -70,20 +90,29 @@ pub fn plan(pts: impl IntoIterator<Item = i128>, ts: u32, opt_in: bool) -> Resul
     if ts == 0 {
         return Err(Error::Unsupported(Feature::Timing));
     }
-    let p = presentation(pts)?;
+    let mut budget = usize::MAX;
+    let mut order = Order::new(&mut budget)?;
+    let mut p = Vec::new();
+    for x in pts {
+        p.extend(order.push(x)?);
+    }
+    p.extend(std::iter::from_fn(|| order.pop()));
     if p.is_empty() {
         return Err(Error::Unsupported(Feature::VideoTrackCount));
     }
     let ts = i128::from(ts);
-    let class = classify(&p, ts);
-    let (target, kept, short_gap) = if opt_in {
-        (None, vec![true; p.len()], 0)
-    } else {
-        let target = target(class);
-        let (kept, short_gap) = keep(&p, ts, target);
-        (target, kept, short_gap)
-    };
-    let (g_min, s_max) = gaps(&p, &kept, ts);
+    let mut classifier = Classifier::new(ts);
+    for &x in &p {
+        classifier.push(x);
+    }
+    let class = classifier.finish();
+    let target = if opt_in { None } else { target(class) };
+    let (kept, short_gap) = keep_all(&p, Keep::new(ts, target, opt_in));
+    let mut gaps = Gaps::new(ts, &mut budget)?;
+    for (&x, _) in p.iter().zip(&kept).filter(|(_, k)| **k) {
+        gaps.push(x);
+    }
+    let (g_min, s_max) = gaps.finish();
     Ok(Plan {
         class,
         target,
@@ -94,58 +123,128 @@ pub fn plan(pts: impl IntoIterator<Item = i128>, ts: u32, opt_in: bool) -> Resul
     })
 }
 
-/// Sorts decode-order `pts` into presentation order with a min-heap of at most 17 entries
-/// `(pts, decode index)`, so equal `pts` keep decode order (rate design section 1).
-fn presentation(pts: impl IntoIterator<Item = i128>) -> Result<Vec<i128>, Error> {
-    let timing = Error::Unsupported(Feature::Timing);
-    let mut heap = BinaryHeap::new();
-    let mut out: Vec<i128> = Vec::new();
-    for (index, p) in pts.into_iter().enumerate() {
-        if i64::try_from(p).is_err() || out.last().is_some_and(|&last| p < last) {
-            return Err(timing);
-        }
-        heap.push(Reverse((p, index)));
-        if heap.len() == 17
-            && let Some(Reverse((q, _))) = heap.pop()
-        {
-            out.push(q);
-        }
-    }
-    while let Some(Reverse((q, _))) = heap.pop() {
-        out.push(q);
-    }
-    Ok(out)
+/// Charges `n` values of `T` to `budget`, the bytes left of `max_alloc`.
+pub(crate) fn charge<T>(n: usize, budget: &mut usize) -> Result<(), Error> {
+    let bytes = n.checked_mul(size_of::<T>()).ok_or(Error::LimitExceeded)?;
+    *budget = budget.checked_sub(bytes).ok_or(Error::LimitExceeded)?;
+    Ok(())
 }
 
-/// The class (rate design sections 2.2 to 2.4), from one walk over the sorted `p`: the
-/// at-most-30 test with one running maximum and the per-gap test with one flag per rate.
-fn classify(p: &[i128], ts: i128) -> RateClass {
-    let mut g_max = i128::MIN;
-    let mut at_most_30 = true;
-    let mut gaps_ok = [true; 16];
-    let mut prev: Option<i128> = None;
-    for (i, &pi) in p.iter().enumerate() {
-        let g = 6003 * pi - 200 * (i as i128) * ts;
-        g_max = g_max.max(g);
-        if g_max - g > 200 * ts {
-            at_most_30 = false;
+/// The heap size of [`Order`]: 16 frames of reorder, plus the one pushed.
+const ORDER: usize = 17;
+
+/// Presentation order from decode order (rate design section 1): a min-heap of at most 17
+/// entries `(pts, decode index)`, so equal `pts` keep decode order.
+pub(crate) struct Order {
+    heap: BinaryHeap<Reverse<(i128, u64)>>,
+    index: u64,
+    /// The last `pts` popped.
+    last: Option<i128>,
+}
+
+impl Order {
+    /// An empty order; its 17 entries (32 bytes each) are charged to `budget`.
+    pub(crate) fn new(budget: &mut usize) -> Result<Self, Error> {
+        charge::<Reverse<(i128, u64)>>(ORDER, budget)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(ORDER)
+            .map_err(|_| Error::LimitExceeded)?;
+        Ok(Order {
+            heap: BinaryHeap::from(v),
+            index: 0,
+            last: None,
+        })
+    }
+
+    /// Pushes the next `pts` in decode order; returns the smallest once the heap holds 17.
+    /// `Unsupported(Timing)` for a `pts` outside `i64` or below the last one popped (a reorder
+    /// deeper than 16 frames).
+    pub(crate) fn push(&mut self, p: i128) -> Result<Option<i128>, Error> {
+        if i64::try_from(p).is_err() || self.last.is_some_and(|last| p < last) {
+            return Err(Error::Unsupported(Feature::Timing));
         }
-        if let Some(q) = prev {
-            for (ok, &(sn, sd)) in gaps_ok.iter_mut().zip(&RATES) {
-                *ok &= gap_fits(pi - q, i128::from(sn), i128::from(sd), ts);
+        self.heap.push(Reverse((p, self.index)));
+        self.index = self.index.saturating_add(1);
+        Ok(if self.heap.len() == ORDER {
+            self.pop()
+        } else {
+            None
+        })
+    }
+
+    /// Pops the smallest `pts`: after the last push, this drains the heap.
+    pub(crate) fn pop(&mut self) -> Option<i128> {
+        let Reverse((p, _)) = self.heap.pop()?;
+        self.last = Some(p);
+        Some(p)
+    }
+
+    /// Empties the order for another walk, keeping its buffer.
+    pub(crate) fn restart(&mut self) {
+        self.heap.clear();
+        self.index = 0;
+        self.last = None;
+    }
+}
+
+/// The class (rate design sections 2.2 to 2.4), streamed over the sorted `p`: the at-most-30
+/// test with one running maximum and the per-gap test with one flag per rate.
+pub(crate) struct Classifier {
+    ts: i128,
+    /// Frames pushed.
+    n: i128,
+    p0: i128,
+    prev: Option<i128>,
+    g_max: i128,
+    at_most_30: bool,
+    gaps_ok: [bool; 16],
+}
+
+impl Classifier {
+    pub(crate) fn new(ts: i128) -> Self {
+        Classifier {
+            ts,
+            n: 0,
+            p0: 0,
+            prev: None,
+            g_max: i128::MIN,
+            at_most_30: true,
+            gaps_ok: [true; 16],
+        }
+    }
+
+    /// The next frame in presentation order.
+    pub(crate) fn push(&mut self, p: i128) {
+        let ts = self.ts;
+        let g = 6003 * p - 200 * self.n * ts;
+        self.g_max = self.g_max.max(g);
+        if self.g_max - g > 200 * ts {
+            self.at_most_30 = false;
+        }
+        match self.prev {
+            Some(q) => {
+                for (ok, &(sn, sd)) in self.gaps_ok.iter_mut().zip(&RATES) {
+                    *ok &= gap_fits(p - q, i128::from(sn), i128::from(sd), ts);
+                }
             }
+            None => self.p0 = p,
         }
-        prev = Some(pi);
+        self.prev = Some(p);
+        self.n += 1;
     }
-    if at_most_30 {
-        return RateClass::AtMost30;
-    }
-    match nominal(p, ts) {
-        Some(r) if gaps_ok[r] => RateClass::Cfr {
-            sn: RATES[r].0,
-            sd: RATES[r].1,
-        },
-        _ => RateClass::VfrAbove30,
+
+    /// The class of the frames pushed.
+    pub(crate) fn finish(&self) -> RateClass {
+        if self.at_most_30 {
+            return RateClass::AtMost30;
+        }
+        let span = self.prev.map_or(0, |last| last - self.p0);
+        match nominal(self.n, span, self.ts) {
+            Some(r) if self.gaps_ok.get(r) == Some(&true) => RATES
+                .get(r)
+                .map_or(RateClass::VfrAbove30, |&(sn, sd)| RateClass::Cfr { sn, sd }),
+            _ => RateClass::VfrAbove30,
+        }
     }
 }
 
@@ -156,16 +255,15 @@ fn gap_fits(g: i128, sn: i128, sd: i128, ts: i128) -> bool {
     k >= 1 && (2 * sn * g - 2 * k * ts * sd).abs() < ts * sd
 }
 
-/// The index in [`RATES`] of the nominal rate: the nearest rate whose inclusive 0.05% window
-/// holds the mean `A / P`, an exact tie going to the `/1001` rate (rate design section 2.3).
-fn nominal(p: &[i128], ts: i128) -> Option<usize> {
-    let (&first, &last) = (p.first()?, p.last()?);
-    let a = (p.len() as i128 - 1) * ts;
-    let span = last - first;
-    if p.len() < 2 || span == 0 {
+/// The index in [`RATES`] of the nominal rate of `n` frames over `span` ticks: the nearest rate
+/// whose inclusive 0.05% window holds the mean `A / P`, an exact tie going to the `/1001` rate
+/// (rate design section 2.3).
+fn nominal(n: i128, span: i128, ts: i128) -> Option<usize> {
+    if n < 2 || span == 0 {
         return None;
     }
-    let mut best: Option<(usize, i128)> = None;
+    let a = (n - 1) * ts;
+    let mut best: Option<(usize, i128, i128)> = None;
     for (r, &(sn, sd)) in RATES.iter().enumerate() {
         let (sn, sd) = (i128::from(sn), i128::from(sd));
         let diff = (a * sd - sn * span).abs();
@@ -175,18 +273,18 @@ fn nominal(p: &[i128], ts: i128) -> Option<usize> {
         // Strictly nearer only: on a tie the earlier `/1001` rate stays.
         let nearer = match best {
             None => true,
-            Some((b, best_diff)) => diff * i128::from(RATES[b].0) < best_diff * sn,
+            Some((_, best_diff, best_sn)) => diff * best_sn < best_diff * sn,
         };
         if nearer {
-            best = Some((r, diff));
+            best = Some((r, diff, sn));
         }
     }
-    best.map(|(r, _)| r)
+    best.map(|(r, _, _)| r)
 }
 
 /// The target rate at the default cap (rate design sections 2.5 and 3); `None` at the source
 /// timing.
-fn target(class: RateClass) -> Option<(u32, u32)> {
+pub(crate) fn target(class: RateClass) -> Option<(u32, u32)> {
     match class {
         RateClass::AtMost30 => None,
         RateClass::VfrAbove30 => Some((30, 1)),
@@ -208,63 +306,148 @@ fn divisor(sn: u32, sd: u32) -> Option<(u32, u32, u32)> {
     })
 }
 
-/// The kept flags and `short_gap` (rate design sections 4 and 5). With a target each frame's
-/// slot comes from its midpoint key; without one every frame is its own slot.
-fn keep(p: &[i128], ts: i128, target: Option<(u32, u32)>) -> (Vec<bool>, u64) {
-    let p0 = p.first().copied().unwrap_or(0);
-    let mut kept = vec![false; p.len()];
-    let mut next: i128 = 0;
-    let mut last: Option<i128> = None;
-    let mut short_gap = 0;
-    for (f, (&pf, k)) in p.iter().zip(kept.iter_mut()).enumerate() {
-        let slot = match target {
-            None => f as i128,
-            Some((tn, td)) => {
-                let key = match (p.get(f + 1), f.checked_sub(1).and_then(|i| p.get(i))) {
-                    (Some(&after), _) => pf + after,
-                    (None, Some(&before)) => 3 * pf - before,
-                    (None, None) => 2 * pf,
-                };
-                (key - 2 * p0) * i128::from(tn) / (2 * ts * i128::from(td))
-            }
-        };
-        if slot < next {
-            continue;
-        }
-        if let Some(l) = last
-            && 60 * (pf - l) < ts
-        {
-            short_gap += 1;
-            continue;
-        }
-        *k = true;
-        last = Some(pf);
-        next = slot + 1;
-    }
-    (kept, short_gap)
+/// Keep or drop per frame (rate design sections 4 and 5), streamed over the sorted `p` with
+/// one frame of lookahead: a frame's slot key needs the next `pts`. With a target each frame's
+/// slot comes from its midpoint key; without one every frame is its own slot. `all` (the
+/// opt-in) keeps every frame.
+pub(crate) struct Keep {
+    ts: i128,
+    target: Option<(u32, u32)>,
+    all: bool,
+    p0: Option<i128>,
+    /// The frame before `pending`.
+    before: Option<i128>,
+    /// The frame not decided yet.
+    pending: Option<i128>,
+    /// The index of `pending`.
+    f: i128,
+    next: i128,
+    last: Option<i128>,
+    /// Candidates rejected for being closer than 1/60 s to the last kept frame.
+    pub(crate) short_gap: u64,
 }
 
-/// `g_min` and `s_max` over the kept frames (rate design section 6). The window queue holds at
-/// most 301 entries: once it reaches 301, `s_max` is final.
-fn gaps(p: &[i128], kept: &[bool], ts: i128) -> (Option<i128>, u32) {
-    let mut g_min: Option<i128> = None;
-    let mut prev: Option<i128> = None;
-    let mut window: VecDeque<i128> = VecDeque::new();
-    let mut s_max = 0;
-    for (&pf, _) in p.iter().zip(kept).filter(|(_, k)| **k) {
-        if let Some(q) = prev {
-            g_min = Some(g_min.map_or(pf - q, |m| m.min(pf - q)));
-        }
-        prev = Some(pf);
-        if s_max < S_MAX_CAP {
-            window.push_back(pf);
-            while window.front().is_some_and(|&q| q <= pf - ts) {
-                window.pop_front();
-            }
-            s_max = s_max.max(u32::try_from(window.len()).unwrap_or(S_MAX_CAP));
+impl Keep {
+    pub(crate) fn new(ts: i128, target: Option<(u32, u32)>, all: bool) -> Self {
+        Keep {
+            ts,
+            target,
+            all,
+            p0: None,
+            before: None,
+            pending: None,
+            f: 0,
+            next: 0,
+            last: None,
+            short_gap: 0,
         }
     }
-    (g_min, s_max)
+
+    /// The next frame in presentation order; decides the frame before it, `(pts, kept)`.
+    pub(crate) fn push(&mut self, p: i128) -> Option<(i128, bool)> {
+        if self.p0.is_none() {
+            self.p0 = Some(p);
+        }
+        let out = self.pending.map(|f| (f, self.decide(f, f + p)));
+        self.before = self.pending;
+        self.pending = Some(p);
+        out
+    }
+
+    /// Decides the last frame.
+    pub(crate) fn finish(&mut self) -> Option<(i128, bool)> {
+        let f = self.pending.take()?;
+        let key = self.before.map_or(2 * f, |b| 3 * f - b);
+        Some((f, self.decide(f, key)))
+    }
+
+    fn decide(&mut self, pf: i128, key: i128) -> bool {
+        let f = self.f;
+        self.f += 1;
+        if self.all {
+            return true;
+        }
+        let slot = match self.target {
+            None => f,
+            Some((tn, td)) => {
+                (key - 2 * self.p0.unwrap_or(pf)) * i128::from(tn) / (2 * self.ts * i128::from(td))
+            }
+        };
+        if slot < self.next {
+            return false;
+        }
+        if let Some(l) = self.last
+            && 60 * (pf - l) < self.ts
+        {
+            self.short_gap += 1;
+            return false;
+        }
+        self.last = Some(pf);
+        self.next = slot + 1;
+        true
+    }
+}
+
+/// Runs `keep` over the sorted `p`: the kept flags and `short_gap`.
+fn keep_all(p: &[i128], mut keep: Keep) -> (Vec<bool>, u64) {
+    let mut kept = Vec::with_capacity(p.len());
+    for &x in p {
+        kept.extend(keep.push(x).map(|(_, k)| k));
+    }
+    kept.extend(keep.finish().map(|(_, k)| k));
+    (kept, keep.short_gap)
+}
+
+/// The window queue size of [`Gaps`]: once it reaches 301, `s_max` is final.
+const WINDOW: usize = 301;
+
+/// `g_min` and `s_max` over the kept frames (rate design section 6), streamed.
+pub(crate) struct Gaps {
+    ts: i128,
+    g_min: Option<i128>,
+    prev: Option<i128>,
+    window: VecDeque<i128>,
+    s_max: u32,
+}
+
+impl Gaps {
+    /// Empty; the window queue (301 entries of 16 bytes) is charged to `budget`.
+    pub(crate) fn new(ts: i128, budget: &mut usize) -> Result<Self, Error> {
+        charge::<i128>(WINDOW, budget)?;
+        let mut window = VecDeque::new();
+        window
+            .try_reserve_exact(WINDOW)
+            .map_err(|_| Error::LimitExceeded)?;
+        Ok(Gaps {
+            ts,
+            g_min: None,
+            prev: None,
+            window,
+            s_max: 0,
+        })
+    }
+
+    /// The next kept frame in presentation order.
+    pub(crate) fn push(&mut self, p: i128) {
+        if let Some(q) = self.prev {
+            self.g_min = Some(self.g_min.map_or(p - q, |m| m.min(p - q)));
+        }
+        self.prev = Some(p);
+        if self.s_max < S_MAX_CAP {
+            self.window.push_back(p);
+            while self.window.front().is_some_and(|&q| q <= p - self.ts) {
+                self.window.pop_front();
+            }
+            self.s_max = self
+                .s_max
+                .max(u32::try_from(self.window.len()).unwrap_or(S_MAX_CAP));
+        }
+    }
+
+    /// `(g_min, s_max)`.
+    pub(crate) fn finish(&self) -> (Option<i128>, u32) {
+        (self.g_min, self.s_max)
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +459,11 @@ mod tests {
         sd: 1001,
     };
     const CFR60: RateClass = RateClass::Cfr { sn: 60, sd: 1 };
+
+    /// The kept flags and `short_gap` of the sorted `p` at the default cap.
+    fn keep(p: &[i128], ts: i128, target: Option<(u32, u32)>) -> (Vec<bool>, u64) {
+        keep_all(p, Keep::new(ts, target, false))
+    }
 
     fn run(ts: u32, p: &[i128]) -> Plan {
         plan(p.iter().copied(), ts, false).unwrap()

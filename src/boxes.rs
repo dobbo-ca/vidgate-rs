@@ -3,7 +3,8 @@
 //! `trex` (8.8.3), `tfhd` (8.8.7) and `trun` (8.8.8). It shares no code with isobmff-rs: the
 //! census and the sample-entry walk compare what it reads with what isobmff-rs reads from the
 //! same bytes. It reads headers and table fields where they are and keeps nothing but a 4 KiB
-//! stack buffer.
+//! stack buffer. The timing check reads two facts with it that isobmff-rs does not give: the
+//! `tkhd` duration and the `trun` flag 0x800.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,6 +187,63 @@ pub(crate) fn tkhd_id<R: Read + Seek>(r: &mut R, h: &Header) -> Result<u32, Erro
     // version, flags, creation and modification time (32 or 64 bits each), then the id.
     let id = if version == 1 { 20 } else { 12 };
     be32(r, at(h, id), h.end)
+}
+
+/// The duration of the `tkhd` whose payload (version and flags first) is `payload`: 32 bits at
+/// 20 in version 0, 64 bits at 28 in version 1.
+pub(crate) fn tkhd_duration<R: Read + Seek>(
+    r: &mut R,
+    payload: &isobmff::Extent,
+) -> Result<u64, Error> {
+    let h = Header {
+        kind: *b"tkhd",
+        body: payload.offset,
+        end: payload.end().ok_or(Error::Malformed)?,
+    };
+    let [version]: [u8; 1] = bytes(r, h.body, h.end)?;
+    if version == 1 {
+        Ok(u64::from_be_bytes(bytes(r, at(&h, 28), h.end)?))
+    } else {
+        Ok(u64::from(be32(r, at(&h, 20), h.end)?))
+    }
+}
+
+/// Whether a `trun` of track `id` in a top-level `moof` sets flag 0x800
+/// (sample_composition_time_offsets_present), with zero offsets or not. The top-level walk
+/// stops at `end`, the start of the damaged tail isobmff-rs reports (`None` for no tail).
+pub(crate) fn trun_cto<R: Read + Seek>(
+    r: &mut R,
+    id: u32,
+    end: Option<u64>,
+    cancel: &AtomicBool,
+) -> Result<bool, Error> {
+    let end = match end {
+        Some(e) => e,
+        None => len(r)?,
+    };
+    let mut top = Children::file(end);
+    while let Some(moof) = top.next(r, cancel)? {
+        if moof.kind != *b"moof" {
+            continue;
+        }
+        let mut c = Children::of(&moof);
+        while let Some(traf) = c.next(r, cancel)? {
+            if traf.kind != *b"traf" {
+                continue;
+            }
+            let tfhd_box = child(r, &traf, b"tfhd", cancel)?.ok_or(Error::Malformed)?;
+            if tfhd(r, &tfhd_box)?.0 != id {
+                continue;
+            }
+            let mut runs = Children::of(&traf);
+            while let Some(h) = runs.next(r, cancel)? {
+                if h.kind == *b"trun" && be32(r, h.body, h.end)? & 0x800 != 0 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `stsz`: the sample count and the sum of the sample sizes.
@@ -392,6 +450,109 @@ pub(crate) mod build {
     /// `ftyp` (16 bytes), then an `mdat` of `n` bytes, whose payload starts at 24.
     pub(crate) fn head(n: usize) -> Vec<u8> {
         [bx(b"ftyp", b"isom\0\0\0\0"), bx(b"mdat", &vec![7; n])].concat()
+    }
+
+    /// `mvhd` of version 0 with timescale `ts`.
+    pub(crate) fn mvhd(ts: u32) -> Vec<u8> {
+        fbx(b"mvhd", 0, &[be(&[0, 0, ts, 0]), vec![0; 80]].concat())
+    }
+
+    /// The media rate 1 of an `elst` entry (16.16).
+    pub(crate) const RATE1: u32 = 0x1_0000;
+
+    /// A track with timing for [`trak_timed`].
+    #[derive(Clone)]
+    pub(crate) struct Timed {
+        pub(crate) id: u32,
+        pub(crate) handler: [u8; 4],
+        /// The one sample entry.
+        pub(crate) entry: Vec<u8>,
+        /// The `mdhd` timescale.
+        pub(crate) ts: u32,
+        /// `elst` entries `(segment_duration, media_time, rate)`; none writes no `edts`.
+        pub(crate) edits: Vec<(u32, i32, u32)>,
+        /// One `stts` delta per sample in `moov`; none for a track whose samples are in
+        /// fragments.
+        pub(crate) stts: Vec<u32>,
+        /// One `ctts` offset per sample; `None` writes no `ctts`.
+        pub(crate) ctts: Option<Vec<i32>>,
+        /// The `tkhd` duration.
+        pub(crate) tkhd: u32,
+        /// The `mdhd` duration; `None` is the sum of `stts`.
+        pub(crate) mdhd: Option<u32>,
+    }
+
+    /// A `trak` with `tkhd`, `edts`, `mdhd`, `hdlr` and `stbl`: the samples of `stts` are 1 byte
+    /// each, in one chunk at 24, the payload of [`head`]'s `mdat`.
+    pub(crate) fn trak_timed(t: &Timed) -> Vec<u8> {
+        let n = u32::try_from(t.stts.len()).unwrap();
+        let tkhd = fbx(
+            b"tkhd",
+            3,
+            &[be(&[0, 0, t.id, 0, t.tkhd]), vec![0; 60]].concat(),
+        );
+        let edts = if t.edits.is_empty() {
+            Vec::new()
+        } else {
+            let mut body = be(&[u32::try_from(t.edits.len()).unwrap()]);
+            for &(sd, mt, rate) in &t.edits {
+                body.extend(be(&[sd, u32::from_be_bytes(mt.to_be_bytes()), rate]));
+            }
+            bx(b"edts", &fbx(b"elst", 0, &body))
+        };
+        let dur = t.mdhd.unwrap_or_else(|| t.stts.iter().sum());
+        let mdhd = fbx(b"mdhd", 0, &[be(&[0, 0, t.ts, dur]), vec![0; 4]].concat());
+        let hdlr = fbx(b"hdlr", 0, &cat(&[&[0; 4][..], &t.handler, &[0; 13]]));
+        let mut stts = be(&[n]);
+        for &d in &t.stts {
+            stts.extend(be(&[1, d]));
+        }
+        let mut tables = vec![
+            fbx(b"stsd", 0, &cat(&[&be(&[1])[..], &t.entry])),
+            fbx(b"stts", 0, &stts),
+        ];
+        if let Some(c) = &t.ctts {
+            let mut body = be(&[u32::try_from(c.len()).unwrap()]);
+            for &o in c {
+                body.extend(be(&[1, u32::from_be_bytes(o.to_be_bytes())]));
+            }
+            tables.push(fbx(b"ctts", 0, &body));
+        }
+        let (stsc, stco) = if n == 0 {
+            (be(&[0]), be(&[0]))
+        } else {
+            (be(&[1, 1, n, 1]), be(&[1, 24]))
+        };
+        tables.push(fbx(b"stsc", 0, &stsc));
+        tables.push(fbx(b"stsz", 0, &be(&[1, n])));
+        tables.push(fbx(b"stco", 0, &stco));
+        let stbl = bx(b"stbl", &tables.concat());
+        let mdia = bx(b"mdia", &[mdhd, hdlr, bx(b"minf", &stbl)].concat());
+        bx(b"trak", &[tkhd, edts, mdia].concat())
+    }
+
+    /// `mvex` with a `trex` of no defaults for each track id.
+    pub(crate) fn mvex(ids: &[u32]) -> Vec<u8> {
+        let trex: Vec<Vec<u8>> = ids
+            .iter()
+            .map(|&id| fbx(b"trex", 0, &be(&[id, 1, 0, 0, 0])))
+            .collect();
+        bx(b"mvex", &trex.concat())
+    }
+
+    /// A `moof` with one `traf` of track `id` (`default-base-is-moof`, a version 1 `tfdt` of
+    /// `start`, one `trun` with `flags` plus a data offset, and the per-sample `recs`), then
+    /// its `mdat` of `n` samples of 1 byte.
+    pub(crate) fn frag(id: u32, start: u64, flags: u32, recs: &[u32], n: u32) -> Vec<u8> {
+        let moof = |offset: u32| {
+            let tfhd = fbx(b"tfhd", 0x2_0000, &be(&[id]));
+            let tfdt = fbx(b"tfdt", 0x0100_0000, &start.to_be_bytes());
+            let trun = fbx(b"trun", flags | 1, &[be(&[n, offset]), be(recs)].concat());
+            let traf = bx(b"traf", &[tfhd, tfdt, trun].concat());
+            bx(b"moof", &[fbx(b"mfhd", 0, &be(&[id])), traf].concat())
+        };
+        let len = u32::try_from(moof(0).len()).unwrap();
+        [moof(len + 8), bx(b"mdat", &vec![1; n as usize])].concat()
     }
 }
 

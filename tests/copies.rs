@@ -1,7 +1,8 @@
-//! The sample census and the sample-entry walk over real copies (`docs/testing.md`, Copies):
-//! fragmented AV1 copies made by vidcopy-rs's pipeline tests at a pinned commit, so the census
-//! reads `trun` boxes from real files. `VIDGATE_COPIES` is the directory that the `copies` stage
-//! of `.github/ci/Dockerfile` fills.
+//! The sample census, the sample-entry walk and the timing checks over real copies
+//! (`docs/testing.md`, Copies): fragmented AV1 copies made by vidcopy-rs's pipeline tests at a
+//! pinned commit, so the census reads `trun` boxes from real files. `VIDGATE_COPIES` is the
+//! directory that the `copies` stage of `.github/ci/Dockerfile` fills; the timing checks also
+//! read the source fixtures from `VIDGATE_FIXTURES`.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -19,12 +20,27 @@ const COPIES: [(&str, u64); 5] = [
     ("m4a_full.av1.mp4", 60),
 ];
 
+/// The source fixture of each copy, in the order of `COPIES`, and whether it has an audio track
+/// (the `_full` fixtures carry AAC).
+const SOURCES: [(&str, bool); 5] = [
+    ("m4.mov", false),
+    ("m4a.mov", false),
+    ("hdr.mov", false),
+    ("m4_full.mp4", true),
+    ("m4a_full.mp4", true),
+];
+
 const LIMITS: Limits = Limits {
     max_alloc: 64 << 20,
 };
 
 fn open(name: &str) -> BufReader<File> {
     let dir = PathBuf::from(std::env::var_os("VIDGATE_COPIES").expect("VIDGATE_COPIES"));
+    BufReader::new(File::open(dir.join(name)).expect(name))
+}
+
+fn fixture(name: &str) -> BufReader<File> {
+    let dir = PathBuf::from(std::env::var_os("VIDGATE_FIXTURES").expect("VIDGATE_FIXTURES"));
     BufReader::new(File::open(dir.join(name)).expect(name))
 }
 
@@ -58,5 +74,23 @@ fn every_copy_video_entry_passes() {
             c.children.iter().any(|k| k.kind == *b"av1C"),
             "{name}: {c:?}"
         );
+    }
+}
+
+/// vidcopy-rs made the copies at its default 30 fps limit (`full_frame_rate` false), so the
+/// check runs without the opt-in.
+#[test]
+fn timing_passes_on_every_copy() {
+    let cancel = AtomicBool::new(false);
+    for ((source, audio), (name, frames)) in SOURCES.into_iter().zip(COPIES) {
+        let t = vidgate::timing::check(fixture(source), open(name), false, &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for c in [t.frame_count, t.pts, t.edit_list, t.av_offset] {
+            assert!(c.ran && c.pass, "{name}: {t:?}");
+        }
+        let k = i64::try_from(frames).unwrap();
+        assert_eq!(t.frame_count.summary, [k, k], "{name}");
+        // The video track, and the audio track when the source has one.
+        assert_eq!(t.av_offset.summary, [1 + i64::from(audio), 0], "{name}");
     }
 }
