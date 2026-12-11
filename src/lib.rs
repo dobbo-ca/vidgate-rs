@@ -159,7 +159,8 @@ pub enum Feature {
     Size,
     /// Colour metadata outside the allow-list: a chroma sample location type above 5; for
     /// [`av1::check`], also no VUI, VUI code points outside the allow-list, or a `colr` that
-    /// differs from the VUI, or an SPS in the `hvcC` or a sample with another VUI colour.
+    /// differs from the VUI, or an SPS in the `hvcC` or a sample with another VUI colour, or an
+    /// MDCV (CLL) SEI message whose payload differs from the source entry's `mdcv` (`clli`).
     Colour,
     /// An edit list shape other than one edit, or one empty edit and one edit.
     EditList,

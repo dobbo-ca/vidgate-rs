@@ -52,6 +52,24 @@ fn cost(list: &Vec<Message>) -> usize {
         .fold(slots, |a, m| a.saturating_add(m.payload.capacity()))
 }
 
+/// An MDCV (type 137) or CLL (144) message must equal the payload of the source entry's `mdcv`
+/// or `clli`, byte for byte, when the entry has that box. A message of another type, or a box
+/// with no message, is not checked.
+fn hdr_boxes(msgs: &[Message], hdr: &[Option<Vec<u8>>; 2]) -> Result<(), Error> {
+    let [mdcv, clli] = hdr;
+    for m in msgs {
+        let want = match m.ty {
+            137 => mdcv,
+            144 => clli,
+            _ => continue,
+        };
+        if want.as_ref().is_some_and(|b| *b != m.payload) {
+            return Err(COLOUR);
+        }
+    }
+    Ok(())
+}
+
 /// hevc-rs's default `Limits::max_metadata`: the SEI bytes it keeps for a picture, each message
 /// its payload plus `size_of::<SeiMessage>()`; a message past it is dropped.
 const MAX_METADATA: usize = 1 << 20;
@@ -360,6 +378,8 @@ pub(crate) struct Scan {
     sps: [Option<(Vec<u8>, bool)>; 16],
     /// The `pps_seq_parameter_set_id` of each `pps_pic_parameter_set_id`.
     pps: [Option<u8>; 64],
+    /// The payloads of the source entry's `mdcv` and `clli`, when it has them.
+    hdr: [Option<Vec<u8>>; 2],
 }
 
 impl Scan {
@@ -368,7 +388,12 @@ impl Scan {
     /// SEI NAL units wait for the first picture; a suffix SEI there has no picture and is left
     /// out. `cap`: the bytes it may use. A record that does not parse, or a parameter set id
     /// that does not, is `Malformed`.
-    pub(crate) fn new(hvcc: &[u8], first: First, cap: usize) -> Result<Scan, Error> {
+    pub(crate) fn new(
+        hvcc: &[u8],
+        first: First,
+        hdr: [Option<Vec<u8>>; 2],
+        cap: usize,
+    ) -> Result<Scan, Error> {
         let (Some(&b21), Some(&arrays), Some(mut rest)) =
             (hvcc.get(21), hvcc.get(22), hvcc.get(23..))
         else {
@@ -384,6 +409,7 @@ impl Scan {
             pending: Vec::new(),
             sps: Default::default(),
             pps: [None; 64],
+            hdr,
         };
         for _ in 0..arrays {
             let [_, n0, n1, tail @ ..] = rest else {
@@ -420,14 +446,14 @@ impl Scan {
         Ok(s)
     }
 
-    /// The bytes the scan holds between samples: the waiting messages and the SPS NAL units.
+    /// The bytes the scan holds between samples: the waiting messages, the SPS NAL units and the
+    /// `mdcv` and `clli` payloads.
     pub(crate) fn held(&self) -> usize {
-        self.sps
-            .iter()
-            .flatten()
-            .fold(cost(&self.pending), |a, (v, _)| {
-                a.saturating_add(v.capacity())
-            })
+        let hdr_bytes = self.hdr.iter().flatten().map(Vec::capacity).sum::<usize>();
+        self.sps.iter().flatten().fold(
+            cost(&self.pending).saturating_add(hdr_bytes),
+            |a, (v, _)| a.saturating_add(v.capacity()),
+        )
     }
 
     /// Keeps the SPS (`kind` 33) or PPS (34) NAL unit `nal` under its id; an id that does not
@@ -825,6 +851,7 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
                 .map(|(_, m)| m)
                 .unwrap_or_default();
             let obus = self.state.update(&msgs)?;
+            hdr_boxes(&msgs, &self.scan.hdr)?;
             let exp = Expected {
                 obus,
                 changes: self.state.changes,

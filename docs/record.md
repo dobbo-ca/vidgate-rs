@@ -245,5 +245,5 @@ Unit tests in `src/record.rs`, on the 64x48 source and 32x24 copy of `src/av1.rs
   cap, each kernel, no audio track, and no tracks or codecs.
 
 The real copies (`docs/testing.md`, Copies): every check but the reference checks runs and
-passes on each of the seven copies, with the codecs strings their boxes imply, no item paths and
+passes on each of the thirteen copies, with the codecs strings their boxes imply, no item paths and
 an item count of 0.
