@@ -9,6 +9,8 @@ jobs:
   # The checks run inside .github/ci/Dockerfile with BuildKit on the runner. The layers are saved to
   # the Actions cache. Only main and dispatch runs export: a PR's cache is scoped to its ref, so no
   # other PR could read it.
+  # BuildKit comes by digest from mirror.gcr.io, a cache of Docker Hub that can drop an image: if the
+  # pull fails there, take the digest of the current moby/buildkit:buildx-stable-1.
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -20,6 +22,7 @@ jobs:
       - name: No vidcopy dependency
         run: '! grep -in vidcopy Cargo.toml Cargo.lock'
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with: { driver-opts: 'image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c' }
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -53,6 +56,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false, persist-credentials: false }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with: { driver-opts: 'image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c' }
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -78,6 +82,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false, persist-credentials: false }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with: { driver-opts: 'image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c' }
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .

@@ -3,7 +3,9 @@
 # pinned by rev in public GitHub repos (yuvscale-rs brings rayon from crates.io, pinned by the
 # lockfile). They are fetched in their own layer from the manifest and lockfile alone, so only a
 # change to those fetches again; every later step runs offline.
-FROM rust:1.99.1-bookworm AS toolchain
+# The base images are the Docker Official Images, by digest, from Amazon ECR Public: CI does not pull
+# them from Docker Hub.
+FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS toolchain
 RUN rustup component add rustfmt clippy
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -36,7 +38,7 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
 
 # The image tools, pinned: the Debian 12.0 image with apt on the snapshot of the 12.0 release, so
 # ffmpeg (5.1.3) and x265 (3.5) never move (tests/oracle/run.sh and the fixtures).
-FROM debian:12.0-slim AS fixture-tools
+FROM public.ecr.aws/docker/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS fixture-tools
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
         > /etc/apt/sources.list \
@@ -50,7 +52,7 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources \
 # build is plain x86-64 (no -march), as docs/ssimulacra2.md assumes: Highway picks its AVX2 code
 # at run time and the scalar C++ is not contracted to FMA. The build tools come from the same
 # Debian snapshot as ffmpeg.
-FROM debian:12.0-slim AS ssimulacra2
+FROM public.ecr.aws/docker/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS ssimulacra2
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
         > /etc/apt/sources.list \
@@ -85,7 +87,7 @@ COPY --from=oracle /report /
 # The fixture recipe of vidcopy-rs (tests/fixtures/make.sh and SHA256SUMS), fetched at a pinned
 # commit: a file fetch, not a Cargo dependency. vidgate runs the same script and checks the same
 # sums, so there is one recipe.
-FROM rust:1.99.1-bookworm AS fixture-recipe
+FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS fixture-recipe
 RUN mkdir /recipe \
     && for f in make.sh SHA256SUMS; do \
          curl -fsSL -o "/recipe/$f" \
@@ -101,7 +103,7 @@ RUN sh /work/make.sh /fixtures
 # Real copies: vidcopy-rs's pipeline tests at a pinned commit encode the fixtures to fragmented
 # AV1 MP4 copies and keep every checked copy in /copies. This stage only makes files; vidgate has
 # no Cargo dependency on vidcopy-rs.
-FROM rust:1.99.1-bookworm AS copies
+FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS copies
 RUN git clone -q https://github.com/dobbo-ca/vidcopy-rs.git /vidcopy \
     && git -C /vidcopy checkout -q e8c05648debb340281cd5e468c900e32b6f405e9 \
     && test "$(git -C /vidcopy rev-parse HEAD)" = e8c05648debb340281cd5e468c900e32b6f405e9
@@ -140,7 +142,7 @@ RUN mkdir /hash && cd /hash \
 # set, name, size and SHA-256, from hevc-rs's tests/parity/corpus.toml), unpacked to one directory
 # per stream. The server may refuse curl's default user agent and answers a burst of requests with
 # short error pages, so a short or failed fetch is retried after a growing pause.
-FROM debian:12.0-slim AS conformance
+FROM public.ecr.aws/docker/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS conformance
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
         > /etc/apt/sources.list \
