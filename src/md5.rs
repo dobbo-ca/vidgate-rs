@@ -3,7 +3,12 @@
 //! Tested against the RFC 1321 section A.5 suite.
 
 /// The per-round shift amounts (RFC 1321 section 3.4), four per round.
-const S: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+const S: [[u32; 4]; 4] = [
+    [7, 12, 17, 22],
+    [5, 9, 14, 20],
+    [4, 11, 16, 23],
+    [6, 10, 15, 21],
+];
 
 /// `K[i] = floor(2^32 * abs(sin(i + 1)))` (RFC 1321 section 3.4).
 const K: [u32; 64] = [
@@ -67,7 +72,11 @@ impl Md5 {
     /// The digest: the padding of RFC 1321 sections 3.1 and 3.2, then the state, low byte first.
     pub(crate) fn finish(mut self) -> [u8; 16] {
         let bits = self.len.wrapping_mul(8);
-        let pad = if self.fill < 56 { 56 - self.fill } else { 120 - self.fill };
+        let pad = if self.fill < 56 {
+            56 - self.fill
+        } else {
+            120 - self.fill
+        };
         let mut tail = [0u8; 72];
         tail[0] = 0x80;
         self.update(tail.get(..pad).unwrap_or(&[]));
@@ -130,7 +139,10 @@ mod tests {
             (b"a", "0cc175b9c0f1b6a831c399e269772661"),
             (b"abc", "900150983cd24fb0d6963f7d28e17f72"),
             (b"message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
-            (b"abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"),
+            (
+                b"abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
             (
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
                 "d174ab98d277d9f5a5611c2c9f419d9f",

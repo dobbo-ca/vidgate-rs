@@ -199,7 +199,11 @@ const CRC_TABLE: [u16; 256] = {
         let mut c = (i as u16) << 8;
         let mut k = 0;
         while k < 8 {
-            c = if c & 0x8000 != 0 { (c << 1) ^ 0x1021 } else { c << 1 };
+            c = if c & 0x8000 != 0 {
+                (c << 1) ^ 0x1021
+            } else {
+                c << 1
+            };
             k += 1;
         }
         t[i] = c;
@@ -209,7 +213,9 @@ const CRC_TABLE: [u16; 256] = {
 };
 
 fn crc_update(crc: u16, data: &[u8]) -> u16 {
-    data.iter().fold(crc, |c, &b| (c << 8) ^ CRC_TABLE[usize::from((c >> 8) as u8 ^ b)])
+    data.iter().fold(crc, |c, &b| {
+        (c << 8) ^ CRC_TABLE[usize::from((c >> 8) as u8 ^ b)]
+    })
 }
 
 /// The D.3.19 checksum: each picture data byte XOR a mask of its sample's position, summed
@@ -226,7 +232,10 @@ fn checksum(p: &Plane<'_>, cancel: &AtomicBool) -> Result<u32, Error> {
             }
         };
         match row {
-            Row::U8(r) => r.iter().enumerate().for_each(|(x, &s)| add(x, u16::from(s))),
+            Row::U8(r) => r
+                .iter()
+                .enumerate()
+                .for_each(|(x, &s)| add(x, u16::from(s))),
             Row::U16(r) => r.iter().enumerate().for_each(|(x, &s)| add(x, s)),
         }
     })?;
@@ -259,7 +268,11 @@ mod tests {
         assert_eq!(crc_update(CRC_INIT, b"123456789"), 0xE5CC);
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 131 + 7) as u8).collect();
         for len in [0, 1, 2, 3, 64, 999, 1000] {
-            assert_eq!(crc_update(CRC_INIT, &data[..len]), spec_crc(&data[..len]), "{len}");
+            assert_eq!(
+                crc_update(CRC_INIT, &data[..len]),
+                spec_crc(&data[..len]),
+                "{len}"
+            );
         }
     }
 
@@ -273,7 +286,11 @@ mod tests {
         let plane = |pw: usize, ph: usize, seed: u32| -> Vec<u16> {
             (0..pw * ph).map(|i| sample(i, seed)).collect()
         };
-        [plane(w, h, 1), plane(w / 2, h / 2, 2), plane(w / 2, h / 2, 3)]
+        [
+            plane(w, h, 1),
+            plane(w / 2, h / 2, 2),
+            plane(w / 2, h / 2, 3),
+        ]
     }
 
     fn planes(p: &[Vec<u16>; 3], w: usize, h: usize, depth: u8) -> [Plane<'_>; 3] {
@@ -409,6 +426,9 @@ mod tests {
         wrong[0].samples = Samples::U8(&bytes);
         assert_eq!(check(&hash, &wrong, &GO), Err(Error::SizeMismatch));
         let stop = AtomicBool::new(true);
-        assert_eq!(check(&hash, &planes(&p, w, h, 10), &stop), Err(Error::Cancelled));
+        assert_eq!(
+            check(&hash, &planes(&p, w, h, 10), &stop),
+            Err(Error::Cancelled)
+        );
     }
 }
