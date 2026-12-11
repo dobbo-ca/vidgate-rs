@@ -397,6 +397,7 @@ pub(crate) mod build {
 
 #[cfg(test)]
 mod tests {
+    use super::build::be;
     use super::build::*;
     use super::*;
     use std::io::Cursor;
