@@ -6,6 +6,9 @@
 //! - [`rate::plan`]: the frame rate class, target rate and expected kept set of a copy
 //!   (`docs/rate.md`); [`timing::end`]: the end of the source; [`scale::size`] and
 //!   [`scale::siting`]: the copy's size and chroma siting.
+//! - [`level::check`]: a declared HEVC or AV1 level against the copy's size and timing;
+//!   [`level::cpb`] and [`level::au_size`]: the HEVC CPB and access-unit size checks
+//!   (`docs/level.md`).
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -18,6 +21,7 @@
     )
 )]
 
+pub mod level;
 pub mod rate;
 pub mod scale;
 pub mod ssimulacra2;

@@ -14,6 +14,9 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
 - `rate::plan` (rate class, target rate, expected kept set, `g_min`, `s_max`), `timing::end`,
   `scale::size` and `scale::siting` hold the copy's rate, timing and scale rules in exact
   integers, with the rate design's golden vectors as unit tests (`docs/rate.md`).
+- `level::check`, `level::cpb` and `level::au_size` check a declared HEVC or AV1 level, the HEVC
+  CPB and the H.265 A.4.2 access-unit sizes, from the H.265 and AV1 level tables
+  (`docs/level.md`).
 
 ## API
 
