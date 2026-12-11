@@ -248,10 +248,10 @@ the worst-frame crops (sign-off item S2):
     an unchanged size only a siting change needs memory: types 3 and 5 need the plane, types 1 and 4
     only taps, types 0 and 2 nothing.
   - *Copy decode*: the figure is for intra-only frames with all eight slots full. A copy of shown key
-    frames keeps no slot and needs at most 45 472 412 bytes at the default caps and 117 999 264 at
-    full resolution. av1-rs pads the planes to blocks of 128, so a long and thin copy needs more
-    than a 2696x1080 one. The inter figures are a forecast from av1-rs's design, since it decodes no
-    inter frames yet.
+    frames keeps no earlier frame while it decodes and needs at most 45 472 412 bytes at the default
+    caps and 118 999 092 at full resolution. av1-rs pads the planes to blocks of 128, so a long and
+    thin copy needs more than a 2696x1080 one. The inter figures are a forecast from av1-rs's
+    design, since it decodes no inter frames yet.
   - *SSIMULACRA2*: `72 * W * H + 24 * W` bytes, so at 1080 lines the widest copy that fits is
     2696x1080 (1080x2696 in portrait), about 2.5:1; a 21:9 source fits (2592x1080, 201 616 128
     bytes). A wider copy, for example 3840x1080, is `LimitExceeded`. At 2696x1080 only 9 536 bytes
