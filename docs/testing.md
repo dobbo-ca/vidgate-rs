@@ -61,7 +61,7 @@ reader (cancel and a failed read), and the kernel parity and dispatch tests list
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`4e21ecf9e4a7e1d63e7c4391416cfc187bf43329` (a file fetch, not a Cargo dependency). The `fixtures`
+`f9660d490b28814d3a9218a0979d3cbd4ae937fc` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, the pins of vidcopy-rs's own fixture
 stage), and the script checks every file against `SHA256SUMS`, so a different file fails the job.
@@ -81,7 +81,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `4e21ecf9e4a7e1d63e7c4391416cfc187bf43329` (the same commit as the fixture recipe) and
+commit `f9660d490b28814d3a9218a0979d3cbd4ae937fc` (the same commit as the fixture recipe) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
