@@ -60,7 +60,7 @@ pub struct Tracks {
     pub samples: Check,
     /// The headers. Bits: 0 an `mvhd` field; 1 a `tkhd` field; 2 the video `tkhd` width or
     /// height; 3 an `mdhd` field; 4 an `mdhd` duration of a track that is not video; 5 a `tkhd`
-    /// duration; 6 the `mvhd` or `mehd` duration.
+    /// duration; 6 the `mvhd` or `mehd` duration; 7 an `smhd` balance.
     pub headers: Check,
     /// The `tkhd` matrix of every track: `[tracks compared, tracks failing]`.
     pub rotation: Check,
@@ -345,6 +345,9 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         {
             hd.fail(3, at);
         }
+        if is_audio(st) && balance(&mut sr, st)? != balance(&mut cr, ct)? {
+            hd.fail(7, at);
+        }
     }
     if let Some(c) = cv {
         let n = c.entries.first().and_then(|e| e.size);
@@ -498,6 +501,9 @@ fn source_checks<'m, S: Read + Seek, C>(
     for t in &src.tracks {
         boxes::timed(&mut r, &t.tkhd, 8)?;
         boxes::timed(&mut r, &t.mdhd, 4)?;
+        if is_audio(t) {
+            balance(&mut r, t)?;
+        }
         let stbl = t.other_boxes.get(..t.fragment_other_from);
         for (_, e) in stbl
             .unwrap_or_default()
@@ -611,6 +617,16 @@ fn sub(e: Extent, from: u64, len: u64) -> Extent {
         offset: e.offset.saturating_add(from),
         length: len.min(e.length - from),
     }
+}
+
+/// The `smhd` balance of the audio track `t` (ISO/IEC 14496-12 12.2.2), 0 without an `smhd`.
+fn balance<R: Read + Seek>(r: &mut R, t: &Track) -> Result<[u8; 2], Error> {
+    let Some((_, e)) = t.other_boxes.iter().find(|(k, _)| k.0 == *b"smhd") else {
+        return Ok([0; 2]);
+    };
+    // After the box header, the version and the flags.
+    let end = e.end().ok_or(Error::Malformed)?;
+    boxes::bytes(r, e.offset.saturating_add(12), end)
 }
 
 /// The flags, creation and modification times and the bytes before the duration are equal.
@@ -1486,6 +1502,10 @@ enum Level {
 impl Level {
     /// A box the copy rebuilds at this level, which the walk skips; `video` in the video `trak`.
     fn rebuilt(self, kind: &[u8; 4], video: bool) -> bool {
+        // Padding: it holds nothing (ISO/IEC 14496-12 8.1.2; `wide` is QuickTime's).
+        if self != Level::Item && matches!(kind, b"free" | b"skip" | b"wide") {
+            return true;
+        }
         match self {
             Level::File => matches!(
                 kind,
@@ -1493,14 +1513,11 @@ impl Level {
                     | b"mdat"
                     | b"moof"
                     | b"sidx"
-                    | b"free"
-                    | b"skip"
-                    | b"wide"
                     | b"mfra"
                     | b"styp"
                     | b"ssix"
             ),
-            Level::Moov => matches!(kind, b"mvhd" | b"mvex" | b"free" | b"skip" | b"wide"),
+            Level::Moov => matches!(kind, b"mvhd" | b"mvex"),
             Level::Trak => matches!(kind, b"tkhd" | b"edts" | b"tapt"),
             Level::Mdia => kind == b"mdhd",
             Level::Minf => {
@@ -2590,6 +2607,11 @@ mod tests {
         assert_eq!(patched(b"mdhd", 0, 25, |b| *b ^= 1), fails(8, 1));
         // The audio `mdhd` duration 3073: not the sum of the samples, and 64.02 ms is 65.
         assert_eq!(patched(b"mdhd", 1, 23, |b| *b = 1), fails(0b11_0000, 2));
+        // A source `smhd` balance of -0.5 that the copy does not have.
+        let mut x = audio_extra();
+        x.minf.push(fbx(b"smhd", 0, &[0xFF, 0x80, 0, 0]));
+        let left = src_of(&video(&kids()), &video_extra(), &audio(), &x);
+        assert_eq!(go(&left, &good).unwrap().headers, fails(128, 2));
         // `mehd` not the `mvhd` duration, and no `mehd`.
         assert_eq!(patched(b"mehd", 0, 11, |b| *b ^= 1), fails(64, 0));
         let c = renamed(&good, b"mehd", 0, b"free");
@@ -2814,18 +2836,21 @@ mod tests {
         let s = src_of(&video(&kids()), &x, &audio(), &audio_extra());
         assert_eq!(unequal(&s, &copy(&s)), one("moov/trak@1/tref#0"));
         // Boxes of the audio track that a copy does not carry: one in `stbl` that is not a sample
-        // table, and a video media header. An `smhd` is rebuilt.
+        // table, and a video media header. An `smhd` is rebuilt, and padding is not compared.
         let with = |x: Extra| src_of(&video(&kids()), &video_extra(), &audio(), &x);
         let mut x = audio_extra();
-        x.stbl.push(bx(b"free", &[]));
+        x.stbl.push(bx(b"abcd", &[]));
         let s = with(x);
-        assert_eq!(unequal(&s, &good), one("moov/trak@2/mdia/minf/stbl/free#0"));
+        assert_eq!(unequal(&s, &good), one("moov/trak@2/mdia/minf/stbl/abcd#0"));
         let mut x = audio_extra();
         x.minf.push(fbx(b"vmhd", 1, &[0; 8]));
         let s = with(x);
         assert_eq!(unequal(&s, &good), one("moov/trak@2/mdia/minf/vmhd#0"));
         let mut x = audio_extra();
         x.minf.push(fbx(b"smhd", 0, &[0; 4]));
+        x.trak.push(bx(b"skip", &[0; 4]));
+        x.minf.push(bx(b"wide", &[]));
+        x.stbl.push(bx(b"free", &[]));
         assert_eq!(unequal(&with(x), &good), (ok(6, 0), Vec::new()));
         // A QuickTime `minf` data handler, an `iods` and a `pnot` are left out of a copy: in the
         // source they are not compared, in the copy each is unequal.

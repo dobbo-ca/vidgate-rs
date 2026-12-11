@@ -72,7 +72,8 @@ record's JSON as it is.
    empty edit on a track that is not video in a movie whose `mvhd` timescale is 0:
    `Unsupported(Timing)`, as `timing::check` reports it (its lead in the track timescale cannot
    be worked out).
-8. An `mvhd`, `tkhd` or `mdhd` not of version 0 or 1 or too short for its fields, or an `stbl`
+8. An `mvhd`, `tkhd` or `mdhd` not of version 0 or 1 or too short for its fields, an audio `smhd`
+   too short for its balance, or an `stbl`
    `sbgp` whose runs do not fit it: `Malformed`, from the crate's own reader.
 9. In one walk of the top-level boxes, in file order: a `trak/mdia/minf/hdlr` whose component
    type (the 4 bytes after version and flags) is not `dhlr`, the QuickTime data handler:
@@ -127,6 +128,7 @@ has not, fails.
 | 4 | the `mdhd` duration of a copy track that is not video is not the sum of its sample durations |
 | 5 | a copy `tkhd` duration is not, in the movie timescale, the media duration rounded up (no edits), or the sum of the edit durations, where a last edit with `segment_duration` 0 runs from its `media_time` to the end of the media, rounded up (for every track, video included); a copy `mdhd` timescale of 0 fails |
 | 6 | the copy `mvhd` duration or `mehd` `fragment_duration` is not the largest copy `tkhd` duration, or there is no `mehd` |
+| 7 | the `smhd` balance of an audio track differs (0 without an `smhd`) |
 
 **`rotation`**: the `tkhd` matrix of each source track equals its copy's.
 
@@ -170,11 +172,12 @@ real size there; a box in one file only is unequal. The boxes the writer rebuild
 
 | Level | Skipped |
 |---|---|
-| top | `ftyp`, `mdat`, `moof`, `sidx`, `free`, `skip`, `wide`, `mfra`, `styp`, `ssix` |
-| `moov` | `mvhd`, `mvex`, `free`, `skip`, `wide` |
+| every level | the padding boxes `free`, `skip`, `wide`, which hold nothing (ISO/IEC 14496-12 8.1.2; `wide` is QuickTime's) |
+| top | `ftyp`, `mdat`, `moof`, `sidx`, `mfra`, `styp`, `ssix` |
+| `moov` | `mvhd`, `mvex` |
 | `trak` | `tkhd`, `edts`, `tapt` |
 | `mdia` | `mdhd` |
-| `minf` | `dinf`; `vmhd` and `stbl` of the video track; `smhd` of every other track |
+| `minf` | `dinf`; `vmhd` and `stbl` of the video track; `smhd` of every other track (its balance is `headers` bit 7) |
 | `stbl` | `stts`, `ctts`, `cslg`, `stsc`, `stsz`, `stz2`, `stco`, `co64`, `stss`, `sbgp` and the tables of source check 5 |
 
 Some boxes are removed because they would be invalid in the copy. They are skipped in the source
