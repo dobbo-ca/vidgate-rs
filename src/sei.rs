@@ -46,7 +46,7 @@ pub(crate) struct Message {
 }
 
 /// The bytes a list of messages holds.
-fn cost(list: &[Message]) -> usize {
+fn cost(list: &Vec<Message>) -> usize {
     let slots = list.capacity().saturating_mul(size_of::<Message>());
     list.iter()
         .fold(slots, |a, m| a.saturating_add(m.payload.capacity()))
@@ -484,7 +484,7 @@ impl Scan {
             };
             let held = used
                 .saturating_add(self.held())
-                .saturating_add(pic.as_deref().map_or(0, cost));
+                .saturating_add(pic.as_ref().map_or(0, cost));
             let room = cap.saturating_sub(held);
             match kind {
                 0..=9 | 16..=21 => {
