@@ -88,7 +88,7 @@ FROM rust:1.99.1-bookworm AS fixture-recipe
 RUN mkdir /recipe \
     && for f in make.sh SHA256SUMS; do \
          curl -fsSL -o "/recipe/$f" \
-           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/800437321efcddaebc2ebf30e18d65e8cebacfbc/tests/fixtures/$f"; \
+           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/1857cb0f3a5af8c6e52c9157570061f59f506ced/tests/fixtures/$f"; \
        done
 
 # The fixtures, made by that script with the tools of the fixture-tools stage and checked against
@@ -102,8 +102,8 @@ RUN sh /work/make.sh /fixtures
 # no Cargo dependency on vidcopy-rs.
 FROM rust:1.99.1-bookworm AS copies
 RUN git clone -q https://github.com/dobbo-ca/vidcopy-rs.git /vidcopy \
-    && git -C /vidcopy checkout -q 800437321efcddaebc2ebf30e18d65e8cebacfbc \
-    && test "$(git -C /vidcopy rev-parse HEAD)" = 800437321efcddaebc2ebf30e18d65e8cebacfbc
+    && git -C /vidcopy checkout -q 1857cb0f3a5af8c6e52c9157570061f59f506ced \
+    && test "$(git -C /vidcopy rev-parse HEAD)" = 1857cb0f3a5af8c6e52c9157570061f59f506ced
 WORKDIR /vidcopy
 RUN cargo fetch --locked
 COPY --from=fixtures /fixtures /fixtures
