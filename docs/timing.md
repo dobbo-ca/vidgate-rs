@@ -55,7 +55,7 @@ both run:
 
 `rate::plan` collects the frames into a list (it is the test API and returns the kept flags);
 `timing::check` keeps no per-sample list. It walks the samples of each source track that is not
-video and has an edit once (source check 4), and the source video samples twice (rate design
+video and has an edit of a length above 0 once (source check 4), and the source video samples twice (rate design
 section 1): pass 1 gives `p_end`, the class and the target; pass 2 streams the kept `pts`
 `q[0..K)` into a ring of at most 18 entries, side by side with the one walk of the copy's video
 samples in decode order. The copy's `cts` go through a second `Order` and are compared with `q`
@@ -155,7 +155,8 @@ timescale, inclusive). A source audio track with no copy track fails. The produc
 - The first audio time is the first sample in decode order (AAC has no composition offsets).
 - An empty edit with `media_time` is `Timing`, as rate design section 7.3 says; the record
   cannot tell it from the other `Timing` cases.
-- For tracks other than video and `soun`, only the media rate and the shape are checked here.
+- For tracks other than video and `soun`, only the source edits are checked here: media rate, shape and
+  length (source check 4); `tracks::check` compares the copy's (`samples` bit 8).
 - A source with equal `pts` under the opt-in keeps both frames; the copy's decode times cannot
   strictly increase, so `pts` bit 2 fails.
 - The gate does not require `S` to be the smallest shift: a larger `S` still presents every

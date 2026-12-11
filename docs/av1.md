@@ -97,7 +97,7 @@ walked:
 
 13. The first walk (rate design section 1), as for `timing::check`: a timescale of 0, a
     presentation time outside `i64` or a reorder deeper than 16 frames: `Unsupported(Timing)`;
-    an edit list `timing::check` refuses: `Unsupported(EditList)`.
+    an edit list shape that `timing::check` refuses: `Unsupported(EditList)`.
 14. The SEI scan of each sample, in decode order: a NAL unit length past the sample, a NAL unit
     shorter than its 2-byte header, `forbidden_zero_bit` set or `nuh_temporal_id_plus1` 0:
     `Malformed`; then the SEI rules and the SPS rule below.

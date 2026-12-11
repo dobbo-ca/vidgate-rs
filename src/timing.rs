@@ -1009,6 +1009,11 @@ mod tests {
         // The media ends a tick before the edit: an error before the copy is read.
         let short = Err(Error::Unsupported(Feature::EditList));
         assert_eq!(go(&src(27), &[0; 16], true), short);
+        let text = Timed {
+            handler: *b"text",
+            ..audio(48000, &[(27, 1024, R1)])
+        };
+        assert_eq!(go(&av_source(600, &text), &[0; 16], true), short);
         // After an empty edit of 26 (a shift of 1248) the copy's edit is 26 longer.
         let src = av_source(1000, &audio(48000, &[(26, -1, R1), (50, 0, R1)]));
         let copy = |sd| with_audio(1000, 100, &audio(48000, &[(sd, 0, R1)]), 1248);

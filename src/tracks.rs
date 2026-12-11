@@ -60,7 +60,7 @@ pub struct Tracks {
     pub samples: Check,
     /// The headers. Bits: 0 an `mvhd` field; 1 a `tkhd` field; 2 the video `tkhd` width or
     /// height; 3 an `mdhd` field; 4 an `mdhd` duration of a track that is not video; 5 a `tkhd`
-    /// duration; 6 the `mvhd` or `mehd` duration; 7 an `smhd` balance.
+    /// duration; 6 the `mvhd` or `mehd` duration.
     pub headers: Check,
     /// The `tkhd` matrix of every track: `[tracks compared, tracks failing]`.
     pub rotation: Check,
@@ -345,9 +345,6 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         {
             hd.fail(3, at);
         }
-        if is_audio(st) && balance(&mut sr, st)? != balance(&mut cr, ct)? {
-            hd.fail(7, at);
-        }
     }
     if let Some(c) = cv {
         let n = c.entries.first().and_then(|e| e.size);
@@ -501,9 +498,6 @@ fn source_checks<'m, S: Read + Seek, C>(
     for t in &src.tracks {
         boxes::timed(&mut r, &t.tkhd, 8)?;
         boxes::timed(&mut r, &t.mdhd, 4)?;
-        if is_audio(t) {
-            balance(&mut r, t)?;
-        }
         let stbl = t.other_boxes.get(..t.fragment_other_from);
         for (_, e) in stbl
             .unwrap_or_default()
@@ -617,16 +611,6 @@ fn sub(e: Extent, from: u64, len: u64) -> Extent {
         offset: e.offset.saturating_add(from),
         length: len.min(e.length - from),
     }
-}
-
-/// The `smhd` balance of the audio track `t` (ISO/IEC 14496-12 12.2.2), 0 without an `smhd`.
-fn balance<R: Read + Seek>(r: &mut R, t: &Track) -> Result<[u8; 2], Error> {
-    let Some((_, e)) = t.other_boxes.iter().find(|(k, _)| k.0 == *b"smhd") else {
-        return Ok([0; 2]);
-    };
-    // After the box header, the version and the flags.
-    let end = e.end().ok_or(Error::Malformed)?;
-    boxes::bytes(r, e.offset.saturating_add(12), end)
 }
 
 /// The flags, creation and modification times and the bytes before the duration are equal.
@@ -1514,11 +1498,7 @@ impl Level {
             Level::Moov => matches!(kind, b"mvhd" | b"mvex"),
             Level::Trak => matches!(kind, b"tkhd" | b"edts" | b"tapt"),
             Level::Mdia => kind == b"mdhd",
-            Level::Minf => {
-                kind == b"dinf"
-                    || (video && matches!(kind, b"vmhd" | b"stbl"))
-                    || (!video && kind == b"smhd")
-            }
+            Level::Minf => kind == b"dinf" || (video && matches!(kind, b"vmhd" | b"stbl")),
             Level::Stbl => {
                 TABLES.contains(&kind)
                     || matches!(
@@ -1652,13 +1632,18 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
                 self.level(inner, (n.children(), m.children()), p, v)?;
             } else {
                 self.compared = self.compared.saturating_add(1);
-                let same = same_box(
-                    &mut self.src,
-                    n.whole(),
-                    &mut self.copy,
-                    m.whole(),
-                    self.cancel,
-                )?;
+                let same = if lv == Level::Minf && !video && n.kind == *b"smhd" {
+                    let b = balance(&mut self.src, n)?;
+                    b.is_some() && b == balance(&mut self.copy, m)?
+                } else {
+                    same_box(
+                        &mut self.src,
+                        n.whole(),
+                        &mut self.copy,
+                        m.whole(),
+                        self.cancel,
+                    )?
+                };
                 if !same {
                     self.note(p)?;
                     if matches!(&n.kind, b"udta" | b"meta") {
@@ -1668,7 +1653,12 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
             }
         }
         for m in &b {
-            if !a.iter().any(|n| (n.kind, n.key) == (m.kind, m.key)) {
+            if a.iter().any(|n| (n.kind, n.key) == (m.kind, m.key)) {
+                continue;
+            }
+            // The writer gives every audio track an `smhd`; without one in the source it is 0.
+            let added = lv == Level::Minf && !video && m.kind == *b"smhd";
+            if !added || balance(&mut self.copy, m)? != Some([0; 2]) {
                 self.note(step(path, lv, m))?;
             }
         }
@@ -1857,6 +1847,16 @@ fn same_box<A: Read + Seek, B: Read + Seek>(
     Ok(a.length == b.length
         && size_field(ra, a)? == size_field(rb, b)?
         && boxes::same(ra, sub(a, 4, a.length), rb, sub(b, 4, b.length), cancel)?)
+}
+
+/// The balance of the `smhd` `n` (ISO/IEC 14496-12 12.2.2); `None` when its payload is not 8
+/// bytes.
+fn balance<R: Read + Seek>(r: &mut R, n: &Node) -> Result<Option<[u8; 2]>, Error> {
+    if n.end.checked_sub(n.body) != Some(8) {
+        return Ok(None);
+    }
+    // After the version and the flags.
+    boxes::bytes(r, n.body.saturating_add(4), n.end).map(Some)
 }
 
 /// The size field of the box `e`, 0 read as its length.
@@ -2541,6 +2541,14 @@ mod tests {
         assert_eq!(go(&text(&src), &text(&good)).unwrap().samples, ok(0, 0));
         let t = go(&text(&src), &text(&copy(&edited))).unwrap();
         assert_eq!(t.samples, fails(256, 2));
+        // Its edit keeps the source length of 10; 0 fails.
+        let source = text(&edited);
+        let mut c = text(&copy(&edited));
+        let p = find(&c, b"elst", 0);
+        c[p + 15] = 10;
+        assert_eq!(go(&source, &c).unwrap().samples, ok(0, 0));
+        c[p + 15] = 0;
+        assert_eq!(go(&source, &c).unwrap().samples, fails(256, 2));
     }
 
     /// `samples` bit 5 on a hand-built copy: an audio track of two `mp4a` entries whose three
@@ -2601,11 +2609,6 @@ mod tests {
         assert_eq!(patched(b"mdhd", 0, 25, |b| *b ^= 1), fails(8, 1));
         // The audio `mdhd` duration 3073: not the sum of the samples, and 64.02 ms is 65.
         assert_eq!(patched(b"mdhd", 1, 23, |b| *b = 1), fails(0b11_0000, 2));
-        // A source `smhd` balance of -0.5 that the copy does not have.
-        let mut x = audio_extra();
-        x.minf.push(fbx(b"smhd", 0, &[0xFF, 0x80, 0, 0]));
-        let left = src_of(&video(&kids()), &video_extra(), &audio(), &x);
-        assert_eq!(go(&left, &good).unwrap().headers, fails(128, 2));
         // `mehd` not the `mvhd` duration, and no `mehd`.
         assert_eq!(patched(b"mehd", 0, 11, |b| *b ^= 1), fails(64, 0));
         let c = renamed(&good, b"mehd", 0, b"free");
@@ -2830,7 +2833,7 @@ mod tests {
         let s = src_of(&video(&kids()), &x, &audio(), &audio_extra());
         assert_eq!(unequal(&s, &copy(&s)), one("moov/trak@1/tref#0"));
         // Boxes of the audio track that a copy does not carry: one in `stbl` that is not a sample
-        // table, and a video media header. An `smhd` is rebuilt, and padding is not compared.
+        // table, and a video media header. Padding is not compared.
         let with = |x: Extra| src_of(&video(&kids()), &video_extra(), &audio(), &x);
         let mut x = audio_extra();
         x.stbl.push(bx(b"abcd", &[]));
@@ -2841,11 +2844,37 @@ mod tests {
         let s = with(x);
         assert_eq!(unequal(&s, &good), one("moov/trak@2/mdia/minf/vmhd#0"));
         let mut x = audio_extra();
-        x.minf.push(fbx(b"smhd", 0, &[0; 4]));
         x.trak.push(bx(b"skip", &[0; 4]));
         x.minf.push(bx(b"wide", &[]));
         x.stbl.push(bx(b"free", &[]));
         assert_eq!(unequal(&with(x), &good), (ok(6, 0), Vec::new()));
+        // The `smhd`: the copy has one of balance 0, which a source without one gives too.
+        let smhd = |balance: &[u8]| {
+            let mut x = audio_extra();
+            x.minf.push(fbx(b"smhd", 0, balance));
+            with(x)
+        };
+        let half = smhd(&[0xFF, 0x80, 0, 0]);
+        let path = "moov/trak@2/mdia/minf/smhd#0";
+        let differs = (fails(7, 1), vec![path.to_string()]);
+        assert_eq!(unequal(&smhd(&[0; 4]), &good), (ok(7, 0), Vec::new()));
+        assert_eq!(unequal(&half, &good), differs);
+        assert_eq!(unequal(&smhd(&[0; 2]), &good), differs);
+        let mut c = good.clone();
+        let p = find(&c, b"smhd", 0);
+        c[p + 8..p + 10].copy_from_slice(&[0xFF, 0x80]);
+        assert_eq!(unequal(&half, &c), (ok(7, 0), Vec::new()));
+        assert_eq!(unequal(&src, &c), one(path));
+        // A header with a 64-bit size, and a second `smhd`.
+        let mut x = audio_extra();
+        let large = [&be(&[1])[..], b"smhd", &be(&[0, 24, 0, 0xFF80_0000])].concat();
+        x.minf.push(large);
+        assert_eq!(unequal(&with(x.clone()), &good), differs);
+        x.minf[0] = fbx(b"smhd", 0, &[0; 4]);
+        x.minf.push(fbx(b"smhd", 0, &[0; 4]));
+        let path = "moov/trak@2/mdia/minf/smhd#1";
+        let second = (fails(7, 1), vec![path.to_string()]);
+        assert_eq!(unequal(&with(x), &good), second);
         // A QuickTime `minf` data handler, an `iods` and a `pnot` are left out of a copy: in the
         // source they are not compared, in the copy each is unequal.
         let dhlr = fbx(b"hdlr", 0, &cat(&[&b"dhlr"[..], b"alis", &[0; 13]]));
