@@ -30,12 +30,12 @@ const COLOUR: Error = Error::Unsupported(Feature::Colour);
 /// The entries of the cursor ring ([`Ranks`]).
 const RING: usize = 18;
 
-/// The most each of the two sample walks may take, in bytes.
-const WALK_MAX: usize = 8 << 20;
+/// What each sample walk may take, in bytes: isobmff-rs's seven table windows of 4 KiB.
+const WALK: usize = 32 << 10;
 
 /// The memory parts at the default caps (`docs/reference.md`, Split): source decode, scale, copy
 /// decode, SSIMULACRA2, walks and buffers.
-const PARTS: [usize; 5] = [352, 32, 160, 160, 96];
+const PARTS: [usize; 5] = [352, 32, 160, 200, 96];
 
 /// The parts with the full-resolution opt-in (`short_side_cap: None`).
 const PARTS_FULL: [usize; 5] = [352, 8, 512, 640, 192];
@@ -106,9 +106,9 @@ pub(crate) struct Frame<'a> {
 ///
 /// Memory: hevc-rs and yuvscale-rs get their parts as their own `max_alloc`. The movie, the
 /// `hvcC` and the SEI scan, `later`, the scaled reference, the uncropped pulled picture (from
-/// the coded size of the `hvcC`), the reorder heap, the cursor ring and the held hashes are
-/// charged to the walks part before the first push; then each sample walk gets a quarter of the
-/// rest, at most `WALK_MAX`, and the sample buffer and the SEI scan share what is left. The
+/// the coded size of the `hvcC`), the two sample walks, the reorder heap, the cursor ring and the
+/// held hashes are charged to the walks part before the first push; the sample buffer and the SEI
+/// scan share what is left. A pulled picture is freed before `sink` gets its scaled frame. The
 /// cancel flag is read before each sample and before the flush, and by every library call that
 /// takes one.
 ///
@@ -189,9 +189,8 @@ pub(crate) fn source<R: Read + Seek>(
     let mut dec = Decoder::with_hvcc(&hvcc, &opts, &hl).map_err(hevc_err)?;
 
     // The two sample walks side by side, then the sample buffer and the SEI scan.
-    let share = (budget / 4).min(WALK_MAX);
-    let room = budget.saturating_sub(share.saturating_mul(2));
-    let iso = boxes::iso_limits(share);
+    let room = budget;
+    let iso = boxes::iso_limits(WALK);
     let cell = RefCell::new(r);
     let keep = Keep::new(i128::from(video.timescale), target, params.full_frame_rate);
     let times = video.samples(Shared(&cell), &iso, cancel).map(pts);
@@ -263,12 +262,13 @@ fn usize_of(v: u32) -> Result<usize, Error> {
 
 /// Charges to `budget` (the walks part) the buffers allocated before the first push, besides
 /// the reorder heap: `later` bytes for the later stages, the scaled reference of `scaled` bytes,
-/// the uncropped pulled picture of `pulled` bytes, the cursor ring and the held hashes. Too
-/// little is `LimitExceeded`.
+/// the uncropped pulled picture of `pulled` bytes, the two sample walks, the cursor ring and the
+/// held hashes. Too little is `LimitExceeded`.
 fn fixed(budget: &mut usize, scaled: usize, pulled: usize, later: usize) -> Result<(), Error> {
     rate::charge::<u8>(later, budget)?;
     rate::charge::<u8>(scaled, budget)?;
     rate::charge::<u8>(pulled, budget)?;
+    rate::charge::<[u8; WALK]>(2, budget)?;
     rate::charge::<(u64, bool)>(RING, budget)?;
     rate::charge::<(u64, Hashes)>(sei::HELD, budget)
 }
@@ -320,35 +320,36 @@ impl<I: Iterator<Item = Result<i128, Error>>> Walk<I> {
         sink: &mut impl FnMut(Frame<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         while let Some((tag, pic)) = dec.pull() {
-            self.picture(tag, &pic, room, cancel, sink)?;
+            self.picture(tag, pic, room, cancel, sink)?;
         }
         Ok(())
     }
 
     /// The next picture: paired with its rank, checked against its hash, and if kept, scaled and
-    /// given to `sink`.
+    /// given to `sink` after the picture itself is freed.
     fn picture(
         &mut self,
         tag: u64,
-        pic: &::hevc::Picture,
+        pic: ::hevc::Picture,
         room: usize,
         cancel: &AtomicBool,
         sink: &mut impl FnMut(Frame<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let kept = self.ranks.pair(tag)?;
         self.pulled = self.pulled.saturating_add(1);
-        if picture_bytes(pic)? > room {
+        if picture_bytes(&pic)? > room {
             return Err(Error::LimitExceeded);
         }
         if let Some(at) = self.held.iter().position(|&(t, _)| t == tag) {
             let (_, h) = self.held.swap_remove(at);
             self.checked = self.checked.saturating_add(1);
-            if !picture_hash(pic, &h, cancel)? && self.mismatch.is_none() {
+            if !picture_hash(&pic, &h, cancel)? && self.mismatch.is_none() {
                 self.mismatch = Some(tag);
             }
         }
         if kept {
-            let frame = self.scale.frame(pic, self.kept, cancel)?;
+            let frame = self.scale.frame(&pic, self.kept, cancel)?;
+            drop(pic);
             sink(frame)?;
             self.kept = self.kept.saturating_add(1);
         }
@@ -665,18 +666,19 @@ fn scale_err(e: yuvscale::Error) -> Error {
 mod tests {
     use super::*;
     use crate::md5::Md5;
+    use crate::ssimulacra2::alloc_bytes;
 
     static GO: AtomicBool = AtomicBool::new(false);
 
     #[test]
     fn split_parts() {
         let parts = |s: Split| [s.source, s.scale, s.copy, s.score, s.walks];
-        assert_eq!(parts(Split::new(800, false).unwrap()), PARTS);
+        assert_eq!(parts(Split::new(840, false).unwrap()), PARTS);
         assert_eq!(parts(Split::new(1704, true).unwrap()), PARTS_FULL);
         for full in [false, true] {
             let want = if full { PARTS_FULL } else { PARTS };
             let total: u128 = want.iter().map(|&p| p as u128).sum();
-            for base in [0, 1, 799, 801, 1703, 64 << 20, 1 << 30, usize::MAX] {
+            for base in [0, 1, 839, 841, 1703, 64 << 20, 1 << 30, usize::MAX] {
                 let got = parts(Split::new(base, full).unwrap());
                 let exact = want.map(|p| (base as u128 * p as u128 / total) as usize);
                 assert_eq!(got, exact, "{base} {full}");
@@ -774,7 +776,8 @@ mod tests {
         let pulled = 4000;
         let ring = RING * size_of::<(u64, bool)>();
         let held = sei::HELD * size_of::<(u64, Hashes)>();
-        let need = scaled + pulled + 100 + ring + held;
+        let walks = 2 * WALK;
+        let need = scaled + pulled + 100 + ring + held + walks;
         let mut budget = need;
         assert_eq!(fixed(&mut budget, scaled, pulled, 100), Ok(()));
         assert_eq!(budget, 0);
@@ -788,31 +791,91 @@ mod tests {
     /// The CPB of H.265 Level 5.1, High tier (Table A.6, with the CpbNalFactor of Main 10).
     const CPB: usize = 160_000 * 1100 / 8;
 
-    /// The buffers before the first push for a 4K 10-bit source at the memory of the budget table,
-    /// in bytes, and what they leave the sample buffer and the SEI scan after the two walks. It is
-    /// enough for a coded picture of the whole Level 5.1 High tier CPB.
+    /// The buffers before the first push for a 10-bit source at the memory of the budget table, in
+    /// bytes, and the whole MiB they leave the sample buffer, the SEI scan and the sample tables.
+    /// It is enough for a coded picture of the whole Level 5.1 High tier CPB and 7 MiB more.
+    /// 2696x1080 is the widest copy the SSIMULACRA2 part holds; 4712x1888 is a source of that
+    /// shape close to the most samples of Level 5.1.
     #[test]
-    fn four_k_fits_the_budget_table() {
-        for (full, coded, size, mib, walks, need, least) in [
-            (false, (3840, 2160), (1920, 1080), 800, 96, 56_067_200, 26),
-            (false, (4096, 2160), (2048, 1080), 800, 96, 59_799_680, 22),
-            (true, (3840, 2160), (3840, 2160), 1704, 192, 149_379_200, 33),
-            (true, (4096, 2160), (4096, 2160), 1704, 192, 159_332_480, 24),
+    fn level_5_1_fits_the_budget_table() {
+        for (full, coded, size, total, need, least) in [
+            (false, (3840, 2160), (1920, 1080), 840, 56_067_200, 42),
+            (false, (4096, 2160), (2048, 1080), 840, 59_799_680, 38),
+            (false, (3840, 1600), (2592, 1080), 840, 60_502_400, 38),
+            (false, (1600, 3840), (1080, 2592), 840, 60_502_400, 38),
+            (false, (4712, 1888), (2696, 1080), 840, 70_443_968, 28),
+            (true, (3840, 2160), (3840, 2160), 1704, 149_379_200, 49),
+            (true, (4096, 2160), (4096, 2160), 1704, 159_332_480, 39),
+            (true, (8192, 1088), (8192, 1088), 1704, 160_512_128, 38),
         ] {
-            let mut budget = Split::new(mib << 20, full).unwrap().walks;
-            assert_eq!(budget, walks << 20);
+            let split = Split::new(total << 20, full).unwrap();
+            let walks = if full { 192 } else { 96 };
+            assert_eq!(split.walks, walks << 20);
+            let mut budget = split.walks;
             // Two RGB16 frames of `6 * W * H` bytes and the 80 000-byte histogram.
             let later = 12 * size.0 * size.1 + 80_000;
             let scaled = Scaled::bytes(size, 10).unwrap();
             let pulled = Scaled::bytes(coded, 10).unwrap();
             assert_eq!(later + scaled + pulled, need, "{coded:?}");
+            // The copy's decoded frame takes the room of the pulled picture.
+            assert!(scaled <= pulled, "{coded:?}");
             fixed(&mut budget, scaled, pulled, later).unwrap();
             Order::new(&mut budget).unwrap();
-            let share = (budget / 4).min(WALK_MAX);
-            let room = budget - 2 * share;
-            assert_eq!(room >> 20, least, "{coded:?}");
-            assert!(room >= CPB, "{coded:?}");
+            assert_eq!(budget >> 20, least, "{coded:?}");
+            assert!(budget >= CPB + (7 << 20), "{coded:?}");
         }
+    }
+
+    /// The SSIMULACRA2 part holds the copy of a 3840x1600 source, landscape and portrait; the
+    /// widest copy of 1080 lines it holds is 2696 (H.265 and the scale rule give even sides).
+    #[test]
+    fn wide_copies_fit_the_score_part() {
+        let part = PARTS[3] << 20;
+        for (size, bytes) in [
+            ((2592, 1080), 201_616_128),
+            ((1080, 2592), 201_579_840),
+            ((2696, 1080), 209_705_664),
+            ((1080, 2696), 209_666_880),
+        ] {
+            assert_eq!(alloc_bytes(size.0, size.1), Some(bytes), "{size:?}");
+            assert!(bytes <= part, "{size:?}");
+        }
+        assert!(alloc_bytes(2698, 1080).unwrap() > part);
+        assert!(alloc_bytes(1080, 2698).unwrap() > part);
+        // Full resolution: a picture of the most samples of Level 5.1.
+        assert!(alloc_bytes(8192, 1088).unwrap() <= PARTS_FULL[3] << 20);
+    }
+
+    /// The scale part holds the largest buffers of a Level 5.1 source: at the default caps a long
+    /// source scaled by a few lines, at full resolution a chroma siting change of both axes.
+    #[test]
+    fn long_sources_fit_the_scale_part() {
+        let new = |src, dst, chroma, mib: usize| {
+            let spec = Spec {
+                src,
+                dst,
+                depth: 10,
+                filter: Filter::Lanczos3,
+                chroma,
+                dst_chroma: ChromaLoc::Left,
+            };
+            let limits = yuvscale::Limits {
+                max_alloc: mib << 20,
+                ..yuvscale::Limits::default()
+            };
+            Scaler::new(&spec, &limits, &GO)
+                .map(drop)
+                .map_err(scale_err)
+        };
+        let (long, copy) = ((8440, 1056), (8424, 1054));
+        assert_eq!(new(long, copy, ChromaLoc::Left, PARTS[1]), Ok(()));
+        assert_eq!(
+            new(long, copy, ChromaLoc::Left, 17),
+            Err(Error::LimitExceeded)
+        );
+        let top = ChromaLoc::from_h273(3).unwrap();
+        assert_eq!(new(long, long, top, PARTS_FULL[1]), Ok(()));
+        assert_eq!(new(long, long, top, 4), Err(Error::LimitExceeded));
     }
 
     /// The most bytes hevc-rs charges for pictures of `w` x `h` coded samples: `d` is
@@ -846,6 +909,17 @@ mod tests {
             assert_eq!(decoder_need(size, (6, 5), [2, 2]), need, "{size:?}");
             assert!(need + CPB + (1 << 20) <= part, "{size:?}");
             assert!(decoder_need(size, (16, 15), [2, 2]) > 2 * part, "{size:?}");
+        }
+        // Smaller pictures may keep more of them: 8, 12 and 16 (A.4.2); the largest of each.
+        for (size, d) in [
+            ((1464, 6088), 6),
+            ((8192, 1088), 6),
+            ((1320, 5064), 8),
+            ((552, 8072), 12),
+            ((264, 8440), 16),
+        ] {
+            let need = decoder_need(size, (d, d - 1), [2, 2]);
+            assert!(need + CPB + (1 << 20) <= part, "{size:?}");
         }
     }
 

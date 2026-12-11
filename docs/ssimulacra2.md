@@ -140,7 +140,7 @@ The total is **`72·W·H + 24·W` bytes**, plus a 1 KiB table inside the struct:
 | 1280x720 | 66,385,920 (63.3 MiB) |
 | 1920x1080 | 149,345,280 (142.4 MiB) |
 
-1920x1080 fits the 160 MiB row of the gate, and a unit test asserts it. libjxl's own peak is
+1920x1080 fits 160 MiB, and a unit test asserts it; the gate gives the scorer 200 MiB. libjxl's own peak is
 about 124 bytes per pixel.
 
 ## Tolerance

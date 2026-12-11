@@ -222,24 +222,52 @@ the worst-frame crops (sign-off item S2):
   `Limits::new(max_alloc)` sets 1. Above 1, yuvscale-rs runs its bands on its process-wide pool,
   at most `max_threads - 1` of its workers per call.
 - **Split.** The base is `max_alloc` less what the record already holds (the `unequal` paths, as
-  `check_av1` does for its other steps). It is split by the gate rows of the plan's budget
-  table, in parts: source decode 352, scale 32, copy decode 160, SSIMULACRA2 160, walks and
-  buffers 96 (800 parts) at the default caps; with the full-resolution opt-in
-  (`short_side_cap: None`) the plan's other column with changes, source decode 352, scale 8,
-  copy decode 512, SSIMULACRA2 640, walks and buffers 192 (1704 parts; 128 left no room for the
-  two RGB16 frames and the pulled picture of a 4K 10-bit source). The plan gives the
-  scale 0 there ("no scale"), but the scaler still resamples chroma when `scale::siting`
-  changes the siting (types 1, 3, 4, 5), and needs its taps and one intermediate plane (about
-  4 MB at 4K). Each library gets its share as its own `max_alloc`; a library's alloc error is
-  `LimitExceeded`. `Split::new` gives each part as `base * part / total`, rounded down, with
-  checked arithmetic.
-- **What the caller gives.** One part is 1 MiB at 4K 10-bit: `max_alloc` 800 MiB at the default
-  caps and 1704 MiB at full resolution, 4096x2160 included (own buffers of 59 799 680 and
-  159 332 480 bytes there, a unit test). What is left of the walks-and-buffers part holds a sample
-  of the whole Level 5.1 High tier CPB, 22 MB: the sample is read into the crate's own buffer before
-  the push, so 64 parts at the default caps were too few. The limit of the process must be above
-  that. Less memory is `LimitExceeded`, which is an `Err` and gives no record, never a check that
-  passes.
+  `check_av1` does for its other steps). It is split in the parts of the table below, 840 at the
+  default caps and 1704 with the full-resolution opt-in (`short_side_cap: None`). Each library gets
+  its share as its own `max_alloc`; a library's alloc error is `LimitExceeded`. `Split::new` gives
+  each part as `base * part / total`, rounded down, with checked arithmetic.
+- **The parts.** The goal is every source within Level 5.1, High tier, whose copy the SSIMULACRA2
+  part holds. The bytes are the most each part needs, read from the sources at the pinned commits
+  and searched over the picture sizes of that level (at most 8 912 896 luma samples, no side above
+  8444); unit tests pin the ones marked `*`. One part is 1 MiB.
+
+  | Part | Default | Worst source or copy | Bytes | Full | Worst source or copy | Bytes |
+  |---|---|---|---|---|---|---|
+  | Source decode `*` | 352 | 1256x7096, 10 bit, 12 pictures, CTB 32, an access unit of the whole CPB | 359 727 826 | 352 | the same | 359 727 826 |
+  | Scale `*` | 32 | 8440x1056 to 8424x1054, 8 or 10 bit | 18 132 792 | 8 | 8440x1056 unchanged, siting type 3 or 5 to 0 | 4 551 328 |
+  | Copy decode, intra | 160 | 7538x386, 10 bit, 8 pictures kept, 4 threads | 138 271 388 | 512 | 7680x1154, the same | 353 928 864 |
+  | Copy decode, inter (forecast) | 160 | 386x7544, 10 bit, 8 references, 4 threads | 150 236 779 | 512 | 1170x7576, the same | 390 148 189 |
+  | SSIMULACRA2 `*` | 200 | copy 2696x1080 | 209 705 664 | 640 | 8192x1088 | 641 925 120 |
+  | Walks and buffers `*` | 96 | 4712x1888 to 2696x1080, 10 bit | 92 513 056 | 192 | 8192x1088, 10 bit | 182 581 216 |
+
+  - *Source decode*: the derivation is below. Level 5.2, High tier, allows an access unit of
+    33 000 000 bytes; that one can need 370 727 826 bytes and is then `LimitExceeded`.
+  - *Scale*: the tap tables and one intermediate plane, allocated once; it does not depend on
+    `max_threads`. A small cap needs less, because the plane shrinks faster than the taps grow. At
+    an unchanged size only a siting change needs memory: types 3 and 5 need the plane, types 1 and 4
+    only taps, types 0 and 2 nothing.
+  - *Copy decode*: a copy of shown key frames needs at most 45 472 412 bytes; the figure is for
+    intra-only frames with all eight slots full. av1-rs pads the planes to blocks of 128, so a long
+    and thin copy needs more than a 2696x1080 one. The inter figures are a forecast from av1-rs's
+    design, since it decodes no inter frames yet.
+  - *SSIMULACRA2*: `72 * W * H + 24 * W` bytes, so at 1080 lines the widest copy that fits is
+    2696x1080 (1080x2696 in portrait), about 2.5:1; a 21:9 source fits (2592x1080, 201 616 128
+    bytes). A wider copy, for example 3840x1080, is `LimitExceeded`.
+  - *Walks and buffers*: the buffers listed below and a source sample of the whole CPB,
+    22 000 000 bytes. The worst case leaves 8 150 240 bytes at the default caps and 18 745 376 at
+    full resolution for the SEI scan and the sample tables of both files.
+  - The temporal check has no buffer of its own: it reads the luma of the scaled reference and of
+    the copy's frame.
+  - *Sample tables*: a plain file keeps only table offsets, so its length costs nothing. A
+    fragmented file keeps 64 bytes for each `trun` and 24 for each box isobmff-rs does not parse,
+    in lists that double: at most 224 bytes for a fragment with one video `trun`, 352 with an audio
+    one. Three hours of 2 s fragments with audio are at most 1.9 MB.
+
+  The memory is not the only limit: a copy of more than 2 359 296 luma samples (2184x1080) is above
+  AV1 level 4.1, so it fails the `level` check today (`docs/level.md`).
+- **What the caller gives.** `max_alloc` 840 MiB at the default caps and 1704 MiB at full
+  resolution. The limit of the process must be above that. Less memory is `LimitExceeded`, which is
+  an `Err` and gives no record, never a check that passes.
 - **The source decode part.** hevc-rs keeps two sets of planes: the references, and the output
   copies that wait for their turn. With `D = sps_max_dec_pic_buffering_minus1 + 1` and
   `R = sps_max_num_reorder_pics` it holds at most `D - 1` references, `R` waiting copies, the
@@ -262,6 +290,15 @@ the worst-frame crops (sign-off item S2):
   deepest is BUMPING_A with `D` 6 and `R` 4, 11 pictures. None with references has `R = D - 1`, so
   the case of `2 * D` pictures rests on the derivation alone.
 
+  In smaller pictures `D` can be larger (8, 12 and 16 at three quarters, half and a quarter of the
+  most samples), but `D` = 6 at the full size stays the largest case. The 16x16 CTB of the formula
+  is the most expensive; Level 5 and above allows only 32 and 64, which gives the figure in the
+  table of the parts.
+
+  The pulled picture is charged from the coded size in the `hvcC`. A later SPS with a larger coded
+  size and the same cropped size is legal, but its pictures are larger than that charge, so the
+  source is `LimitExceeded`, whatever `max_alloc` is.
+
   At Level 6 and above MaxDpbSize is 16 for a 4K picture. A stream that uses all of it needs 32
   pictures, 780 to 840 MiB, and is `LimitExceeded`: the budget does not cover it.
 - **The crate's own buffers**, charged to the walks-and-buffers part: the uncropped pulled source
@@ -269,11 +306,15 @@ the worst-frame crops (sign-off item S2):
   `hvcC`), the sample buffer for `push` (grown to the largest sample so far and charged as it
   grows, as `av1::check` reads samples), the scaled reference, two RGB16 frames of `6 * W * H`
   bytes each, the histogram of 80 000 bytes, the SEI scan with the held 132 payloads, the cursor
-  ring, and the two sample walks (decode and timestamps). The SSIMULACRA2 scorer (`72 * W * H +
-  24 * W` bytes) is charged to its own part. At most one decoded source picture is held. Nothing
-  grows with the video length. After the buffers allocated up front, each of the two sample walks
-  gets a quarter of what is left, at most 8 MiB, as its isobmff-rs `max_alloc`; the sample
-  buffer and the SEI scan share the rest.
+  ring, and the two sample walks (decode and timestamps), 32 KiB each (isobmff-rs's seven windows
+  of 4 KiB). The SSIMULACRA2 scorer is charged to its own part. At most one decoded source picture
+  is held, and it is freed before the scaled frame goes on. Only the sample tables of a fragmented
+  file grow with the video length. What is left after the buffers allocated up front is for the
+  sample buffer and the SEI scan.
+- **The copy side** (step 4) adds a third sample walk and no large buffer: the decoded copy frame,
+  which av1-rs stops charging when it returns it, takes the room of the freed source picture (a
+  copy is never larger than its coded source), and the copy's samples go through the sample buffer
+  of the source, which is free after the `push`.
 - **Before any decode** the crate allocates the scorer, the RGB16 frames, the pulled picture and
   the scaled reference; a `max_alloc` too small for them is `LimitExceeded` before the first
   `push`. The libraries and the sample buffer check their shares as they go.
