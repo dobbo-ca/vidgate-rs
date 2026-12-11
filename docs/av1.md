@@ -68,9 +68,10 @@ error in a late sample is always an `Err`.
    `Unsupported(Colour)`. An ICC `colr`, or none, passes.
 9. An entry size other than the SPS's cropped size: `Unsupported(SampleEntryBox)`.
 10. `scale::size` refuses the size or the cap: `Unsupported(Size)`.
-11. The `hvcC` arrays: a record that does not parse, or a NAL unit length size of 3:
-    `Malformed`; each SPS NAL unit is checked as an in-band SPS (below); the messages of each
-    prefix SEI NAL unit wait for the first picture, as below.
+11. The `hvcC` arrays: a record that does not parse, a NAL unit length size of 3, or an SPS or
+    PPS whose id does not parse: `Malformed`; its SPS and PPS NAL units are kept for the
+    pictures that use them (below); the messages of each prefix SEI NAL unit wait for the first
+    picture, as below.
 
 All of them run before the copy is read. The expected `chroma_sample_position` is 2 for a chroma
 sample location type of 2 and 1 otherwise (`scale::siting`). Then, as the source is walked:
@@ -80,13 +81,16 @@ sample location type of 2 and 1 otherwise (`scale::siting`). Then, as the source
     an edit list `timing::check` refuses: `Unsupported(EditList)`.
 13. The SEI scan of each sample, in decode order: a NAL unit length past the sample, a NAL unit
     shorter than its 2-byte header, `forbidden_zero_bit` set or `nuh_temporal_id_plus1` 0:
-    `Malformed`; then the SEI rules and the in-band SPS rule below.
+    `Malformed`; then the SEI rules and the SPS rule below.
 
-**In-band SPS** (as vidcopy-rs checks each picture's SPS): every SPS NAL unit of layer 0, in the
-`hvcC` or in a sample, is probed with hevc-rs and checked against the first SPS of the `hvcC`.
-A probe error maps as in step 4; not 4:2:0 at 8 or 10 bits with equal luma and chroma depths,
-or another depth: `Unsupported(ChromaOrDepth)`; another cropped size: `Unsupported(Size)`; no
-VUI, or other primaries, transfer, matrix, `video_full_range_flag` or
+**SPS of each picture** (as vidcopy-rs checks each picture's SPS): the scan keeps the last SPS
+of each `sps_seq_parameter_set_id` and the SPS id of each PPS, from the `hvcC` and the samples.
+The first slice segment of each picture names its PPS, and so its SPS; an id that does not
+parse, or a PPS or SPS not yet seen: `Malformed`. That SPS is probed with hevc-rs and checked
+against the first SPS of the `hvcC` the first time a picture uses it. An SPS no picture uses is
+not checked. A probe error maps as in step 4; not 4:2:0 at 8 or 10 bits with equal luma and
+chroma depths, or another depth: `Unsupported(ChromaOrDepth)`; another cropped size:
+`Unsupported(Size)`; no VUI, or other primaries, transfer, matrix, `video_full_range_flag` or
 `chroma_sample_loc_type_top_field`: `Unsupported(Colour)`.
 
 ## Rules
@@ -198,13 +202,16 @@ as av1-rs writes them.
 ## SEI rules
 
 The scan groups the SEI messages of layer 0 by picture as hevc-rs's decoder does. A picture
-starts at a VCL NAL unit with `first_slice_segment_in_pic_flag`, and ends with its sample.
-A prefix SEI (type 39) waits for the next picture; one between two slice segments of a picture
-joins it. A suffix SEI (type 40) belongs to the sample's picture; one with no picture is left
-out. The prefix SEI arrays of the `hvcC` wait for the first picture; its suffix SEI arrays are
-left out. A sample without a picture has no messages. The emulation prevention bytes are
-removed, and the messages are walked up to the last byte other than 0; a message that does not
-fit ends the walk, and the messages before it stay.
+starts at a VCL NAL unit (types 0 to 9 and 16 to 21; the reserved VCL types are skipped) with
+`first_slice_segment_in_pic_flag`, and ends with its sample or at an end of sequence or end of
+bitstream NAL unit (36, 37). A prefix SEI (type 39) waits for the next picture; one between two
+slice segments of a picture joins it. A suffix SEI (type 40) belongs to the sample's picture;
+one with no picture is left out. The prefix SEI arrays of the `hvcC` wait for the first
+picture; its suffix SEI arrays are left out. A sample without a picture has no messages. The
+emulation prevention bytes are removed, and the messages are walked up to the last byte other
+than 0; a message that does not fit ends the walk, and the messages before it stay. As in
+hevc-rs, a message that would take a picture's messages (or the waiting ones) past 1 MiB, its
+payload plus the size of hevc-rs's `SeiMessage` each, is left out.
 
 Each picture, in presentation order and dropped pictures too, updates the persisting state:
 
@@ -262,8 +269,12 @@ every copy sample and at every source NAL unit.
 - The SEI scan follows vidcopy-rs and hevc-rs where they differ from a stricter reading: a
   malformed `sei_message()` ends its NAL unit's walk without an error, and an `hvcC` suffix
   SEI is left out.
-- The in-band SPS rule checks every SPS NAL unit, not only those a picture uses: an unused SPS
-  of another size fails too.
+- The SPS of a picture is checked in decode order as the sample is scanned, and its SEI
+  messages in presentation order, so for a source with several errors the one returned can
+  differ from vidcopy-rs's, which checks the format, size, colour and SEI of each picture in
+  output order.
+- RASL pictures hevc-rs skips after a CRA or BLA that starts the stream, and pictures whose
+  `pic_output_flag` is 0, still take the waiting prefix SEI and are checked for their SPS.
 - The SEI messages are read in decode order and held for the 17 samples of the reorder heap,
   so each sample is read once; a sample's messages are freed when its frame leaves the heap.
 - The NAL unit types 62 and 63 (Dolby Vision) are left to `tracks::check`.
@@ -302,16 +313,18 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
   dropped picture goes on the kept frames after it and a dropped picture's 5 is lost (with the
   opt-in, all six frames are kept, and the copy fails bits 0 and 2); an MDCV order that
   follows presentation, not decode, order; prefix and suffix SEI grouped by picture, a layer 1
-  SEI skipped.
+  SEI skipped, a suffix SEI after an end of sequence left out.
 - The source SEI errors: a Dolby Vision T.35; another T.35, types 45 and 256; an MDCV of 23 or
   25 bytes and a CLL of 3 or 5; an error on a dropped picture; a NAL unit length past the
-  sample and a set `forbidden_zero_bit`; an in-band SPS of another size, depth or colour; an
-  equal second `hvcC` SPS passes.
+  sample and a set `forbidden_zero_bit`; an SPS a picture uses of another size, depth or
+  colour; an SPS replaced before the next slice, or after the last slice, passes; a slice of a
+  PPS never sent (`Malformed`); an equal second `hvcC` SPS passes.
 - In `src/sei.rs`: the MDCV of BT.2020 (x265 `master-display`) and Display P3 against
   vidcopy-rs's values, a chromaticity of 50000 and a minimum luminance of 262,144 cd/m2
   (`Unsupported(Sei)`), and 23 and 25 bytes (`Malformed`); CLL of 3 and 5 bytes (`Malformed`);
   types 4 (Dolby Vision), 45 and 256; the order of the list, the persisting slots and the
-  update count; emulation prevention and the SEI walk's end; the NAL unit header rules.
+  update count; emulation prevention and the SEI walk's end; the NAL unit header rules; the
+  bytes the messages take and the 1 MiB drop; the SPS, PPS and slice parameter set ids.
 - `budget_and_cancel` runs both on the plain source and on an SEI source.
 
 Every check bit and the test that covers it (`src/av1.rs` unless named):

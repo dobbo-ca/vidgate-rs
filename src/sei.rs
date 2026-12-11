@@ -31,6 +31,7 @@ const TYPE_PRIVATE: u8 = 6;
 
 /// NAL unit types (H.265 Table 7-1).
 const SPS_NUT: u8 = 33;
+const PPS_NUT: u8 = 34;
 const PREFIX_SEI: u8 = 39;
 const SUFFIX_SEI: u8 = 40;
 
@@ -46,10 +47,126 @@ pub(crate) struct Message {
 
 /// The bytes a list of messages holds.
 fn cost(list: &[Message]) -> usize {
-    list.iter().fold(0, |a, m| {
-        a.saturating_add(size_of::<Message>())
-            .saturating_add(m.payload.len())
-    })
+    let slots = list.capacity().saturating_mul(size_of::<Message>());
+    list.iter()
+        .fold(slots, |a, m| a.saturating_add(m.payload.capacity()))
+}
+
+/// hevc-rs's default `Limits::max_metadata`: the SEI bytes it keeps for a picture, each message
+/// its payload plus `size_of::<SeiMessage>()`; a message past it is dropped.
+const MAX_METADATA: usize = 1 << 20;
+
+/// The bytes of `max_metadata` the message of `payload` takes.
+fn meta(payload: &[u8]) -> usize {
+    payload
+        .len()
+        .saturating_add(size_of::<::hevc::SeiMessage>())
+}
+
+/// The bytes of `max_metadata` a list of messages takes.
+fn meta_of(list: &[Message]) -> usize {
+    list.iter()
+        .fold(0, |a, m| a.saturating_add(meta(&m.payload)))
+}
+
+/// `from` moved to the end of `into`, as hevc-rs appends a prefix SEI that comes between two
+/// slice segments: a message that would take `into` past [`MAX_METADATA`] is dropped.
+fn append(into: &mut Vec<Message>, from: &mut Vec<Message>) -> Result<(), Error> {
+    let mut used = meta_of(into);
+    into.try_reserve_exact(from.len())
+        .map_err(|_| Error::LimitExceeded)?;
+    for m in std::mem::take(from) {
+        let c = used.saturating_add(meta(&m.payload));
+        if c <= MAX_METADATA {
+            used = c;
+            into.push(m);
+        }
+    }
+    Ok(())
+}
+
+/// The bits of an RBSP, most significant first.
+struct Bits<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = *self.b.get(self.pos / 8)?;
+        let v = (byte >> (7 - self.pos % 8)) & 1;
+        self.pos = self.pos.saturating_add(1);
+        Some(u32::from(v))
+    }
+
+    fn skip(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n);
+    }
+
+    /// `ue(v)` (H.265 9.2), `None` above `max`.
+    fn ue(&mut self, max: u32) -> Option<u32> {
+        let mut zeros = 0u32;
+        while self.bit()? == 0 {
+            zeros = zeros.saturating_add(1);
+            if zeros > 31 {
+                return None;
+            }
+        }
+        let mut v = 1u64;
+        for _ in 0..zeros {
+            v = (v << 1) | u64::from(self.bit()?);
+        }
+        u32::try_from(v.saturating_sub(1))
+            .ok()
+            .filter(|&x| x <= max)
+    }
+}
+
+/// The first bytes of a NAL unit payload with the emulation prevention bytes removed: enough
+/// for the ids of a PPS or slice segment header, or of an SPS up to `sps_seq_parameter_set_id`.
+fn head(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    unescape(payload.get(..160).unwrap_or(payload), &mut out);
+    out
+}
+
+/// `sps_seq_parameter_set_id` of an SPS RBSP (H.265 7.3.2.2.1, `profile_tier_level` 7.3.3).
+fn sps_id(rbsp: &[u8]) -> Option<usize> {
+    let mut r = Bits { b: rbsp, pos: 0 };
+    r.skip(4);
+    let sub = (0..3).try_fold(0usize, |a, _| Some((a << 1) | r.bit()? as usize))?;
+    // sps_temporal_id_nesting_flag, the general profile, tier and level.
+    r.skip(1 + 88 + 8);
+    let mut present = [(0u32, 0u32); 7];
+    for p in present.iter_mut().take(sub) {
+        *p = (r.bit()?, r.bit()?);
+    }
+    if sub > 0 {
+        r.skip(2 * (8 - sub));
+    }
+    for &(profile, level) in present.iter().take(sub) {
+        r.skip(88 * profile as usize + 8 * level as usize);
+    }
+    r.ue(15).map(|v| v as usize)
+}
+
+/// `pps_pic_parameter_set_id` and `pps_seq_parameter_set_id` of a PPS RBSP (H.265 7.3.2.3.1).
+fn pps_ids(rbsp: &[u8]) -> Option<(usize, u8)> {
+    let mut r = Bits { b: rbsp, pos: 0 };
+    let pps = r.ue(63)? as usize;
+    let sps = u8::try_from(r.ue(15)?).ok()?;
+    Some((pps, sps))
+}
+
+/// `slice_pic_parameter_set_id` of the slice segment header RBSP of a NAL unit of `kind`
+/// (H.265 7.3.6.1).
+fn slice_pps(rbsp: &[u8], kind: u8) -> Option<usize> {
+    let mut r = Bits { b: rbsp, pos: 0 };
+    r.skip(1);
+    if (16..=23).contains(&kind) {
+        r.skip(1);
+    }
+    r.ue(63).map(|v| v as usize)
 }
 
 /// The VUI fields every SPS must share with the first: the colour code points, the range and
@@ -169,23 +286,42 @@ fn walk(rbsp: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     .fuse()
 }
 
-/// The messages of the SEI NAL unit `nal`, appended to `into`; its payload copy may take `cap`
-/// bytes.
+/// The messages of `rbsp` that hevc-rs keeps after `used` bytes of [`MAX_METADATA`].
+fn kept(rbsp: &[u8], mut used: usize) -> impl Iterator<Item = (u32, &[u8])> {
+    walk(rbsp).filter(move |(_, p)| {
+        let c = used.saturating_add(meta(p));
+        let keep = c <= MAX_METADATA;
+        if keep {
+            used = c;
+        }
+        keep
+    })
+}
+
+/// The messages of the SEI NAL unit `nal`, appended to `into` as hevc-rs keeps them: a message
+/// that would take `into` past [`MAX_METADATA`] is dropped. Its RBSP copy and the messages it
+/// adds may take `cap` bytes.
 fn sei(nal: &[u8], into: &mut Vec<Message>, cap: usize) -> Result<(), Error> {
     let payload = nal.get(2..).unwrap_or_default();
-    if payload.len() > cap {
-        return Err(Error::LimitExceeded);
-    }
+    let left = cap.checked_sub(payload.len()).ok_or(Error::LimitExceeded)?;
     let mut rbsp = Vec::new();
     rbsp.try_reserve_exact(payload.len())
         .map_err(|_| Error::LimitExceeded)?;
     unescape(payload, &mut rbsp);
-    for (ty, p) in walk(&rbsp) {
+    let start = meta_of(into);
+    let (n, bytes) = kept(&rbsp, start).fold((0usize, 0usize), |(n, b), (_, p)| {
+        (n.saturating_add(1), b.saturating_add(p.len()))
+    });
+    if n.saturating_mul(size_of::<Message>()).saturating_add(bytes) > left {
+        return Err(Error::LimitExceeded);
+    }
+    into.try_reserve_exact(n)
+        .map_err(|_| Error::LimitExceeded)?;
+    for (ty, p) in kept(&rbsp, start) {
         let mut v = Vec::new();
         v.try_reserve_exact(p.len())
             .map_err(|_| Error::LimitExceeded)?;
         v.extend_from_slice(p);
-        into.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
         into.push(Message { ty, payload: v });
     }
     Ok(())
@@ -198,13 +334,19 @@ pub(crate) struct Scan {
     first: First,
     /// Prefix SEI messages waiting for the next picture.
     pending: Vec<Message>,
+    /// The last SPS NAL unit of each `sps_seq_parameter_set_id`, and whether a picture has used
+    /// it, so it is checked once.
+    sps: [Option<(Vec<u8>, bool)>; 16],
+    /// The `pps_seq_parameter_set_id` of each `pps_pic_parameter_set_id`.
+    pps: [Option<u8>; 64],
 }
 
 impl Scan {
-    /// The scan of the samples of the `hvcC` payload `hvcc` (ISO/IEC 14496-15 8.3.3.1): every SPS
-    /// NAL unit of its arrays is checked against `first`, and the messages of its prefix SEI
-    /// NAL units wait for the first picture; a suffix SEI there has no picture and is left out.
-    /// `cap`: the bytes it may use. A record that does not parse is `Malformed`.
+    /// The scan of the samples of the `hvcC` payload `hvcc` (ISO/IEC 14496-15 8.3.3.1): its SPS
+    /// and PPS NAL units are kept for the pictures that use them, and the messages of its prefix
+    /// SEI NAL units wait for the first picture; a suffix SEI there has no picture and is left
+    /// out. `cap`: the bytes it may use. A record that does not parse, or a parameter set id
+    /// that does not, is `Malformed`.
     pub(crate) fn new(hvcc: &[u8], first: First, cap: usize) -> Result<Scan, Error> {
         let (Some(&b21), Some(&arrays), Some(mut rest)) =
             (hvcc.get(21), hvcc.get(22), hvcc.get(23..))
@@ -219,6 +361,8 @@ impl Scan {
             len,
             first,
             pending: Vec::new(),
+            sps: Default::default(),
+            pps: [None; 64],
         };
         for _ in 0..arrays {
             let [_, n0, n1, tail @ ..] = rest else {
@@ -235,9 +379,18 @@ impl Scan {
                 let [h0, h1, ..] = nal else {
                     return Err(Error::Malformed);
                 };
-                let room = cap.saturating_sub(cost(&s.pending));
+                let room = cap.saturating_sub(s.held());
                 match nal_type(*h0, *h1)? {
-                    Some(SPS_NUT) => sps(nal, &s.first, room)?,
+                    Some(kind @ (SPS_NUT | PPS_NUT)) => {
+                        if nal.len() > room {
+                            return Err(Error::LimitExceeded);
+                        }
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(nal.len())
+                            .map_err(|_| Error::LimitExceeded)?;
+                        v.extend_from_slice(nal);
+                        s.param_set(kind, v)?;
+                    }
                     Some(PREFIX_SEI) => sei(nal, &mut s.pending, room)?,
                     _ => {}
                 }
@@ -246,14 +399,59 @@ impl Scan {
         Ok(s)
     }
 
+    /// The bytes the scan holds between samples: the waiting messages and the SPS NAL units.
+    pub(crate) fn held(&self) -> usize {
+        self.sps
+            .iter()
+            .flatten()
+            .fold(cost(&self.pending), |a, (v, _)| {
+                a.saturating_add(v.capacity())
+            })
+    }
+
+    /// Keeps the SPS (`kind` 33) or PPS (34) NAL unit `nal` under its id; an id that does not
+    /// parse is `Malformed`.
+    fn param_set(&mut self, kind: u8, nal: Vec<u8>) -> Result<(), Error> {
+        let rbsp = head(nal.get(2..).unwrap_or_default());
+        if kind == SPS_NUT {
+            let slot = sps_id(&rbsp)
+                .and_then(|id| self.sps.get_mut(id))
+                .ok_or(Error::Malformed)?;
+            *slot = Some((nal, false));
+        } else {
+            let (pps, sps) = pps_ids(&rbsp).ok_or(Error::Malformed)?;
+            let slot = self.pps.get_mut(pps).ok_or(Error::Malformed)?;
+            *slot = Some(sps);
+        }
+        Ok(())
+    }
+
+    /// The SPS of the picture whose first slice segment header RBSP starts `rbsp`, checked
+    /// against the first SPS the first time a picture uses it (as vidcopy-rs checks each
+    /// picture's SPS); `cap`: the bytes the check may use. A PPS or SPS it names that has not
+    /// been seen is `Malformed`.
+    fn active(&mut self, rbsp: &[u8], kind: u8, cap: usize) -> Result<(), Error> {
+        let (nal, checked) = slice_pps(rbsp, kind)
+            .and_then(|p| self.pps.get(p).copied().flatten())
+            .and_then(|id| self.sps.get_mut(usize::from(id)))
+            .and_then(Option::as_mut)
+            .ok_or(Error::Malformed)?;
+        if !*checked {
+            sps(nal, &self.first, cap)?;
+            *checked = true;
+        }
+        Ok(())
+    }
+
     /// The SEI messages of the picture of the sample at `e`, read from `r` one NAL unit at a
-    /// time; `used` of the `cap` bytes are held elsewhere. The picture starts at the first VCL
-    /// NAL unit with `first_slice_segment_in_pic_flag`, which takes the waiting prefix messages;
-    /// a prefix SEI before a later slice segment of it joins it, one after its last waits for
-    /// the next picture. A sample without a picture has no messages, and the prefix messages
-    /// still wait. An SPS is checked against the first. The cancel flag is checked at every NAL
-    /// unit. A length past the sample, or a NAL unit shorter than its header or with a bad one,
-    /// is `Malformed`.
+    /// time; `used` of the `cap` bytes are held outside the scan. The picture starts at the
+    /// first VCL NAL unit with `first_slice_segment_in_pic_flag`, which takes the waiting prefix
+    /// messages and is checked for its SPS; a prefix SEI before a later slice segment of it
+    /// joins it, one after its last waits for the next picture. An end of sequence or bitstream
+    /// NAL unit ends the picture, and a suffix SEI after it is left out. A sample without a
+    /// picture has no messages, and the prefix messages still wait. The cancel flag is checked
+    /// at every NAL unit. A length past the sample, or a NAL unit shorter than its header or
+    /// with a bad one, is `Malformed`.
     pub(crate) fn sample<R: Read + Seek>(
         &mut self,
         r: &mut R,
@@ -265,6 +463,8 @@ impl Scan {
         let end = e.end().ok_or(Error::Malformed)?;
         let mut pos = e.offset;
         let mut pic: Option<Vec<Message>> = None;
+        // A picture is open: hevc-rs's current picture.
+        let mut open = false;
         while pos < end {
             boxes::check(cancel)?;
             let mut n = 0u64;
@@ -283,34 +483,43 @@ impl Scan {
                 continue;
             };
             let held = used
-                .saturating_add(cost(&self.pending))
+                .saturating_add(self.held())
                 .saturating_add(pic.as_deref().map_or(0, cost));
-            let half = cap.saturating_sub(held) / 2;
+            let room = cap.saturating_sub(held);
             match kind {
-                0..=31 => {
-                    let first = n > 2 && {
-                        let [b]: [u8; 1] = boxes::bytes(r, start.saturating_add(2), pos)?;
-                        b & 0x80 != 0
+                0..=9 | 16..=21 => {
+                    let mut nal = Vec::new();
+                    let at = Extent {
+                        offset: start.saturating_add(2),
+                        length: n.saturating_sub(2).min(160),
                     };
-                    if first || pic.is_some() {
-                        let p = pic.get_or_insert_with(Vec::new);
-                        p.try_reserve(self.pending.len())
-                            .map_err(|_| Error::LimitExceeded)?;
-                        p.append(&mut self.pending);
+                    read_into(r, at, &mut nal, room)?;
+                    let first = nal.first().is_some_and(|b| b & 0x80 != 0);
+                    if first {
+                        self.active(&head(&nal), kind, room.saturating_sub(nal.capacity()))?;
+                        match pic.as_mut() {
+                            Some(p) => append(p, &mut self.pending)?,
+                            None => pic = Some(std::mem::take(&mut self.pending)),
+                        }
+                        open = true;
+                    } else if let (true, Some(p)) = (open, pic.as_mut()) {
+                        append(p, &mut self.pending)?;
                     }
                 }
-                SUFFIX_SEI if pic.is_none() => {}
-                SPS_NUT | PREFIX_SEI | SUFFIX_SEI => {
+                36 | 37 => open = false,
+                SUFFIX_SEI if !open => {}
+                SPS_NUT | PPS_NUT | PREFIX_SEI | SUFFIX_SEI => {
                     let mut nal = Vec::new();
                     let at = Extent {
                         offset: start,
                         length: n,
                     };
-                    read_into(r, at, &mut nal, half)?;
+                    read_into(r, at, &mut nal, room)?;
+                    let left = room.saturating_sub(nal.capacity());
                     match (kind, pic.as_mut()) {
-                        (SPS_NUT, _) => sps(&nal, &self.first, half)?,
-                        (PREFIX_SEI, _) => sei(&nal, &mut self.pending, half)?,
-                        (_, Some(p)) => sei(&nal, p, half)?,
+                        (SPS_NUT | PPS_NUT, _) => self.param_set(kind, nal)?,
+                        (PREFIX_SEI, _) => sei(&nal, &mut self.pending, left)?,
+                        (_, Some(p)) => sei(&nal, p, left)?,
                         _ => {}
                     }
                 }
@@ -464,7 +673,7 @@ pub(crate) struct Expected {
 }
 
 impl Expected {
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.obus.iter().fold(0, |a, o| {
             a.saturating_add(size_of::<Vec<u8>>())
                 .saturating_add(o.len())
@@ -529,18 +738,23 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
         })
     }
 
-    fn used(&self) -> usize {
+    /// The bytes held outside the scan.
+    fn others(&self) -> usize {
         let held = self
             .held
             .iter()
             .fold(0usize, |a, (_, m)| a.saturating_add(cost(m)));
-        held.saturating_add(cost(&self.scan.pending))
-            .saturating_add(self.state.bytes())
+        held.saturating_add(self.state.bytes())
             .saturating_add(self.waiting.as_ref().map_or(0, Expected::bytes))
     }
 
-    fn fits(&self) -> Result<(), Error> {
-        if self.used() > self.cap {
+    /// The held bytes and `extra` more must fit the cap.
+    fn fits(&self, extra: usize) -> Result<(), Error> {
+        let used = self
+            .others()
+            .saturating_add(self.scan.held())
+            .saturating_add(extra);
+        if used > self.cap {
             return Err(Error::LimitExceeded);
         }
         Ok(())
@@ -552,15 +766,15 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
             let out = match self.samples.next() {
                 Some(s) => {
                     let s = s.map_err(boxes::iso_err)?;
-                    let used = self.used();
+                    let used = self.others();
                     let msgs =
                         self.scan
                             .sample(&mut self.r, s.range, used, self.cap, self.cancel)?;
                     self.held.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
                     self.held.push_back((self.index, msgs));
                     self.index = self.index.saturating_add(1);
-                    self.fits()?;
-                    // A u64 plus an i32 in i128: no overflow.
+                    self.fits(0)?;
+                    // An i64 plus an i32 in i128: no overflow.
                     self.order
                         .push_indexed(i128::from(s.dts) + i128::from(s.cto))?
                 }
@@ -596,7 +810,7 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
             };
             let decided = self.keep.push(p);
             let prev = self.waiting.replace(exp);
-            self.fits()?;
+            self.fits(cost(&msgs).saturating_add(prev.as_ref().map_or(0, Expected::bytes)))?;
             if let Some((_, true)) = decided {
                 self.count = self.count.saturating_add(1);
                 return Ok(prev);
@@ -738,8 +952,8 @@ pub(crate) mod tests {
         // A truncated message ends the walk; the ones before it stay.
         let v = [144, 1, 7, 137, 5, 1];
         assert_eq!(walk(&v).collect::<Vec<_>>(), [(144, &[7][..])]);
-        // A payload of 0, 0, 1, 0, 0, 2, 0, 0 is sent as 0, 0, 3, 1, 0, 0, 3, 2, 0, 0, 3, 0.
-        let nal = [0x4E, 0x01, 5, 8, 0, 0, 3, 1, 0, 0, 3, 2, 0, 0, 3, 0, 0x80];
+        // A payload of 0, 0, 1, 0, 0, 2, 0, 0 is sent as 0, 0, 3, 1, 0, 0, 3, 2, 0, 0.
+        let nal = [0x4E, 0x01, 5, 8, 0, 0, 3, 1, 0, 0, 3, 2, 0, 0, 0x80];
         let mut out = Vec::new();
         sei(&nal, &mut out, 1 << 10).unwrap();
         assert_eq!(out, [msg(5, &[0, 0, 1, 0, 0, 2, 0, 0])]);
@@ -749,6 +963,43 @@ pub(crate) mod tests {
         sei(&[0x4E, 0x01, 0xFF, 0x01, 1, 9, 0x80], &mut out, 1 << 10).unwrap();
         assert_eq!(out, [msg(256, &[9])]);
         assert_eq!(State::default().update(&out), Err(SEI));
+    }
+
+    #[test]
+    fn message_memory_and_max_metadata() {
+        // 64 empty messages (type 1, size 0) take 64 message slots: past 200 bytes.
+        let nal = [vec![0x4E, 0x01], [1u8, 0].repeat(64), vec![0x80]].concat();
+        assert_eq!(sei(&nal, &mut Vec::new(), 200), Err(Error::LimitExceeded));
+        let mut out = Vec::new();
+        sei(&nal, &mut out, 1 << 12).unwrap();
+        assert_eq!(out.len(), 64);
+        // Two messages of 600 KiB: the second passes 1 MiB and is dropped, as by hevc-rs.
+        let len = 600 << 10;
+        let mut one = vec![5u8; len / 255 + 1];
+        one[..len / 255].fill(0xFF);
+        *one.last_mut().unwrap() = (len % 255) as u8;
+        one.extend(vec![0x11; len]);
+        let nal = [vec![0x4E, 0x01, 5], one.clone(), vec![5], one, vec![0x80]].concat();
+        let mut out = Vec::new();
+        sei(&nal, &mut out, 8 << 20).unwrap();
+        assert_eq!(out.len(), 1);
+        let mut pending = out.clone();
+        append(&mut out, &mut pending).unwrap();
+        assert_eq!((out.len(), pending.len()), (1, 0));
+    }
+
+    #[test]
+    fn parameter_set_ids() {
+        use crate::boxes::build::{SPS, hvcc_sps};
+        let h = hvcc_sps(&SPS);
+        assert_eq!(sps_id(&head(&h[8 + 28 + 2..])), Some(0));
+        // ue(v) 1 is 010 and 2 is 011.
+        assert_eq!(pps_ids(&[0b0100_1100]), Some((1, 2)));
+        // An IDR slice: first_slice_segment_in_pic_flag, no_output_of_prior_pics_flag, then the
+        // PPS id; a TRAIL slice has no no_output_of_prior_pics_flag.
+        assert_eq!(slice_pps(&[0b1001_1000], 19), Some(2));
+        assert_eq!(slice_pps(&[0b1011_0000], 1), Some(2));
+        assert_eq!(slice_pps(&[0x80], 19), None);
     }
 
     #[test]

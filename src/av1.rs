@@ -137,16 +137,18 @@ struct Source {
 /// Main 10 Intra; `Unsupported(Colour)` for no VUI, code points outside the allow-list, a
 /// chroma sample location type above 5, or a `colr` that differs from the VUI;
 /// `Unsupported(SampleEntryBox)` for an entry size other than the SPS's cropped size;
-/// `Unsupported(Size)` for [`scale::size`]; the `hvcC` arrays: an SPS checked as below, a
-/// record that does not parse `Malformed`. These run before the copy is read. Then the source
-/// walks: the [`timing::check`] source errors of its first walk (`Unsupported(Timing)`,
+/// `Unsupported(Size)` for [`scale::size`]; the `hvcC` arrays: a record or a parameter set id
+/// that does not parse `Malformed`. These run before the copy is read. Then the source walks:
+/// the [`timing::check`] source errors of its first walk (`Unsupported(Timing)`,
 /// `Unsupported(EditList)`); and in the SEI scan of each sample, `Malformed` for a NAL unit
-/// length or header that does not parse, an MDCV SEI other than 24 bytes or a CLL SEI other
-/// than 4, `Unsupported(DolbyVision)` for a Dolby Vision T.35 SEI, `Unsupported(Sei)` for a
-/// `payloadType` outside the table or an MDCV value AV1 cannot hold, and for an SPS in a sample:
-/// `Unsupported(ChromaOrDepth)` for another format or depth, `Unsupported(Size)` for another
-/// cropped size, `Unsupported(Colour)` for no VUI or another colour (`docs/av1.md`). For either
-/// file: [`Error::Container`], [`Error::LimitExceeded`], [`Error::Cancelled`], [`Error::Io`].
+/// length, header or parameter set id that does not parse or a slice whose PPS or SPS is
+/// missing, an MDCV SEI other than 24 bytes or a CLL SEI other than 4,
+/// `Unsupported(DolbyVision)` for a Dolby Vision T.35 SEI, `Unsupported(Sei)` for a
+/// `payloadType` outside the table or an MDCV value AV1 cannot hold, and for the SPS a picture
+/// uses: `Unsupported(ChromaOrDepth)` for another format or depth, `Unsupported(Size)` for
+/// another cropped size, `Unsupported(Colour)` for no VUI or another colour (`docs/av1.md`). For
+/// either file: [`Error::Container`], [`Error::LimitExceeded`], [`Error::Cancelled`],
+/// [`Error::Io`].
 pub fn check<S: Read + Seek, C: Read + Seek>(
     mut source: S,
     copy: C,
@@ -158,6 +160,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let mut budget = limits.max_alloc;
     let src_movie = movie(&mut source, &mut budget, cancel)?;
     let (src, scan) = source_checks(&mut source, &src_movie, cap, budget)?;
+    rate::charge::<u8>(scan.held(), &mut budget)?;
     let video = src_movie
         .tracks
         .iter()
@@ -293,7 +296,10 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
             }
             match reader.read_unit(&buf, ::av1::Format::Section5, cancel) {
                 Ok(u) => {
-                    charge_facts(&u, room.saturating_sub(buf.capacity()))?;
+                    let held = buf
+                        .capacity()
+                        .saturating_add(want.as_ref().map_or(0, sei::Expected::bytes));
+                    charge_facts(&u, room.saturating_sub(held))?;
                     unit = w.unit(&buf, &u, &o, s.flags, at);
                     if let Some(e) = &want {
                         if !same || seen != list.len() {
@@ -1270,9 +1276,41 @@ mod tests {
         })
     }
 
-    /// The first slice segment of an IDR picture (`IDR_W_RADL`, H.265 7.3.6.1), its payload
-    /// cut after `first_slice_segment_in_pic_flag`.
-    const SLICE: [u8; 3] = [0x26, 0x01, 0x80];
+    /// The first slice segment of an IDR picture (`IDR_W_RADL`, H.265 7.3.6.1) of PPS 0, its
+    /// payload cut after `slice_pic_parameter_set_id`.
+    const SLICE: [u8; 3] = [0x26, 0x01, 0xA0];
+
+    /// A PPS NAL unit (H.265 7.3.2.3.1): PPS 0 of SPS 0, every flag 0 and every value 0.
+    fn pps_nal() -> Vec<u8> {
+        let mut b = Bits::default();
+        b.ue(0); // pps_pic_parameter_set_id
+        b.ue(0); // pps_seq_parameter_set_id
+        b.put(7, 0); // dependent_slice_segments_enabled_flag .. cabac_init_present_flag
+        b.ue(0); // num_ref_idx_l0_default_active_minus1
+        b.ue(0); // num_ref_idx_l1_default_active_minus1
+        b.ue(0); // init_qp_minus26, se(v) 0
+        b.put(3, 0); // constrained_intra_pred, transform_skip_enabled, cu_qp_delta_enabled
+        b.ue(0); // pps_cb_qp_offset, se(v) 0
+        b.ue(0); // pps_cr_qp_offset, se(v) 0
+        // slice_chroma_qp_offsets_present .. lists_modification_present: ten flags.
+        b.put(10, 0);
+        b.ue(0); // log2_parallel_merge_level_minus2
+        b.put(2, 0); // slice_segment_header_extension_present, pps_extension_present
+        [vec![34 << 1, 1], escape(&b.trailing())].concat()
+    }
+
+    /// The `hvcC` of `s` with one more array for [`pps_nal`] and each NAL unit of `extra`.
+    fn hvcc_of(s: &Sps, extra: &[Vec<u8>]) -> Vec<u8> {
+        let extra = [vec![pps_nal()], extra.to_vec()].concat();
+        let mut p = hvcc_sps(s)[8..].to_vec();
+        p[22] += u8::try_from(extra.len()).unwrap();
+        for n in &extra {
+            p.extend([(n[0] >> 1) & 0x3F, 0, 1]);
+            p.extend(u16::try_from(n.len()).unwrap().to_be_bytes());
+            p.extend(n);
+        }
+        bx(b"hvcC", &p)
+    }
 
     /// The NAL units `nals` with 4-byte lengths.
     fn au(nals: &[&[u8]]) -> Vec<u8> {
@@ -1288,7 +1326,7 @@ mod tests {
 
     /// A source with a 64x48 `hvc1` entry of the `hvcC` of `s` and the children `extra`.
     fn source_of(s: &Sps, extra: &[Vec<u8>]) -> Vec<u8> {
-        let kids = [vec![hvcc_sps(s)], extra.to_vec()].concat();
+        let kids = [vec![hvcc_of(s, &[])], extra.to_vec()].concat();
         file(&[video_trak(1, visual(b"hvc1", &kids))])
     }
 
@@ -2310,16 +2348,9 @@ mod tests {
         hvcc_sps(s)[8 + 28..].to_vec()
     }
 
-    /// The `hvcC` of [`SPS`] with one more array for each NAL unit of `extra`.
+    /// The [`hvcc_of`] of [`SPS`].
     fn hvcc_with(extra: &[Vec<u8>]) -> Vec<u8> {
-        let mut p = hvcc_sps(&SPS)[8..].to_vec();
-        p[22] += u8::try_from(extra.len()).unwrap();
-        for n in extra {
-            p.extend([(n[0] >> 1) & 0x3F, 0, 1]);
-            p.extend(u16::try_from(n.len()).unwrap().to_be_bytes());
-            p.extend(n);
-        }
-        bx(b"hvcC", &p)
+        hvcc_of(&SPS, extra)
     }
 
     /// A 64x48 `hvc1` source of the `hvcC` `hvcc` whose samples are `samples` (NAL units with
@@ -2533,8 +2564,8 @@ mod tests {
         // A suffix SEI in the `hvcC` has no picture. A prefix SEI after the last slice of
         // sample 0 waits for picture 1; a suffix SEI before the slice of sample 1 has no
         // picture; one after it is picture 1's. A prefix SEI between two slice segments of
-        // picture 2 is its own, and an SEI of layer 1 is skipped. The payload of `own` needs
-        // emulation prevention.
+        // picture 2 is its own, an SEI of layer 1 is skipped, and a suffix SEI after an end of
+        // sequence NAL unit has no picture. The payload of `own` needs emulation prevention.
         let in_hvcc = sei_nal(40, &[(5, &b"hvcC suffix"[..])]);
         let late = sei_nal(39, &[(5, &b"late"[..])]);
         let early = sei_nal(40, &[(5, &b"early"[..])]);
@@ -2544,10 +2575,19 @@ mod tests {
         let mut layer1 = sei_nal(39, &[(5, &b"layer 1"[..])]);
         layer1[1] = 0x09;
         let next_slice = [0x26, 0x01, 0x00];
+        let eos = [36u8 << 1, 1];
+        let after = sei_nal(40, &[(5, &b"after"[..])]);
         let samples = [
             au(&[&SLICE[..], &late[..]]),
             au(&[&early[..], &SLICE[..], &own[..]]),
-            au(&[&layer1[..], &SLICE[..], &mid[..], &next_slice[..]]),
+            au(&[
+                &layer1[..],
+                &SLICE[..],
+                &mid[..],
+                &next_slice[..],
+                &eos[..],
+                &after[..],
+            ]),
         ];
         let src = sei_source(hvcc_with(&[in_hvcc]), &samples, 20, None);
         let frames = [
@@ -2619,6 +2659,17 @@ mod tests {
         ] {
             assert_eq!(run(one(&sps_nal(&s)[..]), 20), err(f));
         }
+        // Only the SPS a picture uses is checked: one replaced before the next slice, or one
+        // after the last slice, passes.
+        let wide = sps_nal(&Sps { width: 48, ..SPS });
+        let replaced = vec![au(&[&wide[..], &sps_nal(&SPS)[..], &SLICE[..]]); 3];
+        assert_eq!(run(replaced, 20), Ok(()));
+        let mut unused = vec![au(&[&SLICE[..]]); 3];
+        unused[2] = au(&[&SLICE[..], &wide[..]]);
+        assert_eq!(run(unused, 20), Ok(()));
+        // A slice of PPS 1, which was never sent.
+        let pps1 = [0x26u8, 0x01, 0x90];
+        assert_eq!(run(one(&pps1[..]), 20), Err(Error::Malformed));
         // A second, equal SPS in the `hvcC` passes.
         let slices = vec![au(&[&SLICE[..]]); 3];
         let src = sei_source(hvcc_with(&[sps_nal(&SPS)]), &slices, 20, None);
