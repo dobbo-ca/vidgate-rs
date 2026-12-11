@@ -11,6 +11,9 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
 - CI compares it with the libjxl tool on 272 synthetic pairs, with a bound of 0.001 on the score
   difference (`docs/testing.md`).
 - Alpha input and score histograms are not implemented yet.
+- `rate::plan` (rate class, target rate, expected kept set, `g_min`, `s_max`), `timing::end`,
+  `scale::size` and `scale::siting` hold the copy's rate, timing and scale rules in exact
+  integers, with the rate design's golden vectors as unit tests (`docs/rate.md`).
 
 ## API
 

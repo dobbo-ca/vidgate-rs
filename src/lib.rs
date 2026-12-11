@@ -3,6 +3,9 @@
 //! - [`Ssimulacra2`]: SSIMULACRA2 as computed by the `ssimulacra2` tool of libjxl v0.11.2, ported
 //!   operation for operation (`docs/ssimulacra2.md`). One value holds the buffers for one frame
 //!   size and scores any number of pairs of that size.
+//! - [`rate::plan`]: the frame rate class, target rate and expected kept set of a copy
+//!   (`docs/rate.md`); [`timing::end`]: the end of the source; [`scale::size`] and
+//!   [`scale::siting`]: the copy's size and chroma siting.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -15,7 +18,10 @@
     )
 )]
 
+pub mod rate;
+pub mod scale;
 pub mod ssimulacra2;
+pub mod timing;
 
 pub use ssimulacra2::{Image, Ssimulacra2};
 
@@ -37,6 +43,22 @@ pub enum Error {
     LimitExceeded,
     /// The cancel flag was set.
     Cancelled,
+    /// The source uses a feature the copy does not support.
+    Unsupported(Feature),
+}
+
+/// The feature behind an [`Error::Unsupported`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    /// Timescale 0, a presentation time outside `i64`, a reorder deeper than 16 frames, or an end
+    /// of the source before the last presentation time (or at or before 0 with no edit list).
+    Timing,
+    /// No video samples.
+    VideoTrackCount,
+    /// A short side outside 16..=2160, or a short-side cap outside 16..=1080.
+    Size,
+    /// Colour metadata outside the allow-list: a chroma sample location type above 5.
+    Colour,
 }
 
 impl std::fmt::Display for Error {
