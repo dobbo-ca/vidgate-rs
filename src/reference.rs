@@ -665,6 +665,7 @@ fn scale_err(e: yuvscale::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boxes::build::{be, entry, fbx, frag, head, moov, mvex, trak};
     use crate::md5::Md5;
     use crate::ssimulacra2::alloc_bytes;
 
@@ -794,8 +795,8 @@ mod tests {
     /// The buffers before the first push for a 10-bit source at the memory of the budget table, in
     /// bytes, and the whole MiB they leave the sample buffer, the SEI scan and the sample tables.
     /// It is enough for a coded picture of the whole Level 5.1 High tier CPB and 7 MiB more.
-    /// 2696x1080 is the widest copy the SSIMULACRA2 part holds; 4712x1888 is a source of that
-    /// shape close to the most samples of Level 5.1.
+    /// 2696x1080 is the widest copy the SSIMULACRA2 part holds; its source is coded with the most
+    /// samples of Level 5.1 (cropped, so the coded shape does not matter).
     #[test]
     fn level_5_1_fits_the_budget_table() {
         for (full, coded, size, total, need, least) in [
@@ -803,7 +804,7 @@ mod tests {
             (false, (4096, 2160), (2048, 1080), 840, 59_799_680, 38),
             (false, (3840, 1600), (2592, 1080), 840, 60_502_400, 38),
             (false, (1600, 3840), (1080, 2592), 840, 60_502_400, 38),
-            (false, (4712, 1888), (2696, 1080), 840, 70_443_968, 28),
+            (false, (4096, 2176), (2696, 1080), 840, 70_493_888, 28),
             (true, (3840, 2160), (3840, 2160), 1704, 149_379_200, 49),
             (true, (4096, 2160), (4096, 2160), 1704, 159_332_480, 39),
             (true, (8192, 1088), (8192, 1088), 1704, 160_512_128, 38),
@@ -824,6 +825,39 @@ mod tests {
             assert_eq!(budget >> 20, least, "{coded:?}");
             assert!(budget >= CPB + (7 << 20), "{coded:?}");
         }
+    }
+
+    /// A walk over tables and a `trun` that each fill isobmff-rs's window of 4 KiB fits [`WALK`];
+    /// six windows are too few for it.
+    #[test]
+    fn a_walk_of_long_tables_fits_its_share() {
+        const N: u32 = 2000;
+        let table = |kind: &[u8; 4], head: &[u32], row: &dyn Fn(u32) -> Vec<u32>| {
+            let rows: Vec<u32> = (1..=N).flat_map(row).collect();
+            fbx(kind, 0, &[be(head), be(&rows)].concat())
+        };
+        let tables = [
+            table(b"stts", &[N], &|_| vec![1, 10]),
+            table(b"ctts", &[N], &|_| vec![1, 10]),
+            table(b"stsc", &[N], &|i| vec![i, 1, 1]),
+            table(b"stsz", &[0, N], &|_| vec![1]),
+            table(b"co64", &[N], &|_| vec![0, 24]),
+            table(b"stss", &[N], &|i| vec![i]),
+        ];
+        let video = trak(1, b"vide", &entry(b"hvc1", &[]), &tables);
+        let recs: Vec<u32> = (0..N).flat_map(|_| [10, 1]).collect();
+        let tail = frag(1, 20_000, 0x300, &recs, N);
+        let file = [head(8), moov(&[video, mvex(&[1])]), tail].concat();
+        let mut budget = 1 << 20;
+        let m = movie(&mut io::Cursor::new(&file), &mut budget, &GO).unwrap();
+        let count = |share: usize| {
+            let iso = boxes::iso_limits(share);
+            let walk = m.tracks[0].samples(io::Cursor::new(&file), &iso, &GO);
+            walk.map(|s| s.map_err(boxes::iso_err))
+                .try_fold(0, |n, s| s.map(|_| n + 1))
+        };
+        assert_eq!(count(WALK), Ok(2 * N));
+        assert_eq!(count(6 * 4096), Err(Error::LimitExceeded));
     }
 
     /// The SSIMULACRA2 part holds the copy of a 3840x1600 source, landscape and portrait; the
@@ -910,12 +944,13 @@ mod tests {
             assert!(need + CPB + (1 << 20) <= part, "{size:?}");
             assert!(decoder_need(size, (16, 15), [2, 2]) > 2 * part, "{size:?}");
         }
-        // Smaller pictures may keep more of them: 8, 12 and 16 (A.4.2); the largest of each.
+        // Smaller pictures may keep more of them: 8, 12 and 16 (A.4.2). The largest of each, and
+        // for 6 also the largest with the 32x32 CTBs Level 5 asks for.
         for (size, d) in [
-            ((1464, 6088), 6),
-            ((8192, 1088), 6),
-            ((1320, 5064), 8),
-            ((552, 8072), 12),
+            ((1432, 6224), 6),
+            ((1256, 7096), 6),
+            ((792, 8440), 8),
+            ((528, 8440), 12),
             ((264, 8440), 16),
         ] {
             let need = decoder_need(size, (d, d - 1), [2, 2]);

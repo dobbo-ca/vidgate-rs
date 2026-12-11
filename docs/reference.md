@@ -229,7 +229,8 @@ the worst-frame crops (sign-off item S2):
 - **The parts.** The goal is every source within Level 5.1, High tier, whose copy the SSIMULACRA2
   part holds. The bytes are the most each part needs, read from the sources at the pinned commits
   and searched over the picture sizes of that level (at most 8 912 896 luma samples, no side above
-  8444); unit tests pin the ones marked `*`. One part is 1 MiB.
+  8444). One part is 1 MiB. Unit tests check that the parts marked `*` hold their worst case; the
+  copy decode gets its test with step 4.
 
   | Part | Default | Worst source or copy | Bytes | Full | Worst source or copy | Bytes |
   |---|---|---|---|---|---|---|
@@ -238,7 +239,7 @@ the worst-frame crops (sign-off item S2):
   | Copy decode, intra | 160 | 7538x386, 10 bit, 8 pictures kept, 4 threads | 138 271 388 | 512 | 7680x1154, the same | 353 928 864 |
   | Copy decode, inter (forecast) | 160 | 386x7544, 10 bit, 8 references, 4 threads | 150 236 779 | 512 | 1170x7576, the same | 390 148 189 |
   | SSIMULACRA2 `*` | 200 | copy 2696x1080 | 209 705 664 | 640 | 8192x1088 | 641 925 120 |
-  | Walks and buffers `*` | 96 | 4712x1888 to 2696x1080, 10 bit | 92 513 056 | 192 | 8192x1088, 10 bit | 182 581 216 |
+  | Walks and buffers `*` | 96 | 8 912 896 coded samples to 2696x1080, 10 bit | 92 562 976 | 192 | 8192x1088, 10 bit | 182 581 216 |
 
   - *Source decode*: the derivation is below. Level 5.2, High tier, allows an access unit of
     33 000 000 bytes; that one can need 370 727 826 bytes and is then `LimitExceeded`.
@@ -246,22 +247,25 @@ the worst-frame crops (sign-off item S2):
     `max_threads`. A small cap needs less, because the plane shrinks faster than the taps grow. At
     an unchanged size only a siting change needs memory: types 3 and 5 need the plane, types 1 and 4
     only taps, types 0 and 2 nothing.
-  - *Copy decode*: a copy of shown key frames needs at most 45 472 412 bytes; the figure is for
-    intra-only frames with all eight slots full. av1-rs pads the planes to blocks of 128, so a long
-    and thin copy needs more than a 2696x1080 one. The inter figures are a forecast from av1-rs's
-    design, since it decodes no inter frames yet.
+  - *Copy decode*: the figure is for intra-only frames with all eight slots full. A copy of shown key
+    frames keeps no slot and needs at most 45 472 412 bytes at the default caps and 117 999 264 at
+    full resolution. av1-rs pads the planes to blocks of 128, so a long and thin copy needs more
+    than a 2696x1080 one. The inter figures are a forecast from av1-rs's design, since it decodes no
+    inter frames yet.
   - *SSIMULACRA2*: `72 * W * H + 24 * W` bytes, so at 1080 lines the widest copy that fits is
     2696x1080 (1080x2696 in portrait), about 2.5:1; a 21:9 source fits (2592x1080, 201 616 128
-    bytes). A wider copy, for example 3840x1080, is `LimitExceeded`.
+    bytes). A wider copy, for example 3840x1080, is `LimitExceeded`. At 2696x1080 only 9 536 bytes
+    are left, so the bytes the record already holds can refuse that copy at exactly 840 MiB.
   - *Walks and buffers*: the buffers listed below and a source sample of the whole CPB,
-    22 000 000 bytes. The worst case leaves 8 150 240 bytes at the default caps and 18 745 376 at
+    22 000 000 bytes. The worst case leaves 8 100 320 bytes at the default caps and 18 745 376 at
     full resolution for the SEI scan and the sample tables of both files.
   - The temporal check has no buffer of its own: it reads the luma of the scaled reference and of
     the copy's frame.
   - *Sample tables*: a plain file keeps only table offsets, so its length costs nothing. A
-    fragmented file keeps 64 bytes for each `trun` and 24 for each box isobmff-rs does not parse,
-    in lists that double: at most 224 bytes for a fragment with one video `trun`, 352 with an audio
-    one. Three hours of 2 s fragments with audio are at most 1.9 MB.
+    fragmented file keeps 64 bytes for each `trun` and 24 for each box isobmff-rs does not parse
+    (`mfhd`, `mdat`, `styp`, `sidx`, `sbgp`), in lists that take at most twice that. With a video
+    and an audio `trun` and seven such boxes a fragment is at most 592 bytes, so three hours of 2 s
+    fragments are at most 3.2 MB.
 
   The memory is not the only limit: a copy of more than 2 359 296 luma samples (2184x1080) is above
   AV1 level 4.1, so it fails the `level` check today (`docs/level.md`).
