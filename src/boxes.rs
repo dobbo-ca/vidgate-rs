@@ -495,6 +495,22 @@ mod tests {
     }
 
     #[test]
+    fn track_id_by_tkhd_version() {
+        // Version 0: 32-bit times, the id at 12.
+        let f = fbx(b"tkhd", 3, &be(&[0, 0, 7, 0, 1000]));
+        let (mut r, h) = table(&f);
+        assert_eq!(tkhd_id(&mut r, &h), Ok(7));
+        // Version 1: 64-bit creation and modification times, the id at 20.
+        let f = fbx(b"tkhd", 0x0100_0003, &be(&[0, 1, 0, 2, 9, 0, 0, 0, 1000]));
+        let (mut r, h) = table(&f);
+        assert_eq!(tkhd_id(&mut r, &h), Ok(9));
+        // Version 1 that ends before the id.
+        let f = fbx(b"tkhd", 0x0100_0003, &be(&[0, 1, 0, 2]));
+        let (mut r, h) = table(&f);
+        assert_eq!(tkhd_id(&mut r, &h), Err(Error::Malformed));
+    }
+
+    #[test]
     fn fragment_tables() {
         let f = fbx(b"trex", 0, &be(&[5, 1, 100, 9, 0]));
         let (mut r, h) = table(&f);

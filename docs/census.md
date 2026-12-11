@@ -64,7 +64,8 @@ For each sample entry of each video track (handler `vide`), from the raw bytes o
    types, order, offsets and lengths. Otherwise `Fail::Differs`. A `children()` bug that drops a
    child (for example an ICC `colr`) would otherwise hide from the allow-list in the next step.
 3. **Allow-list, each type at most once,** on the own list: the codec configuration (`hvcC`,
-   `avcC` or `av1C`, which count as one type), `dvcC`, `dvvC`, `colr` of type `nclx` or `nclc`,
+   `avcC` or `av1C`, which count as one type), the Dolby Vision configuration (`dvcC` or `dvvC`,
+   which count as one type), `colr` of type `nclx` or `nclc`,
    `pasp`, `clap`, `mdcv`, `clli`, `amve`, `btrt`, and `fiel` with one field (progressive). Any
    other child (an ICC or other `colr`, an interlaced `fiel`, `gama`, `uuid`, vendor and unknown
    types) is `Fail::NotAllowed`; a second child of a listed type is `Fail::Repeated`.
@@ -83,7 +84,8 @@ allocator), `Cancelled`, `Io`, or `Container` with its error class.
 ## Tests
 
 Unit tests with byte builders (`src/boxes.rs`, `src/census.rs`, `src/entry.rs`): box sizes 0, 1
-and below 8, a box past its parent, a 4-byte terminator; each table form; counts that do not fit
+and below 8, a box past its parent, a 4-byte terminator; each table form, and the `tkhd` id
+of version 0 and 1; counts that do not fit
 (`stsz` and `trun`); a census over `moov` tables and fragments with every default rule, a `moof`
 before `moov`, a `traf` of an unknown track (fails); `max_alloc` and cancel; every allow-list rule,
 each child size error, a list that differs from `children()`. The fixture tests run both checks

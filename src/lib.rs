@@ -10,8 +10,8 @@
 //! - [`level::check`]: a declared HEVC or AV1 level against the copy's size and timing;
 //!   [`level::cpb`] and [`level::au_size`]: the HEVC CPB and access-unit size checks
 //!   (`docs/level.md`).
-//! - [`sha256::Digest`]: streaming SHA-256 (FIPS 180-4), ported from Go `crypto/sha256` with its
-//!   x86_64 SHA-NI and aarch64 SHA2 kernels; [`sha256::kernel`] names the kernel in use.
+//! - [`sha256::hash`]: streaming SHA-256 (FIPS 180-4) of a reader, ported from Go `crypto/sha256`
+//!   with its x86_64 SHA-NI and aarch64 SHA2 kernels; [`sha256::kernel`] names the kernel in use.
 //! - [`census::census`]: each track's sample count and sample bytes, read by the crate's own box
 //!   reader and by the isobmff-rs sample walk, which must agree; [`entry::source`] and
 //!   [`entry::check`]: the source video sample entry walked by the crate's own reader, against

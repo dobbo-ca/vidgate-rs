@@ -1,18 +1,25 @@
 # Testing
 
-CI (`.github/workflows/ci.yml`) has three jobs. All run on GitHub-hosted `ubuntu-24.04` runners
-and are built from `.github/ci/Dockerfile`.
+CI (`.github/workflows/ci.yml`) has four jobs. `test`, `oracle` and `fixtures` run on
+GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`; `arm64` runs on
+`ubuntu-24.04-arm` without Docker.
 
 - `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
   separately from the pipeline), then runs `cargo fmt --check`, `cargo clippy --all-targets
-  --all-features -- -D warnings` and `cargo test`.
+  --all-features -- -D warnings`, `cargo test`, and the unit tests again with
+  `VIDGATE_SIMD=scalar` (the scalar SHA-256 kernel).
+- `arm64` installs the toolchain of `rust-toolchain.toml` with rustup and runs the unit tests
+  natively on arm64 (the aarch64 SHA2 kernel), then again with `VIDGATE_SIMD=scalar`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and runs the census and sample-entry tests over them (Fixtures,
   below).
 
 The one dependency, isobmff-rs, is fetched by `cargo fetch --locked` in its own image layer; every
-cargo step after it runs offline. Non-test code forbids `unsafe` and denies `unwrap`, `expect`,
-`panic`, `todo` and `unimplemented` (`src/lib.rs`).
+cargo step after it runs offline. The crate root denies `unsafe_code`, `unsafe_op_in_unsafe_fn`
+and `clippy::undocumented_unsafe_blocks`; only the SHA-256 kernel dispatch functions and their
+load/store helper modules in `src/sha256.rs` allow `unsafe_code`, and every region is listed in
+`docs/safety.md`. Non-test code also denies `unwrap`, `expect`, `panic`, `todo` and
+`unimplemented` (`src/lib.rs`).
 
 ## Unit tests (`cargo test`)
 
@@ -42,6 +49,10 @@ Symmetry is not asserted: SSIMULACRA2 is not symmetric.
 
 The box reader, the sample census and the sample-entry walk have byte-builder unit tests in
 `src/boxes.rs`, `src/census.rs` and `src/entry.rs`, listed in `docs/census.md`.
+
+`src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
+reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
+`docs/safety.md`.
 
 ## Fixtures (`tests/census.rs`, `tests/entry.rs`, job `fixtures`)
 

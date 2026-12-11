@@ -23,6 +23,9 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo clippy --locked --all-targets --all-features -- -D warnings
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo test --locked
+# The unit tests again on the scalar SHA-256 kernel.
+RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
+    find src examples tests -type f -exec touch {} + && VIDGATE_SIMD=scalar cargo test --locked --lib
 
 # examples/score.rs in release, the crate's side of the oracle.
 FROM src AS score

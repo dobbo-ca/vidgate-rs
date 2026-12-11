@@ -4,11 +4,14 @@
 //! SHA2 (as Go's `sha256block_arm64.s`), picked once at run time. `VIDGATE_SIMD=scalar` forces the
 //! scalar kernel.
 //!
-//! [`Digest`] takes no [`Limits`](crate::Limits) and no cancel flag: it allocates nothing (its
-//! state is 112 bytes on the stack), and a caller hashing a whole file feeds it in pieces and
-//! checks its own cancel flag between them.
+//! [`hash`] reads a source to its end through a 16 KiB stack buffer and checks the cancel flag
+//! before every read. It allocates nothing, so no `max_alloc` is needed.
 
+use std::io::{ErrorKind, Read};
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+
+use crate::{Error, Limits, boxes};
 
 const H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -26,9 +29,33 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+/// The SHA-256 of every byte of `src`, read to its end.
+///
+/// Memory: a 16 KiB stack buffer and 112 bytes of state; nothing is allocated, so `limits`
+/// bounds nothing here. The cancel flag is checked before every read.
+///
+/// Errors: [`Error::Cancelled`]; [`Error::Io`] when a read fails (an interrupted read is
+/// retried).
+pub fn hash<R: Read>(mut src: R, limits: &Limits, cancel: &AtomicBool) -> Result<[u8; 32], Error> {
+    let _ = limits;
+    let mut d = Digest::new();
+    let mut buf = [0u8; 16 << 10];
+    loop {
+        boxes::check(cancel)?;
+        let n = match src.read(&mut buf) {
+            Ok(0) => return Ok(d.finish()),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e.kind())),
+        };
+        // A reader that claims more than the buffer breaks the `Read` contract.
+        d.update(buf.get(..n).ok_or(Error::Io(ErrorKind::InvalidData))?);
+    }
+}
+
 /// A running SHA-256 (Go's `digest` layout).
 #[derive(Debug, Clone)]
-pub struct Digest {
+pub(crate) struct Digest {
     h: [u32; 8],
     x: [u8; 64],
     nx: usize,
@@ -37,7 +64,7 @@ pub struct Digest {
 
 impl Digest {
     /// The empty digest.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Digest {
             h: H0,
             x: [0; 64],
@@ -47,7 +74,7 @@ impl Digest {
     }
 
     /// Hash `p` after the bytes already given.
-    pub fn update(&mut self, mut p: &[u8]) {
+    pub(crate) fn update(&mut self, mut p: &[u8]) {
         self.len = self.len.wrapping_add(p.len() as u64);
         if self.nx > 0 {
             let n = p.len().min(64 - self.nx);
@@ -67,7 +94,7 @@ impl Digest {
     }
 
     /// The digest of every byte given.
-    pub fn finish(mut self) -> [u8; 32] {
+    pub(crate) fn finish(mut self) -> [u8; 32] {
         let len = self.len;
         let mut pad = [0u8; 64];
         pad[0] = 0x80;
@@ -99,9 +126,15 @@ pub enum Kernel {
     Armv8,
 }
 
-/// The kernel [`Digest`] uses in this process: the hardware one when the CPU has it, unless
-/// `VIDGATE_SIMD=scalar`. Decided on the first call.
-pub fn kernel() -> Kernel {
+/// The kernel [`hash`] uses in this process: the hardware one when the CPU has it, unless
+/// `VIDGATE_SIMD=scalar`. Decided on the first call. It allocates nothing, so `limits` bounds
+/// nothing here.
+pub fn kernel(limits: &Limits) -> Kernel {
+    let _ = limits;
+    active()
+}
+
+fn active() -> Kernel {
     static KERNEL: OnceLock<Kernel> = OnceLock::new();
     *KERNEL.get_or_init(|| {
         if std::env::var("VIDGATE_SIMD").is_ok_and(|v| v == "scalar") {
@@ -120,7 +153,7 @@ pub fn kernel() -> Kernel {
 }
 
 fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
-    let done = match kernel() {
+    let done = match active() {
         #[cfg(target_arch = "x86_64")]
         Kernel::ShaNi => x86::compress(h, blocks),
         #[cfg(target_arch = "aarch64")]
@@ -173,7 +206,6 @@ fn scalar(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
 
 /// SHA-NI kernel (the Intel SHA extensions reference flow, as Go's `sha256block_amd64.s`).
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
 mod x86 {
     use super::K;
     use std::arch::x86_64::*;
@@ -185,6 +217,7 @@ mod x86 {
     }
 
     /// Run the kernel; `false` (h untouched) when the CPU lacks it.
+    #[allow(unsafe_code)]
     pub(super) fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) -> bool {
         if !available() {
             return false;
@@ -194,17 +227,37 @@ mod x86 {
         true
     }
 
+    /// Unaligned 16-byte loads and stores; the array reference proves the bounds.
+    #[allow(unsafe_code)]
+    mod mem {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
+
+        #[inline(always)]
+        pub(super) fn load_u8(a: &[u8; 16]) -> __m128i {
+            // SAFETY: `a` is 16 readable bytes; the load is unaligned and sse2 is x86_64 baseline.
+            unsafe { _mm_loadu_si128(a.as_ptr().cast()) }
+        }
+
+        #[inline(always)]
+        pub(super) fn load_u32(a: &[u32; 4]) -> __m128i {
+            // SAFETY: `a` is 16 readable bytes; the load is unaligned and sse2 is x86_64 baseline.
+            unsafe { _mm_loadu_si128(a.as_ptr().cast()) }
+        }
+
+        #[inline(always)]
+        pub(super) fn store_u32(a: &mut [u32; 4], v: __m128i) {
+            // SAFETY: `a` is 16 writable bytes; the store is unaligned and sse2 is x86_64
+            // baseline.
+            unsafe { _mm_storeu_si128(a.as_mut_ptr().cast(), v) }
+        }
+    }
+
     #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
     fn compress_ni(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
         // Byte swap of each 32-bit word (big-endian message words).
         let mask = _mm_set_epi64x(0x0c0d0e0f08090a0b, 0x0405060700010203);
-        // SAFETY: `h` holds 8 u32, so both unaligned 16-byte loads are in bounds.
-        let (dcba, hgfe) = unsafe {
-            (
-                _mm_loadu_si128(h.as_ptr().cast()),
-                _mm_loadu_si128(h[4..].as_ptr().cast()),
-            )
-        };
+        let [a, b, c, d, e, f, g, hh] = *h;
+        let (dcba, hgfe) = (mem::load_u32(&[a, b, c, d]), mem::load_u32(&[e, f, g, hh]));
         // Pack ABCD/EFGH into the ABEF/CDGH layout `sha256rnds2` works on.
         let tmp = _mm_shuffle_epi32::<0xB1>(dcba);
         let hgfe = _mm_shuffle_epi32::<0x1B>(hgfe);
@@ -214,16 +267,12 @@ mod x86 {
         for block in blocks {
             let (save0, save1) = (s0, s1);
             let mut m = [_mm_setzero_si128(); 4];
-            for i in 0..16 {
+            for (mj, bytes) in m.iter_mut().zip(block.as_chunks::<16>().0) {
+                *mj = _mm_shuffle_epi8(mem::load_u8(bytes), mask);
+            }
+            for (i, k) in K.as_chunks::<4>().0.iter().enumerate() {
                 let cur = i % 4;
-                if i < 4 {
-                    // SAFETY: 16 bytes at offset 16 * i < 64 of the 64-byte block.
-                    let v = unsafe { _mm_loadu_si128(block[16 * i..].as_ptr().cast()) };
-                    m[cur] = _mm_shuffle_epi8(v, mask);
-                }
-                // SAFETY: K has 64 words and 4 * i + 4 <= 64.
-                let k = unsafe { _mm_loadu_si128(K[4 * i..].as_ptr().cast()) };
-                let wk = _mm_add_epi32(m[cur], k);
+                let wk = _mm_add_epi32(m[cur], mem::load_u32(k));
                 s1 = _mm_sha256rnds2_epu32(s1, s0, wk);
                 if (3..15).contains(&i) {
                     let next = (i + 1) % 4;
@@ -245,17 +294,16 @@ mod x86 {
         let s1 = _mm_shuffle_epi32::<0xB1>(s1);
         let dcba = _mm_blend_epi16::<0xF0>(tmp, s1);
         let hgfe = _mm_alignr_epi8::<8>(s1, tmp);
-        // SAFETY: `h` holds 8 u32, so both unaligned 16-byte stores are in bounds.
-        unsafe {
-            _mm_storeu_si128(h.as_mut_ptr().cast(), dcba);
-            _mm_storeu_si128(h[4..].as_mut_ptr().cast(), hgfe);
-        }
+        let (mut lo, mut hi) = ([0; 4], [0; 4]);
+        mem::store_u32(&mut lo, dcba);
+        mem::store_u32(&mut hi, hgfe);
+        let ([a, b, c, d], [e, f, g, hh]) = (lo, hi);
+        *h = [a, b, c, d, e, f, g, hh];
     }
 }
 
 /// ARMv8 SHA2 kernel (as Go's `sha256block_arm64.s`).
 #[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
 mod aarch64 {
     use super::K;
     use std::arch::aarch64::*;
@@ -265,6 +313,7 @@ mod aarch64 {
     }
 
     /// Run the kernel; `false` (h untouched) when the CPU lacks it.
+    #[allow(unsafe_code)]
     pub(super) fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) -> bool {
         if !available() {
             return false;
@@ -274,23 +323,43 @@ mod aarch64 {
         true
     }
 
+    /// 16-byte NEON loads and stores; the array reference proves the bounds.
+    #[allow(unsafe_code)]
+    mod mem {
+        use std::arch::aarch64::{uint8x16_t, uint32x4_t, vld1q_u8, vld1q_u32, vst1q_u32};
+
+        #[inline(always)]
+        pub(super) fn load_u8(a: &[u8; 16]) -> uint8x16_t {
+            // SAFETY: `a` is 16 readable bytes; neon is aarch64 baseline.
+            unsafe { vld1q_u8(a.as_ptr()) }
+        }
+
+        #[inline(always)]
+        pub(super) fn load_u32(a: &[u32; 4]) -> uint32x4_t {
+            // SAFETY: `a` is 4 readable, aligned u32; neon is aarch64 baseline.
+            unsafe { vld1q_u32(a.as_ptr()) }
+        }
+
+        #[inline(always)]
+        pub(super) fn store_u32(a: &mut [u32; 4], v: uint32x4_t) {
+            // SAFETY: `a` is 4 writable, aligned u32; neon is aarch64 baseline.
+            unsafe { vst1q_u32(a.as_mut_ptr(), v) }
+        }
+    }
+
     #[target_feature(enable = "sha2")]
     fn compress_sha2(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
-        // SAFETY: `h` holds 8 u32, so both 4-lane loads are in bounds.
-        let (mut s0, mut s1) = unsafe { (vld1q_u32(h.as_ptr()), vld1q_u32(h[4..].as_ptr())) };
+        let [a, b, c, d, e, f, g, hh] = *h;
+        let (mut s0, mut s1) = (mem::load_u32(&[a, b, c, d]), mem::load_u32(&[e, f, g, hh]));
         for block in blocks {
             let (save0, save1) = (s0, s1);
             let mut m = [vdupq_n_u32(0); 4];
-            for (j, mj) in m.iter_mut().enumerate() {
-                // SAFETY: 16 bytes at offset 16 * j < 64 of the 64-byte block.
-                let v = unsafe { vld1q_u8(block[16 * j..].as_ptr()) };
-                *mj = vreinterpretq_u32_u8(vrev32q_u8(v));
+            for (mj, bytes) in m.iter_mut().zip(block.as_chunks::<16>().0) {
+                *mj = vreinterpretq_u32_u8(vrev32q_u8(mem::load_u8(bytes)));
             }
-            for i in 0..16 {
+            for (i, k) in K.as_chunks::<4>().0.iter().enumerate() {
                 let cur = i % 4;
-                // SAFETY: K has 64 words and 4 * i + 4 <= 64.
-                let k = unsafe { vld1q_u32(K[4 * i..].as_ptr()) };
-                let wk = vaddq_u32(m[cur], k);
+                let wk = vaddq_u32(m[cur], mem::load_u32(k));
                 let prev0 = s0;
                 s0 = vsha256hq_u32(s0, s1, wk);
                 s1 = vsha256h2q_u32(s1, prev0, wk);
@@ -302,11 +371,11 @@ mod aarch64 {
             s0 = vaddq_u32(s0, save0);
             s1 = vaddq_u32(s1, save1);
         }
-        // SAFETY: `h` holds 8 u32, so both 4-lane stores are in bounds.
-        unsafe {
-            vst1q_u32(h.as_mut_ptr(), s0);
-            vst1q_u32(h[4..].as_mut_ptr(), s1);
-        }
+        let (mut lo, mut hi) = ([0; 4], [0; 4]);
+        mem::store_u32(&mut lo, s0);
+        mem::store_u32(&mut hi, s1);
+        let ([a, b, c, d], [e, f, g, hh]) = (lo, hi);
+        *h = [a, b, c, d, e, f, g, hh];
     }
 }
 
@@ -325,6 +394,30 @@ mod tests {
         let mut d = Digest::new();
         d.update(msg);
         d.finish()
+    }
+
+    const L: Limits = Limits { max_alloc: 0 };
+
+    struct Broken;
+
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// `hash` reads past its 16 KiB buffer, stops on the cancel flag and maps a failed read.
+    #[test]
+    fn hash_of_a_reader() {
+        let go = AtomicBool::new(false);
+        let msg = random(40_000, 11);
+        assert_eq!(hash(msg.as_slice(), &L, &go), Ok(sum(&msg)));
+        assert_eq!(hash(&[][..], &L, &go), Ok(sum(&[])));
+        assert_eq!(
+            hash(msg.as_slice(), &L, &AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(hash(Broken, &L, &go), Err(Error::Io(ErrorKind::BrokenPipe)));
     }
 
     fn xorshift(s: &mut u64) -> u8 {
@@ -495,16 +588,16 @@ mod tests {
     #[test]
     fn kernel_picks_hardware() {
         if std::env::var("VIDGATE_SIMD").is_ok_and(|v| v == "scalar") {
-            assert_eq!(kernel(), Kernel::Scalar);
+            assert_eq!(kernel(&L), Kernel::Scalar);
             return;
         }
         #[cfg(target_arch = "x86_64")]
         if x86::available() {
-            assert_eq!(kernel(), Kernel::ShaNi);
+            assert_eq!(kernel(&L), Kernel::ShaNi);
         }
         #[cfg(target_arch = "aarch64")]
         if aarch64::available() {
-            assert_eq!(kernel(), Kernel::Armv8);
+            assert_eq!(kernel(&L), Kernel::Armv8);
         }
     }
 }

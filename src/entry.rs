@@ -36,7 +36,7 @@ pub enum Fail {
     /// not progressive are outside it.
     NotAllowed([u8; 4]),
     /// A second child of a listed type. `hvcC`, `avcC` and `av1C` are one type, the codec
-    /// configuration.
+    /// configuration; `dvcC` and `dvvC` are one type, the Dolby Vision configuration.
     Repeated([u8; 4]),
 }
 
@@ -61,10 +61,10 @@ impl EntryCheck {
 /// The SampleEntry and VisualSampleEntry fields after the box header.
 const FIXED: u64 = 78;
 
-/// The listed child types, each allowed at most once; `avcC` and `av1C` count as `hvcC`.
-const LISTED: [&[u8; 4]; 11] = [
-    b"hvcC", b"dvcC", b"dvvC", b"colr", b"pasp", b"clap", b"mdcv", b"clli", b"amve", b"btrt",
-    b"fiel",
+/// The listed child types, each allowed at most once; `avcC` and `av1C` count as `hvcC`, and
+/// `dvvC` counts as `dvcC`.
+const LISTED: [&[u8; 4]; 10] = [
+    b"hvcC", b"dvcC", b"colr", b"pasp", b"clap", b"mdcv", b"clli", b"amve", b"btrt", b"fiel",
 ];
 
 /// Every sample entry of every video track (handler `vide`) of the file `src`, each walked as
@@ -186,7 +186,7 @@ fn own<R: Read + Seek>(
 }
 
 /// The allow-list and the at-most-once rule: the codec configuration (`hvcC`, `avcC` or
-/// `av1C`), `dvcC`, `dvvC`, `colr` of type `nclx` or `nclc`, `pasp`, `clap`, `mdcv`, `clli`,
+/// `av1C`), the Dolby Vision configuration (`dvcC` or `dvvC`), `colr` of type `nclx` or `nclc`, `pasp`, `clap`, `mdcv`, `clli`,
 /// `amve`, `btrt`, and a QuickTime `fiel` of one field (progressive); nothing else.
 fn allow<R: Read + Seek>(
     r: &mut R,
@@ -198,6 +198,7 @@ fn allow<R: Read + Seek>(
         boxes::check(cancel)?;
         let kind = match &c.kind {
             b"avcC" | b"av1C" => b"hvcC",
+            b"dvvC" => b"dvcC",
             k => k,
         };
         let Some(i) = LISTED.iter().position(|&l| l == kind) else {
@@ -292,6 +293,18 @@ mod tests {
         assert_eq!(
             fail(&[av1c(), bx(b"hvcC", &[1])]),
             Some(Fail::Repeated(*b"hvcC"))
+        );
+        // One Dolby Vision configuration of either kind; a second of either is repeated.
+        let dv = |kind: &[u8; 4]| bx(kind, &[0; 24]);
+        assert_eq!(fail(&[av1c(), dv(b"dvcC")]), None);
+        assert_eq!(fail(&[av1c(), dv(b"dvvC")]), None);
+        assert_eq!(
+            fail(&[av1c(), dv(b"dvcC"), dv(b"dvvC")]),
+            Some(Fail::Repeated(*b"dvvC"))
+        );
+        assert_eq!(
+            fail(&[av1c(), dv(b"dvvC"), dv(b"dvcC")]),
+            Some(Fail::Repeated(*b"dvcC"))
         );
         assert_eq!(
             fail(&[av1c(), colr(b"prof")]),
