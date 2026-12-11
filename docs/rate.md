@@ -93,7 +93,7 @@ sides to `S`. With `cap = None` (the full-resolution opt-in) the size is unchang
 The input is the source's chroma sample location type (H.265 or H.264 VUI); an absent
 `chroma_loc_info_present_flag` means type 0, so `None` stands only for an unspecified siting.
 Types 0 and 2 are kept, types 1, 3, 4 and 5 become 0 (the scaler resamples chroma to it), and
-`None` stays `None`. A type above 5 is `Unsupported(ChromaOrDepth)`. The scaler resamples
+`None` stays `None`. A type above 5 is `Unsupported(Colour)`. The scaler resamples
 exactly when the result differs from the input.
 
 ## Golden vectors

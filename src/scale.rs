@@ -33,13 +33,13 @@ pub fn size(width: u32, height: u32, cap: Option<u32>) -> Result<(u32, u32), Err
 /// unspecified siting). Types 0 and 2 are kept, 1, 3, 4 and 5 are resampled to 0, and `None`
 /// stays `None`. The scaler resamples exactly when the result differs from the input.
 ///
-/// Errors: `Unsupported(ChromaOrDepth)` for a type above 5.
+/// Errors: `Unsupported(Colour)` for a type above 5.
 pub fn siting(loc: Option<u8>) -> Result<Option<u8>, Error> {
     match loc {
         None => Ok(None),
         Some(0 | 1 | 3 | 4 | 5) => Ok(Some(0)),
         Some(2) => Ok(Some(2)),
-        Some(_) => Err(Error::Unsupported(Feature::ChromaOrDepth)),
+        Some(_) => Err(Error::Unsupported(Feature::Colour)),
     }
 }
 
@@ -61,6 +61,7 @@ mod tests {
         assert_eq!(size(1000, 1000, Some(360)), Ok((360, 360)));
         // The full-resolution opt-in keeps the source size.
         assert_eq!(size(3841, 2159, None), Ok((3841, 2159)));
+        assert_eq!(size(641, 361, None), Ok((641, 361)));
         let err = Err(Error::Unsupported(Feature::Size));
         assert_eq!(size(15, 100, Some(1080)), err);
         assert_eq!(size(4096, 2162, None), err);
@@ -75,7 +76,7 @@ mod tests {
             assert_eq!(siting(Some(loc)), Ok(want));
         }
         assert_eq!(siting(None), Ok(None));
-        let err = Err(Error::Unsupported(Feature::ChromaOrDepth));
+        let err = Err(Error::Unsupported(Feature::Colour));
         assert_eq!(siting(Some(6)), err);
         assert_eq!(siting(Some(255)), err);
     }

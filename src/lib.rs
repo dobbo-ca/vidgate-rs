@@ -57,8 +57,8 @@ pub enum Feature {
     VideoTrackCount,
     /// A short side outside 16..=2160, or a short-side cap outside 16..=1080.
     Size,
-    /// A chroma sample location type above 5.
-    ChromaOrDepth,
+    /// Colour metadata outside the allow-list: a chroma sample location type above 5.
+    Colour,
 }
 
 impl std::fmt::Display for Error {
