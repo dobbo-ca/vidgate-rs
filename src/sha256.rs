@@ -396,7 +396,7 @@ mod tests {
         d.finish()
     }
 
-    const L: Limits = Limits { max_alloc: 0 };
+    const L: Limits = Limits::new(0);
 
     struct Broken;
 

@@ -1,7 +1,8 @@
 # CI image: every check runs inside this Dockerfile, so CI and a local `docker buildx build` run the
-# same steps. The dependencies, isobmff-rs, av1-rs and hevc-rs, are git dependencies pinned by rev
-# in public GitHub repos. They are fetched in their own layer from the manifest and lockfile alone,
-# so only a change to those fetches again; every later step runs offline.
+# same steps. The dependencies, isobmff-rs, av1-rs, hevc-rs and yuvscale-rs, are git dependencies
+# pinned by rev in public GitHub repos (yuvscale-rs brings rayon from crates.io, pinned by the
+# lockfile). They are fetched in their own layer from the manifest and lockfile alone, so only a
+# change to those fetches again; every later step runs offline.
 FROM rust:1.99.1-bookworm AS toolchain
 RUN rustup component add rustfmt clippy
 WORKDIR /src
@@ -112,13 +113,70 @@ RUN --mount=type=cache,id=vidgate-copies-target,sharing=locked,target=/vidcopy/t
     find src tests -type f -exec touch {} + \
     && cargo test --release --locked --offline --features fixtures --test pipeline
 
-# The sample census and the sample-entry walk over every fixture and every copy, and the timing
-# checks of every copy against its source (tests/census.rs,
-# tests/entry.rs, tests/copies.rs).
+# The source hash fixtures (docs/testing.md, Reference source side): md5sum's digests of the
+# inputs of the MD5 test, and two HEVC movies of 204x64 and 204x116, which x265 codes with a
+# conformance window, with its CRC and checksum picture hash SEI (the fixtures above carry MD5).
+# The CRC movie is one row of 64x64 CTUs (below 64 rows ffmpeg sets smaller CTUs): x265 3.5
+# starts the chroma CRC again at every CTU row (FrameEncoder::initDecodedPictureHashSEI), so its
+# CRC of a taller picture is wrong. The tests compare the crate's hash with what coreutils and
+# x265 wrote, so no sum of these files is pinned.
+FROM fixture-tools AS hash-fixtures
+RUN mkdir /hash && cd /hash \
+    && a=abcdefghijklmnopqrstuvwxyz \
+    && for n in 55 56 63 64 119 120; do \
+         printf '%s' "$a$a$a$a$a" | head -c "$n" | md5sum | sed "s/ .*//; s/^/$n /"; \
+       done > md5sum.txt \
+    && cat md5sum.txt \
+    && ff='ffmpeg -nostdin -hide_banner -loglevel error -y' \
+    && mux='-fflags +bitexact -flags:v +bitexact -map_metadata -1 -tag:v hvc1 -f mov' \
+    && col='-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv' \
+    && x='pools=none:frame-threads=1:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited' \
+    && $ff -f lavfi -i testsrc2=size=204x64:rate=30 -frames:v 8 -pix_fmt yuv420p \
+         -c:v libx265 -preset fast $col -x265-params "$x:hash=2" $mux crop_crc.mov \
+    && $ff -f lavfi -i testsrc2=size=204x116:rate=60 -frames:v 12 -pix_fmt yuv420p10le \
+         -c:v libx265 -preset fast $col -x265-params "$x:hash=3:bframes=3" $mux crop_sum.mov
+
+# H.265 conformance streams with a decoded picture hash SEI on every picture (tests/conformance.txt:
+# set, name, size and SHA-256, from hevc-rs's tests/parity/corpus.toml), unpacked to one directory
+# per stream. The server may refuse curl's default user agent and answers a burst of requests with
+# short error pages, so a short or failed fetch is retried after a growing pause.
+FROM debian:12.0-slim AS conformance
+RUN rm -f /etc/apt/sources.list.d/debian.sources \
+    && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
+        > /etc/apt/sources.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && rm -rf /var/lib/apt/lists/*
+COPY tests/conformance.txt /conformance.txt
+RUN ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' \
+    && base=https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance \
+    && mkdir /zip /conformance \
+    && while read -r set name size sum; do \
+         try=0; \
+         while [ "$(stat -c %s "/zip/$name.zip" 2>/dev/null || echo 0)" != "$size" ]; do \
+           [ "$try" -lt 6 ] || { echo "$name: fetch failed" >&2; exit 1; }; \
+           sleep $((try * 30)); \
+           try=$((try + 1)); \
+           curl -fsSL --retry 3 -A "$ua" -o "/zip/$name.zip" "$base/$set/$name.zip" || rm -f "/zip/$name.zip"; \
+         done; \
+         echo "$sum  /zip/$name.zip" | sha256sum -c --quiet - || exit 1; \
+         unzip -q -j -o -C "/zip/$name.zip" '*.bit' '*.bin' '*.hevc' '*.265' -d "/conformance/$name" || true; \
+         [ -n "$(ls "/conformance/$name")" ] || { echo "$name: no bitstream" >&2; exit 1; }; \
+       done < /conformance.txt \
+    && rm -rf /zip \
+    && find /conformance -type f | sort
+
+# The sample census and the sample-entry walk over every fixture and every copy, the timing
+# checks of every copy against its source (tests/census.rs, tests/entry.rs, tests/copies.rs), and
+# the source side of the reference path and MD5 over the fixtures, the hash fixtures and the
+# conformance streams (the `fixture_` unit tests of src/reference.rs and src/md5.rs).
 FROM src AS fixture-tests
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies
-ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies
+COPY --from=hash-fixtures /hash /hash
+COPY --from=conformance /conformance /conformance
+ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies VIDGATE_HASH=/hash VIDGATE_CONFORMANCE=/conformance
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + \
-    && cargo test --locked --features fixtures --test census --test entry --test copies
+    && cargo test --locked --features fixtures --test census --test entry --test copies \
+    && cargo test --locked --features fixtures --lib fixture_

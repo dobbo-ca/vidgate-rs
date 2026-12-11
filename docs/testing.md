@@ -13,9 +13,9 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
   tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
-  and Copies, below).
+  and Copies, below), and the source side of the reference path (Reference source side, below).
 
-The dependencies, isobmff-rs, av1-rs and hevc-rs, are fetched by `cargo fetch --locked` in their
+The dependencies, isobmff-rs, av1-rs, hevc-rs and yuvscale-rs (which brings rayon), are fetched by `cargo fetch --locked` in their
 own image layer; every cargo step of the crate after it runs offline. The crate root denies
 `unsafe_code`, `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`; only the
 SHA-256 kernel dispatch functions and their load/store helper modules in `src/sha256.rs` allow
@@ -57,7 +57,10 @@ copies of av1-rs encodes and hand-written AV1 headers, the AV1 Annex A vectors, 
 and metadata vectors (with `src/sei.rs`: MDCV, CLL, the type table, dropped frames and
 presentation order), listed with every check bit in `docs/av1.md`. The record has them in
 `src/record.rs` (`copy_readable`, the `ftyp` rule, the codecs strings, the pass rule and the
-JSON form), listed in `docs/record.md`.
+JSON form), listed in `docs/record.md`. The reference path's source side has them in
+`src/reference.rs` (the split, ranks and pairing, crop offsets, the crop and scale and the
+uncropped hash of a synthetic picture, the buffers charged before the first push), `src/hash.rs`
+and `src/md5.rs`.
 
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
@@ -142,6 +145,26 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
 - `colour_refusals`: `check_av1` of `pq_mdcv_differ.mov` and `pq_boxes_differ.mov`, each against
   the `pq_boxes` copy (these sources have no copy of their own), is
   `Err(Unsupported(Colour))`: their MDCV or CLL SEI differs from their `mdcv` or `clli` box.
+
+## Reference source side (`src/reference.rs`, `src/md5.rs`, job `fixtures`)
+
+The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `fixtures` feature:
+
+- `reference::source` over `m4`, `m4a`, `hdr` (cap 360), `tapt` (cap 180) and `m4` with both
+  opt-ins on two threads: every picture matches its x265 MD5 hash SEI (`[N, -1]`), and the kept
+  frames are as many as `timing::check` keeps, in order, at the copy's size and the source depth.
+- The same over the two movies of the `hash-fixtures` stage (`VIDGATE_HASH`), both coded with a
+  conformance window (asserted): 204x64 with x265's CRC at 8 bits, and 204x116 with its checksum
+  at 10 bits, at 60 frames per second, scaled to a short side of 58. The CRC movie is one row of
+  CTUs, because x265 3.5 starts the chroma CRC again at every CTU row: its `hash=2` is wrong for
+  a taller picture, and the check fails such a source.
+- The cancel flag set while kept frame 4 is given stops the walk after five frames, and a
+  `max_alloc` of 1 MiB is `LimitExceeded` before any frame.
+- The twelve H.265 conformance streams of `tests/conformance.txt` (`VIDGATE_CONFORMANCE`, fetched
+  with size and SHA-256 checked): every picture carries a decoded picture hash SEI, and the
+  crate's hash of every uncropped picture matches it. They include 10-bit streams, unequal luma
+  and chroma depths, and pictures of 1920x1080 and 8440x1056.
+- MD5 of 55, 56, 63, 64, 119 and 120 bytes against GNU coreutils `md5sum`, run by the same stage.
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

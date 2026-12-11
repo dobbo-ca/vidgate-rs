@@ -8,7 +8,7 @@ x86-64 build fuses.
 ## API
 
 ```rust,ignore
-let mut s = Ssimulacra2::new(width, height, &Limits { max_alloc })?;   // buffers, once
+let mut s = Ssimulacra2::new(width, height, &Limits::new(max_alloc))?;   // buffers, once
 let score = s.score(Image::Rgb8(reference), Image::Rgb8(distorted), &cancel)?;
 ```
 

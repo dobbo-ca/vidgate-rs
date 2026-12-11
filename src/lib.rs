@@ -1,6 +1,7 @@
 //! A quality gate for video copies, in pure Rust. Its dependencies are isobmff-rs, the
-//! container parser it checks against, and av1-rs and hevc-rs, whose header readers give the
-//! bitstream facts of the copy and of the source.
+//! container parser it checks against, av1-rs and hevc-rs, whose header readers give the
+//! bitstream facts of the copy and of the source, and yuvscale-rs, the scaler of the reference
+//! path, where hevc-rs also decodes the source (`docs/reference.md`).
 //!
 //! - [`Ssimulacra2`]: SSIMULACRA2 as computed by the `ssimulacra2` tool of libjxl v0.11.2, ported
 //!   operation for operation (`docs/ssimulacra2.md`). One value holds the buffers for one frame
@@ -49,15 +50,15 @@ mod boxes;
 pub mod census;
 mod dolby;
 pub mod entry;
-// The source picture hash of the reference path (`docs/reference.md`); its caller comes with
-// the reference source path (step 2 of that plan).
-#[allow(dead_code)]
 mod hash;
 pub mod level;
-#[allow(dead_code)]
 mod md5;
 pub mod rate;
 pub mod record;
+// The source side of the reference path (`docs/reference.md`, step 2). Its caller,
+// `reference::check` inside `check_av1`, comes with step 4 of that plan.
+#[allow(dead_code)]
+mod reference;
 pub mod scale;
 mod sei;
 pub mod sha256;
@@ -71,8 +72,26 @@ pub use ssimulacra2::{Image, Ssimulacra2};
 /// Resource limits of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Bytes of working memory the call may allocate.
+    /// Bytes of working memory the call may allocate; past it the call is
+    /// [`Error::LimitExceeded`], never a passed check. The reference path splits it in fixed
+    /// parts: a 4K 10-bit source whose decoder holds at most about 10 pictures (references, the
+    /// current one and those waiting for output) needs 672 MiB with a short-side cap of 1080, and
+    /// 1608 MiB without one (`docs/reference.md`, Memory), and the process needs more than that.
     pub max_alloc: usize,
+    /// The most threads a call may use, the calling thread included; 0 is read as 1. The
+    /// reference path (`docs/reference.md`) gives it to hevc-rs and to yuvscale-rs, which run one
+    /// after another; every other check runs on the calling thread. [`Limits::new`] sets 1.
+    pub max_threads: usize,
+}
+
+impl Limits {
+    /// `max_alloc` bytes on the calling thread only (`max_threads` 1).
+    pub const fn new(max_alloc: usize) -> Limits {
+        Limits {
+            max_alloc,
+            max_threads: 1,
+        }
+    }
 }
 
 /// The copy's parameters, the same values the encoder was given.
@@ -131,7 +150,9 @@ pub enum Error {
     /// hevc-rs finds invalid, a source sample whose NAL unit lengths or headers do not parse, an
     /// SEI NAL unit (in a sample or in the `hvcC`) that is not whole `sei_message()`s followed by
     /// exactly the 0x80 trailing byte, an MDCV SEI message other than 24 bytes or a CLL one other
-    /// than 4.
+    /// than 4; for the reference path (`docs/reference.md`), a decoded picture hash payload other
+    /// than `1 + 3 * n` bytes, two hashes of one picture and type that differ, a hash outside a
+    /// picture, or a source sample that hevc-rs finds invalid.
     Malformed,
     /// isobmff-rs cannot parse the file; the text is its error class (`truncated`, `malformed`,
     /// `no-moov`, ...).
@@ -149,13 +170,16 @@ pub enum Feature {
     /// of the source before the last presentation time (or at or before 0 with no edit list), or
     /// an empty edit that shifts a video or audio track whose next edit starts past media time 0
     /// (or with a movie timescale of 0); for [`tracks::check`], an empty edit on any track that
-    /// is not video in a movie of timescale 0.
+    /// is not video in a movie of timescale 0; for the reference path, a source sample that gives
+    /// other than one decoded picture, or decoded pictures that come out in an order other than
+    /// presentation order (equal presentation times included).
     Timing,
     /// No video track, or no video samples.
     VideoTrackCount,
     /// A short side outside 16..=2160, or a short-side cap outside 16..=1080; for `av1::check`,
     /// also the hevc-rs size limits of the `hvcC` probe, or an SPS in the `hvcC` or a sample with
-    /// another cropped size.
+    /// another cropped size; for the reference path, a decoded picture of another cropped size or
+    /// a conformance window that leaves no sample.
     Size,
     /// Colour metadata outside the allow-list: a chroma sample location type above 5; for
     /// [`av1::check`], also no VUI, VUI code points outside the allow-list, or a `colr` that
@@ -190,7 +214,9 @@ pub enum Feature {
     ChromaOrDepth,
     /// An SEI message the copy does not carry (`docs/av1.md`, Metadata): a `payloadType` other
     /// than 0, 1, 3, 5, 6, 129, 130, 132, 136, 137, 144, 147 and 148, an ITU-T T.35 message
-    /// other than Dolby Vision's, or a mastering display value AV1 cannot hold.
+    /// other than Dolby Vision's, or a mastering display value AV1 cannot hold; for the reference
+    /// path, a decoded picture hash with a reserved `hash_type`, or one past the 1 MiB of SEI a
+    /// picture may hold.
     Sei,
 }
 

@@ -224,9 +224,7 @@ mod tests {
     use crate::boxes::build::*;
     use std::io::Cursor;
 
-    const L: Limits = Limits {
-        max_alloc: 64 << 20,
-    };
+    const L: Limits = Limits::new(64 << 20);
 
     fn run(f: &[u8], limits: &Limits) -> Result<Census, Error> {
         census(Cursor::new(f), limits, &AtomicBool::new(false))
@@ -367,13 +365,10 @@ mod tests {
     #[test]
     fn limits_and_cancel() {
         let f = movie(&[10, 11, 12], moof);
-        assert_eq!(run(&f, &Limits { max_alloc: 0 }), Err(Error::LimitExceeded));
+        assert_eq!(run(&f, &Limits::new(0)), Err(Error::LimitExceeded));
         // Room for the own tallies and trex defaults only: isobmff-rs runs out.
         let own = 4 * size_of::<Tally>() + 4 * size_of::<(u32, u32)>();
-        assert_eq!(
-            run(&f, &Limits { max_alloc: own }),
-            Err(Error::LimitExceeded)
-        );
+        assert_eq!(run(&f, &Limits::new(own)), Err(Error::LimitExceeded));
         assert_eq!(
             census(Cursor::new(&f), &L, &AtomicBool::new(true)),
             Err(Error::Cancelled)

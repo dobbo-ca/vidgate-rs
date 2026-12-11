@@ -551,7 +551,7 @@ pub fn au_size(
 mod tests {
     use super::*;
 
-    const L: Limits = Limits { max_alloc: 0 };
+    const L: Limits = Limits::new(0);
 
     fn t(ts: u32, g_min: Option<i128>, s_max: u32) -> Timing {
         Timing { ts, g_min, s_max }

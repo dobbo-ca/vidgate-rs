@@ -92,9 +92,7 @@ fn run(reference: &str, distorted: &str) -> Result<f64, String> {
     if (a.width, a.height) != (b.width, b.height) {
         return Err("image size mismatch".to_string());
     }
-    let limits = Limits {
-        max_alloc: usize::MAX,
-    };
+    let limits = Limits::new(usize::MAX);
     let mut scorer = Ssimulacra2::new(a.width, a.height, &limits).map_err(|e| e.to_string())?;
     scorer
         .score(a.image(), b.image(), &AtomicBool::new(false))

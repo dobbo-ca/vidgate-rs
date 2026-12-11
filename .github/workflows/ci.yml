@@ -68,7 +68,9 @@ jobs:
           test "$(cat oracle/status)" = 0
   # The fixtures (vidcopy-rs's tests/fixtures/make.sh at a pinned commit, checked against its
   # SHA256SUMS), the AV1 copies that vidcopy-rs makes of them at a pinned commit, and the sample
-  # census and sample-entry walk over both (docs/testing.md).
+  # census and sample-entry walk over both, and the source side of the reference path over the
+  # fixtures, two cropped movies and the H.265 conformance streams of tests/conformance.txt
+  # (docs/testing.md).
   fixtures:
     runs-on: ubuntu-24.04
     timeout-minutes: 60

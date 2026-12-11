@@ -178,4 +178,31 @@ mod tests {
             assert_eq!(k, want, "K[{i}]");
         }
     }
+
+    /// The digests GNU coreutils `md5sum` gives for the first `n` bytes of the alphabet repeated,
+    /// at the padding edges 55, 56, 63, 64, 119 and 120 (`md5sum.txt` of the `hash-fixtures` CI
+    /// stage, in `VIDGATE_HASH`): one-shot and in split updates.
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_md5sum_known_answers() {
+        let dir = std::env::var_os("VIDGATE_HASH").expect("VIDGATE_HASH");
+        let path = std::path::Path::new(&dir).join("md5sum.txt");
+        let text = std::fs::read_to_string(path).expect("md5sum.txt");
+        let data: Vec<u8> = (0..120u8).map(|i| b'a' + i % 26).collect();
+        let mut lens = Vec::new();
+        for line in text.lines() {
+            let (n, want) = line.split_once(' ').expect(line);
+            let n: usize = n.parse().expect(line);
+            assert_eq!(md5(&data[..n]), want, "len {n}");
+            for step in [1, 3, 17, 63, 64, 65] {
+                let mut m = Md5::new();
+                for chunk in data[..n].chunks(step) {
+                    m.update(chunk);
+                }
+                assert_eq!(hex(&m.finish()), want, "len {n} step {step}");
+            }
+            lens.push(n);
+        }
+        assert_eq!(lens, [55, 56, 63, 64, 119, 120]);
+    }
 }

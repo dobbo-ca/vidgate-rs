@@ -58,9 +58,7 @@ const TEN_BIT: [bool; 13] = [
     false, false, true, false, false, false, true, false, false, false, true, true, true,
 ];
 
-const LIMITS: Limits = Limits {
-    max_alloc: 64 << 20,
-};
+const LIMITS: Limits = Limits::new(64 << 20);
 
 /// The parameters vidcopy-rs made a copy with: its cap, no opt-in, quality 85, first try.
 fn params(cap: u32) -> Params {

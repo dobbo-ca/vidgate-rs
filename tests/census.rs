@@ -41,14 +41,8 @@ fn open(name: &str) -> BufReader<File> {
 fn census_agrees_on_every_fixture() {
     let cancel = AtomicBool::new(false);
     for (name, video) in FIXTURES {
-        let c = vidgate::census::census(
-            open(name),
-            &Limits {
-                max_alloc: 64 << 20,
-            },
-            &cancel,
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let c = vidgate::census::census(open(name), &Limits::new(64 << 20), &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(c.pass(), "{name}: {c:?}");
         assert!(!c.own.is_empty(), "{name}");
         assert!(
