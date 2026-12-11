@@ -10,10 +10,10 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use vidgate::{Limits, Params};
+use vidgate::{Error, Feature, Limits, Params};
 
 /// Every copy, with its video sample count (the kept frames).
-const COPIES: [(&str, u64); 7] = [
+const COPIES: [(&str, u64); 13] = [
     ("m4.av1.mp4", 60),
     ("m4a.av1.mp4", 60),
     ("hdr.av1.mp4", 30),
@@ -21,11 +21,17 @@ const COPIES: [(&str, u64); 7] = [
     ("m4a_full.av1.mp4", 60),
     ("tapt.av1.mp4", 3),
     ("hdr_boxes.av1.mp4", 3),
+    ("unspec.av1.mp4", 3),
+    ("bt601_625.av1.mp4", 3),
+    ("bt601_525.av1.mp4", 3),
+    ("pq.av1.mp4", 3),
+    ("pq_sei.av1.mp4", 3),
+    ("pq_boxes.av1.mp4", 3),
 ];
 
 /// The source fixture of each copy, in the order of `COPIES`, and whether it has an audio track
 /// (the `_full` fixtures carry AAC).
-const SOURCES: [(&str, bool); 7] = [
+const SOURCES: [(&str, bool); 13] = [
     ("m4.mov", false),
     ("m4a.mov", false),
     ("hdr.mov", false),
@@ -33,13 +39,24 @@ const SOURCES: [(&str, bool); 7] = [
     ("m4a_full.mp4", true),
     ("tapt.mov", false),
     ("hdr_boxes.mov", false),
+    ("unspec.mov", false),
+    ("bt601_625.mov", false),
+    ("bt601_525.mov", false),
+    ("pq.mov", false),
+    ("pq_sei.mov", false),
+    ("pq_boxes.mov", false),
 ];
 
 /// The short-side cap each copy was made with.
-const CAPS: [u32; 7] = [360, 360, 360, 360, 360, 180, 360];
+const CAPS: [u32; 13] = [
+    360, 360, 360, 360, 360, 180, 360, 360, 360, 360, 360, 360, 360,
+];
 
-/// The copies of the 10-bit sources (`hdr`, `hdr_boxes`), in the order of `COPIES`.
-const TEN_BIT: [bool; 7] = [false, false, true, false, false, false, true];
+/// The copies of the 10-bit sources (`hdr`, `hdr_boxes`, `pq`, `pq_sei`, `pq_boxes`), in the
+/// order of `COPIES`.
+const TEN_BIT: [bool; 13] = [
+    false, false, true, false, false, false, true, false, false, false, true, true, true,
+];
 
 const LIMITS: Limits = Limits {
     max_alloc: 64 << 20,
@@ -128,12 +145,18 @@ fn timing_passes_on_every_copy() {
 fn tracks_pass_on_every_copy() {
     let cancel = AtomicBool::new(false);
     // The `sidx`, `rotation` and `dolby` summaries of each copy.
-    let want: [[[i64; 2]; 3]; 7] = [
+    let want: [[[i64; 2]; 3]; 13] = [
         [[1, 0], [1, 0], [60, 0]],
         [[1, 0], [1, 0], [60, 0]],
         [[1, 0], [1, 0], [30, 0]],
         [[2, 0], [2, 0], [120, 0]],
         [[1, 0], [2, 0], [60, 0]],
+        [[1, 0], [1, 0], [3, 0]],
+        [[1, 0], [1, 0], [3, 0]],
+        [[1, 0], [1, 0], [3, 0]],
+        [[1, 0], [1, 0], [3, 0]],
+        [[1, 0], [1, 0], [3, 0]],
+        [[1, 0], [1, 0], [3, 0]],
         [[1, 0], [1, 0], [3, 0]],
         [[1, 0], [1, 0], [3, 0]],
     ];
@@ -155,9 +178,25 @@ fn tracks_pass_on_every_copy() {
 /// at the short-side cap each copy was made with.
 #[test]
 fn av1_passes_on_every_copy() {
+    // The VUI code points `(primaries, transfer, matrix)` of each copy's source, from `make.sh`.
+    const CODES: [(i64, i64, i64); 13] = [
+        (1, 1, 1),
+        (1, 1, 1),
+        (9, 18, 9),
+        (1, 1, 1),
+        (1, 1, 1),
+        (1, 1, 1),
+        (9, 18, 9),
+        (2, 2, 2),
+        (5, 6, 5),
+        (6, 6, 6),
+        (9, 16, 9),
+        (9, 16, 9),
+        (9, 16, 9),
+    ];
     let cancel = AtomicBool::new(false);
     // The `level` summary of each copy: pass, and the declared `seq_level_idx`.
-    let want: [[i64; 2]; 7] = [
+    let want: [[i64; 2]; 13] = [
         [0, 1],
         [0, 1],
         [0, 1],
@@ -166,11 +205,18 @@ fn av1_passes_on_every_copy() {
         // Level 2.0: the level table's lowest level that holds the small `tapt` copy.
         [0, 0],
         [0, 1],
+        // The six colour copies are 3 frames at 320x180: level 2.0.
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
     ];
-    for (((source, _), (name, _)), (cap, level)) in SOURCES
+    for (((source, _), (name, _)), ((cap, level), (p, t, m))) in SOURCES
         .into_iter()
         .zip(COPIES)
-        .zip(CAPS.into_iter().zip(want))
+        .zip(CAPS.into_iter().zip(want).zip(CODES))
     {
         let a = vidgate::av1::check(fixture(source), open(name), &params(cap), &LIMITS, &cancel)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -180,6 +226,8 @@ fn av1_passes_on_every_copy() {
             assert!(c.ran && c.pass, "{name}: {a:?}");
         }
         assert_eq!(a.level.summary, level, "{name}");
+        // The copy carries the source's code points, all of limited range.
+        assert_eq!(a.colour.summary, [0, p << 33 | t << 17 | m << 1], "{name}");
     }
 }
 
@@ -267,5 +315,23 @@ fn check_av1_on_every_copy() {
             r.to_json().starts_with("{\"v\":1,\"rendition\":\"av1\","),
             "{name}"
         );
+    }
+}
+
+/// A source whose MDCV or CLL SEI differs from its `mdcv` or `clli` box is refused as `Colour`,
+/// whatever the copy. The sources have no copy, so each is paired with the copy of the source
+/// whose SEI they share.
+#[test]
+fn colour_refusals() {
+    let cancel = AtomicBool::new(false);
+    for source in ["pq_mdcv_differ.mov", "pq_boxes_differ.mov"] {
+        let r = vidgate::check_av1(
+            fixture(source),
+            open("pq_boxes.av1.mp4"),
+            &params(360),
+            &LIMITS,
+            &cancel,
+        );
+        assert_eq!(r.err(), Some(Error::Unsupported(Feature::Colour)), "{source}");
     }
 }

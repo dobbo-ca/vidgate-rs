@@ -11,7 +11,7 @@ use vidgate::Limits;
 
 /// Every fixture of the recipe, with the sample count of its first track (video) when it is a
 /// MOV file of video only, or `None`.
-const FIXTURES: [(&str, Option<u64>); 12] = [
+const FIXTURES: [(&str, Option<u64>); 18] = [
     ("m4.mov", Some(120)),
     ("m4a.mov", Some(120)),
     ("hdr.mov", Some(30)),
@@ -24,6 +24,12 @@ const FIXTURES: [(&str, Option<u64>); 12] = [
     ("m4_8s.mov", Some(480)),
     ("tapt.mov", Some(3)),
     ("hdr_boxes.mov", Some(3)),
+    ("bt601_625.mov", Some(3)),
+    ("bt601_525.mov", Some(3)),
+    ("pq_sei.mov", Some(3)),
+    ("pq_boxes.mov", Some(3)),
+    ("pq_boxes_differ.mov", Some(3)),
+    ("pq_mdcv_differ.mov", Some(3)),
 ];
 
 fn open(name: &str) -> BufReader<File> {

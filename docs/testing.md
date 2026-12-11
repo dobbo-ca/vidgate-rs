@@ -67,13 +67,15 @@ reader (cancel and a failed read), and the kernel parity and dispatch tests list
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`c9019c194c37cd8e21eb7d895ccd2bd522618b11` (a file fetch, not a Cargo dependency). The `fixtures`
+`3e70de09e93bea9e54dfa2f535dcd5f7481245a1` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, the pins of vidcopy-rs's own fixture
 stage), and the script checks every file against `SHA256SUMS`, so a different file fails the job.
 The fixtures are small synthetic HEVC movies from ffmpeg's `testsrc2`: MOV files of video only,
 with PCM audio and with two video tracks, MP4 files with AAC audio and `udta`/`meta`, an HLG file,
-a file with a `tapt` and an HLG file with `mdcv` and `clli` boxes.
+a file with a `tapt`, an HLG file with `mdcv` and `clli` boxes, files with BT.601 625-line and
+525-line colour codes, PQ files whose HDR metadata is in SEI messages, in boxes, or in both, and
+two PQ files whose SEI differs from the boxes (`pq_boxes_differ.mov`, `pq_mdcv_differ.mov`).
 
 The `fixture-tests` stage puts them in `/fixtures` (`VIDGATE_FIXTURES`) and runs the two tests,
 which need the `fixtures` feature, so a plain `cargo test` skips them:
@@ -87,21 +89,23 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `c9019c194c37cd8e21eb7d895ccd2bd522618b11` (the same commit as the fixture recipe) and
+commit `3e70de09e93bea9e54dfa2f535dcd5f7481245a1` (the same commit as the fixture recipe) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
 
 The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and runs
-`tests/copies.rs` over the seven copies (`m4`, `m4a`, `hdr`, `m4_full`, `m4a_full`, `tapt`,
-`hdr_boxes`, each `<stem>.av1.mp4`; the `tapt` copy is scaled to a short side of 180):
+`tests/copies.rs` over the thirteen copies (`m4`, `m4a`, `hdr`, `m4_full`, `m4a_full`, `tapt`,
+`hdr_boxes`, `unspec`, `bt601_625`, `bt601_525`, `pq`, `pq_sei`, `pq_boxes`, each
+`<stem>.av1.mp4`; the `tapt` copy is scaled to a short side of 180):
 
 - the census of every copy passes, and the video track (the first track) has the kept frame
-  count (60, 60, 30, 120, 60, 3 and 3) with a non-zero byte total;
+  count (60, 60, 30, 120, 60, then 3 for each of the other eight) with a non-zero byte total;
 - every copy has one video sample entry, `av01` with an `av1C`, and it passes the sample-entry
   walk;
 - `timing::check` of each copy against its source fixture (`m4.mov`, `m4a.mov`, `hdr.mov`,
-  `m4_full.mp4`, `m4a_full.mp4`, `tapt.mov`, `hdr_boxes.mov`) without the full-frame-rate
+  `m4_full.mp4`, `m4a_full.mp4`, `tapt.mov`, `hdr_boxes.mov`, `unspec.mov`, `bt601_625.mov`,
+  `bt601_525.mov`, `pq.mov`, `pq_sei.mov`, `pq_boxes.mov`) without the full-frame-rate
   opt-in, as vidcopy-rs made them: `frame_count`, `pts`, `edit_list` and `av_offset` all run and
   pass, `frame_count` is `[K, K]` with K the kept frame count above, and `av_offset` compares the
   video track plus the AAC track of the two `_full` fixtures;
@@ -109,27 +113,35 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   `metadata` included (the QuickTime data handler in the `minf` of the MOV sources is left out
   of a copy, `docs/tracks.md`), `aperture` on the scaled `tapt` copy, and `entry` on the
   `mdcv`/`clli` boxes of the `hdr_boxes` copy. The `sidx` summaries are `[1, 0]`, `[1, 0]`,
-  `[1, 0]`, `[2, 0]`, `[1, 0]`, `[1, 0]` and `[1, 0]` (references), the `rotation` summaries
-  `[1, 0]`, `[1, 0]`, `[1, 0]`, `[2, 0]`, `[2, 0]`, `[1, 0]` and `[1, 0]` (tracks compared), and
-  the `dolby` summaries `[60, 0]`, `[60, 0]`, `[30, 0]`, `[120, 0]`, `[60, 0]`, `[3, 0]` and
-  `[3, 0]` (samples scanned);
+  `[1, 0]`, `[2, 0]`, `[1, 0]`, `[1, 0]` and `[1, 0]`, then `[1, 0]` for each of the six colour
+  copies (references), the `rotation` summaries `[1, 0]`, `[1, 0]`, `[1, 0]`, `[2, 0]`, `[2, 0]`,
+  `[1, 0]` and `[1, 0]`, then `[1, 0]` for each of the six (tracks compared), and the `dolby`
+  summaries `[60, 0]`, `[60, 0]`, `[30, 0]`, `[120, 0]`, `[60, 0]`, `[3, 0]` and `[3, 0]`, then
+  `[3, 0]` for each of the six (samples scanned);
 - `av1::check` of each copy against its source fixture with the parameters it was made with
   (cap 360, and 180 for `tapt`, without the rate opt-in, quality 85, first try): every check
   runs and passes, `metadata` included (the source SEI as metadata OBUs), and the `level`
   summary is `[0, 1]` (level 2.1) for the six 640x360 copies and `[0, 0]` (level 2.0, the lowest
-  level the level table allows for the small `tapt` copy);
+  level the level table allows for the small `tapt` copy and the six 320x180 colour copies). The
+  `colour` summary is the source's code points, all limited range: 1, 1, 1 for the BT.709 copies,
+  9, 18, 9 for the HLG copies (`hdr`, `hdr_boxes`), 2, 2, 2 for `unspec`, 5, 6, 5 for
+  `bt601_625`, 6, 6, 6 for `bt601_525` and 9, 16, 9 for the three PQ copies;
 - `check_av1` of each copy against its source fixture with the same parameters: an `Ok` record
   whose every check runs and passes, `copy_readable` and `ftyp` included, while the reference
   checks do not run, so `pass()` is false. `ftyp` is `iso5` (`[0, 5]`) for the video-only copies
   and `iso6` (`[0, 6]`) for the two `_full` copies, whose AAC `roll` group the copy carries as an
   `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality ladder of the
-  copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the 10-bit `hdr` and
-  `hdr_boxes`), `lowered` is at most the frame count, and the sizes are the file lengths. The
-  video codecs string is `av01.0.LLM.DD` with the copy's declared level (`01`, `00` for `tapt`)
-  and depth (`08`, `10` for `hdr` and `hdr_boxes`); the two `_full` copies have one audio string,
-  `mp4a.40.2` (ffmpeg's AAC encoder writes AAC-LC), the others none. No metadata item path is
-  kept, since the copy's metadata equals the source's, and the copy's item count is 0: the
-  fixtures set no tag (the MOV ones drop all metadata, the MP4 ones are written bit-exact).
+  copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the 10-bit `hdr`,
+  `hdr_boxes`, `pq`, `pq_sei` and `pq_boxes`), `lowered` is at most the frame count, and the
+  sizes are the file lengths. The video codecs string is `av01.0.LLM.DD` with the copy's declared
+  level (`01`, `00` for `tapt` and the six colour copies) and depth (`08`, `10` for the five
+  10-bit copies); the two `_full` copies have one audio string, `mp4a.40.2` (ffmpeg's AAC encoder
+  writes AAC-LC), the others none. No metadata item path is kept, since the copy's metadata
+  equals the source's, and the copy's item count is 0: the fixtures set no tag (the MOV ones drop
+  all metadata, the MP4 ones are written bit-exact).
+- `colour_refusals`: `check_av1` of `pq_mdcv_differ.mov` and `pq_boxes_differ.mov`, each against
+  the `pq_boxes` copy (these sources have no copy of their own), is
+  `Err(Unsupported(Colour))`: their MDCV or CLL SEI differs from their `mdcv` or `clli` box.
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

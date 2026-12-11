@@ -19,7 +19,7 @@ use crate::level::{self, Av1Level, Codec};
 use crate::rate::{self, Gaps, Keep, Order};
 use crate::timing::{self, Fails, SKIPPED, int, movie};
 use crate::tracks::is_video;
-use crate::{Check, Error, Feature, Limits, Params, scale, sei};
+use crate::{Check, Error, Feature, Limits, Params, entry, scale, sei};
 
 const SAMPLE_ENTRY: Error = Error::Unsupported(Feature::SampleEntryBox);
 const CODEC: Error = Error::Unsupported(Feature::Codec);
@@ -178,9 +178,10 @@ struct Source {
 /// `Unsupported(DolbyVision)` for a Dolby Vision T.35 SEI, `Unsupported(Sei)` for a
 /// `payloadType` outside the table or an MDCV value AV1 cannot hold, and for the SPS a picture
 /// uses: `Unsupported(ChromaOrDepth)` for another format or depth, `Unsupported(Size)` for
-/// another cropped size, `Unsupported(Colour)` for no VUI or another colour (`docs/av1.md`). For
-/// either file: [`Error::Container`], [`Error::LimitExceeded`], [`Error::Cancelled`],
-/// [`Error::Io`].
+/// another cropped size, `Unsupported(Colour)` for no VUI or another colour (`docs/av1.md`);
+/// `Unsupported(Colour)` for an MDCV or CLL SEI whose payload differs from the source entry's
+/// `mdcv` or `clli` payload. For either file: [`Error::Container`], [`Error::LimitExceeded`],
+/// [`Error::Cancelled`], [`Error::Io`].
 pub fn check<S: Read + Seek, C: Read + Seek>(
     mut source: S,
     copy: C,
@@ -192,7 +193,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let opt_in = params.full_frame_rate;
     let mut budget = limits.max_alloc;
     let src_movie = movie(&mut source, &mut budget, cancel)?;
-    let (src, scan) = source_checks(&mut source, &src_movie, params.short_side_cap, budget)?;
+    let (src, scan) =
+        source_checks(&mut source, &src_movie, params.short_side_cap, budget, cancel)?;
     rate::charge::<u8>(scan.held(), &mut budget)?;
     let video = src_movie
         .tracks
@@ -479,6 +481,7 @@ fn source_checks<R: Read + Seek>(
     src: &Movie,
     cap: Option<u32>,
     budget: usize,
+    cancel: &AtomicBool,
 ) -> Result<(Source, sei::Scan), Error> {
     let mut videos = src.tracks.iter().filter(|t| is_video(t));
     let (Some(video), None) = (videos.next(), videos.next()) else {
@@ -513,9 +516,9 @@ fn source_checks<R: Read + Seek>(
         return Err(CHROMA);
     }
     let vui = info.vui.ok_or(COLOUR)?;
-    let allowed = matches!(vui.colour_primaries, 1 | 9)
-        && matches!(vui.transfer_characteristics, 1 | 13 | 14 | 15 | 18)
-        && matches!(vui.matrix_coeffs, 1 | 9);
+    let allowed = matches!(vui.colour_primaries, 1 | 2 | 5 | 6 | 9)
+        && matches!(vui.transfer_characteristics, 1 | 2 | 6 | 13 | 14 | 15 | 16 | 18)
+        && matches!(vui.matrix_coeffs, 1 | 2 | 5 | 6 | 9);
     if !allowed {
         return Err(COLOUR);
     }
@@ -531,12 +534,28 @@ fn source_checks<R: Read + Seek>(
         return Err(SAMPLE_ENTRY);
     }
     let copy_size = scale::size(size.0, size.1, cap)?;
+    let mut left = budget.saturating_sub(bytes.len());
+    let walk = entry::walk(r, entry.range, &mut left, cancel)?;
+    let mut hdr: [Option<Vec<u8>>; 2] = [None, None];
+    for (slot, kind) in hdr.iter_mut().zip([b"mdcv", b"clli"]) {
+        let Some(c) = walk.children.iter().find(|c| c.kind == *kind) else {
+            continue;
+        };
+        let payload = Extent {
+            offset: c.offset.saturating_add(8),
+            length: c.length.saturating_sub(8),
+        };
+        let mut v = Vec::new();
+        read_into(r, payload, &mut v, left)?;
+        left = left.saturating_sub(v.len());
+        *slot = Some(v);
+    }
     let first = sei::First {
         depth: info.bit_depth_luma,
         size,
         colour: sei::colour(&vui),
     };
-    let scan = sei::Scan::new(&bytes, first, budget.saturating_sub(bytes.len()))?;
+    let scan = sei::Scan::new(&bytes, first, hdr, budget.saturating_sub(bytes.len()))?;
     let s = Source {
         depth: info.bit_depth_luma,
         vui,
@@ -1816,7 +1835,7 @@ pub(crate) mod tests {
             ..SPS
         };
         assert_eq!(run(&with(still), Some(24)), err(Feature::ChromaOrDepth));
-        // No VUI, primaries 5, chroma sample location type 6.
+        // No VUI, primaries 4, chroma sample location type 6.
         let vui = |codes: (u8, u8, u8), loc: Option<u32>| {
             Some(Vui {
                 full_range: false,
@@ -1824,10 +1843,41 @@ pub(crate) mod tests {
                 loc,
             })
         };
-        for v in [None, vui((5, 1, 1), None), vui((1, 1, 1), Some(6))] {
+        for v in [None, vui((4, 1, 1), None), vui((1, 1, 1), Some(6))] {
             let s = Sps { vui: v, ..SPS };
             assert_eq!(run(&with(s), Some(24)), err(Feature::Colour));
         }
+        // Each code point on its own, the other two at 1, over 0..=19: only the allow-list
+        // passes.
+        let allowed: [&[u8]; 3] = [
+            &[1, 2, 5, 6, 9],
+            &[1, 2, 6, 13, 14, 15, 16, 18],
+            &[1, 2, 5, 6, 9],
+        ];
+        for (field, list) in allowed.into_iter().enumerate() {
+            for code in 0..=19u8 {
+                let mut codes = [1, 1, 1];
+                codes[field] = code;
+                let s = Sps {
+                    vui: vui((codes[0], codes[1], codes[2]), None),
+                    ..SPS
+                };
+                let want = if list.contains(&code) {
+                    Ok(())
+                } else {
+                    err(Feature::Colour)
+                };
+                assert_eq!(run(&with(s), Some(24)), want, "field {field} code {code}");
+            }
+        }
+        // A VUI with no colour description is 2, 2, 2, which passes.
+        let plain = Some(Vui {
+            full_range: false,
+            codes: None,
+            loc: None,
+        });
+        let s = Sps { vui: plain, ..SPS };
+        assert_eq!(run(&with(s), Some(24)), Ok(()));
         // A `colr` that differs from the VUI, and one that matches.
         for c in [nclx(1, 1, 9, false), nclx(1, 1, 1, true), nclc(1, 1, 9)] {
             assert_eq!(run(&source_of(&SPS, &[c]), Some(24)), err(Feature::Colour));
@@ -1838,6 +1888,38 @@ pub(crate) mod tests {
         let short = Sps { height: 40, ..SPS };
         assert_eq!(run(&with(short), Some(24)), err(Feature::SampleEntryBox));
         assert_eq!(run(&source(), Some(8)), err(Feature::Size));
+    }
+
+    #[test]
+    fn colour_codes_pass() {
+        // A VUI with no colour description reads as 2, 2, 2 and the copy's sequence header
+        // carries the same.
+        for (p, t, m, described) in [
+            (2, 2, 2, false),
+            (5, 6, 5, true),
+            (6, 6, 6, true),
+            (9, 16, 9, true),
+        ] {
+            let vui = Some(Vui {
+                full_range: false,
+                codes: described.then_some((p, t, m)),
+                loc: None,
+            });
+            let src = source_of(&Sps { vui, ..SPS }, &[]);
+            let color = ColorInfo {
+                color_primaries: p,
+                transfer_characteristics: t,
+                matrix_coefficients: m,
+                ..BT709
+            };
+            let e = enc_with(32, 24, 8, color);
+            let mut c = spec(&e);
+            c.colr = (p.into(), t.into(), m.into(), false);
+            let a = go(&src, &write(&src, &c)).unwrap();
+            pass_but(&a, &[]);
+            let packed = (i64::from(p) << 33) | (i64::from(t) << 17) | (i64::from(m) << 1);
+            assert_eq!(a.colour, ok(0, packed), "{p} {t} {m}");
+        }
     }
 
     #[test]
@@ -2556,6 +2638,85 @@ pub(crate) mod tests {
         // No SEI, no metadata.
         let a = go(&source(), &write(&source(), &spec(&enc()))).unwrap();
         assert_eq!(a.metadata, ok(0, -1));
+    }
+
+    #[test]
+    fn mdcv_clli_boxes() {
+        let fixed = write(&source(), &spec(&enc()));
+        let plain = au(&[&SLICE[..]]);
+        let three = vec![plain.clone(); 3];
+        let m = bt2020();
+        let (pass, colour) = (Ok(()), Err(Error::Unsupported(Feature::Colour)));
+        // A source with the SEI messages `pre` in its `hvcC`, the payloads of its `mdcv` and
+        // `clli` boxes and `samples` `gap` ticks apart, against the fixed copy.
+        let run = |pre: &[(u32, &[u8])], boxes: [Option<&[u8]>; 2], samples: &[Vec<u8>], gap| {
+            let nals = if pre.is_empty() {
+                Vec::new()
+            } else {
+                vec![sei_nal(39, pre)]
+            };
+            let kids = [
+                hvcc_with(&nals),
+                boxes[0].map(|b| bx(b"mdcv", b)).unwrap_or_default(),
+                boxes[1].map(|b| bx(b"clli", b)).unwrap_or_default(),
+            ]
+            .concat();
+            go(&sei_source(kids, samples, gap, None), &fixed).map(|_| ())
+        };
+        // Equal boxes and messages pass, with the copy that carries the metadata too.
+        let both = [(137, &m[..]), (144, &CLL[..])];
+        let equal = [Some(&m[..]), Some(&CLL[..])];
+        let r = run(&both, equal, &three, 20);
+        assert_eq!(r, pass);
+        let kids = [
+            hvcc_with(&[sei_nal(39, &both)]),
+            bx(b"mdcv", &m),
+            bx(b"clli", &CLL),
+        ]
+        .concat();
+        let src = sei_source(kids, &three, 20, None);
+        let a = go(&src, &md_copy(&src, &[hdr(), hdr(), hdr()])).unwrap();
+        pass_but(&a, &[]);
+        // One byte of the `mdcv`, and another `clli`.
+        let mut off = m.clone();
+        off[23] ^= 1;
+        let r = run(&both, [Some(&off[..]), Some(&CLL[..])], &three, 20);
+        assert_eq!(r, colour);
+        let cll = [0x03, 0xE8, 0x01, 0x91];
+        let r = run(&both, [Some(&m[..]), Some(&cll[..])], &three, 20);
+        assert_eq!(r, colour);
+        // No presence rule: boxes without messages, and a box without its message.
+        let r = run(&[], equal, &three, 20);
+        assert_eq!(r, pass);
+        let r = run(&[(144, &[1, 2, 3, 4][..])], [Some(&m[..]), None], &three, 20);
+        assert_eq!(r, pass);
+        // A 23-byte MDCV message is `Malformed`, whatever the box.
+        let r = run(&[(137, &m[..23])], [Some(&m[..]), None], &three, 20);
+        assert_eq!(r, Err(Error::Malformed));
+        // A differing message on dropped picture 1 of six at 10 ticks.
+        let other = sei_nal(39, &[(137, &off[..])]);
+        let six = [
+            plain.clone(),
+            au(&[&other[..], &SLICE[..]]),
+            plain.clone(),
+            plain.clone(),
+            plain.clone(),
+            plain,
+        ];
+        let r = run(&[], [Some(&m[..]), None], &six, 10);
+        assert_eq!(r, colour);
+        // A 25-byte `mdcv` never equals a message.
+        let long = [m.clone(), vec![0]].concat();
+        let r = run(&[(137, &m[..])], [Some(&long[..]), None], &three, 20);
+        assert_eq!(r, colour);
+        // The update runs first: a chromaticity of 50000 is `Unsupported(Sei)`.
+        let wide = mdcv_bytes(
+            [50000, 39850, 6550, 2300, 35400, 14600, 15635, 16450],
+            10_000_000,
+            50,
+        );
+        let r = run(&[(137, &wide[..])], [Some(&m[..]), None], &three, 20);
+        assert_eq!(r, Err(Error::Unsupported(Feature::Sei)));
     }
 
     #[test]

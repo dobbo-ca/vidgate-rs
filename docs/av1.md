@@ -76,8 +76,9 @@ error in a late sample is always an `Err`.
    `general_profile_idc` 1 or compatibility flag 1, 2 or flag 2, or 4 or flag 4 with constraint
    flags 43 to 36 equal to the H.265 Table A.2 row of Main Intra or Main 10 Intra
    (`general_lower_bit_rate_constraint_flag` either).
-8. No VUI; primaries other than 1 or 9, transfer other than 1, 13, 14, 15 or 18, or matrix
-   other than 1 or 9; a chroma sample location type above 5; a source `nclx` or `nclc` `colr`
+8. No VUI; primaries other than 1, 2, 5, 6 or 9, transfer other than 1, 2, 6, 13, 14, 15, 16
+   or 18, or matrix other than 1, 2, 5, 6 or 9 (each field on its own; a VUI with no colour
+   description is 2, 2, 2); a chroma sample location type above 5; a source `nclx` or `nclc`
    whose code points differ from the VUI's, or an `nclx` whose range differs:
    `Unsupported(Colour)`. An ICC `colr`, or none, passes.
 9. An entry size other than the SPS's cropped size: `Unsupported(SampleEntryBox)`.
@@ -87,8 +88,10 @@ error in a late sample is always an `Err`.
     pictures that use them (below); the messages of each prefix SEI NAL unit wait for the first
     picture, as below.
 
-All of them run before the copy is read. The expected `chroma_sample_position` is 2 for a chroma
-sample location type of 2 and 1 otherwise (`scale::siting`). Then, as the source is walked:
+All of them run before the copy is read. The entry is walked by the crate's own reader and the
+payloads of its first `mdcv` and `clli` are kept. The expected `chroma_sample_position` is 2
+for a chroma sample location type of 2 and 1 otherwise (`scale::siting`). Then, as the source is
+walked:
 
 12. The first walk (rate design section 1), as for `timing::check`: a timescale of 0, a
     presentation time outside `i64` or a reorder deeper than 16 frames: `Unsupported(Timing)`;
@@ -251,6 +254,14 @@ to the kept frames after it; a 5 or 136 on a dropped picture is lost. An update 
 persisting message counts once (`metadata` bit 1); a change and a change back count twice. No
 TIMECODE OBU (type 5) is expected.
 
+A message of type 137 (MDCV) or 144 (CLL) must equal, byte for byte, the payload of the source
+entry's `mdcv` or `clli` when the entry has that box; a difference is `Unsupported(Colour)` (the
+colour allow-list decision). The rule runs after the picture's update, so the same picture's
+errors (`Malformed`, `Unsupported(Sei)`, `Unsupported(DolbyVision)`) come first, and on every
+picture, dropped ones too. There is no presence rule: a box with no message, or a message with
+no box, passes. A box of another size has no rule of its own; it can never equal a valid
+message.
+
 ## Memory and cancel
 
 What isobmff-rs charges for the two movies, the reorder heap of 17, the 17 entries of held SEI
@@ -260,7 +271,9 @@ walk, the av1-rs reader (half its working memory, half its metadata) and the sou
 of the last quarter, half goes to the `configOBUs`, the copy sample buffer and the facts av1-rs
 returns for one unit, and half to the SEI messages of the samples in the heap, the persisting
 messages in effect, one frame's expected list and the NAL unit being read. The source `hvcC` is
-read whole, and hevc-rs gets what is left for each probe. Nothing grows with the number of
+read whole, and hevc-rs gets what is left for each probe. The source entry is walked by the
+crate's own reader (24 bytes per child), and the payloads of its `mdcv` and `clli` are held for
+the whole walk. Nothing grows with the number of
 samples. The cancel flag is checked in every isobmff-rs walk, by av1-rs before every OBU, at
 every copy sample and at every source NAL unit.
 
@@ -347,6 +360,15 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
   update count; emulation prevention, the SEI walk and its malformed cases; the NAL unit
   header rules; the bytes the messages take and the 1 MiB drop; the SPS, PPS and slice
   parameter set ids.
+- The allow-list: each of the three fields over codes 0 to 19 with the other two at 1, and a VUI
+  with no colour description (2, 2, 2). `colour_codes_pass`: copies for (2, 2, 2), (5, 6, 5),
+  (6, 6, 6) and (9, 16, 9) pass with `colour` `[0, codes]`.
+- `mdcv_clli_boxes`: equal boxes and SEI pass, also with no SEI or with only one box; a box
+  byte flipped, a different CLL box, a 25-byte box, a differing SEI on a dropped picture and a
+  box with a 23-byte MDCV SEI (`Malformed`) or a chromaticity of 50000 (`Unsupported(Sei)`,
+  the update runs first).
+- `tests/copies.rs`: `colour_refusals` pairs `pq_mdcv_differ.mov` and `pq_boxes_differ.mov`
+  with `pq_boxes.av1.mp4`: `Unsupported(Colour)`.
 - `budget_and_cancel` runs both on the plain source and on an SEI source.
 
 Every check bit and the test that covers it (`src/av1.rs` unless named):
