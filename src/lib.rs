@@ -25,6 +25,9 @@
 //! - [`av1::check`]: the `av1C` and sequence header, colour, frame size, frame structure, sample
 //!   flags, declared level, AV1 Annex A limits, byte-rate cap, `btrt` and metadata OBUs of a copy
 //!   against its source (`docs/av1.md`).
+//! - [`check_av1`]: every check above of one AV1 copy against its source, the `ftyp` brands,
+//!   the sizes and SHA-256 of both files, as one [`Record`] with a pass rule and a JSON form
+//!   (`docs/record.md`).
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
@@ -48,6 +51,7 @@ mod dolby;
 pub mod entry;
 pub mod level;
 pub mod rate;
+pub mod record;
 pub mod scale;
 mod sei;
 pub mod sha256;
@@ -55,6 +59,7 @@ pub mod ssimulacra2;
 pub mod timing;
 pub mod tracks;
 
+pub use record::{Record, check_av1};
 pub use ssimulacra2::{Image, Ssimulacra2};
 
 /// Resource limits of a call.
@@ -62,6 +67,43 @@ pub use ssimulacra2::{Image, Ssimulacra2};
 pub struct Limits {
     /// Bytes of working memory the call may allocate.
     pub max_alloc: usize,
+}
+
+/// The copy's parameters, the same values the encoder was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Params {
+    /// The largest short side of the copy (`16..=1080`); `None` keeps the source size (the
+    /// full-resolution opt-in).
+    pub short_side_cap: Option<u32>,
+    /// The full-frame-rate opt-in: every frame kept instead of at most 30 per second.
+    pub full_frame_rate: bool,
+    /// The AV1 quality the encoder started from (`0..=100`).
+    pub q: u8,
+    /// The gate retry number (`0..=2`).
+    pub r: u32,
+}
+
+impl Default for Params {
+    /// Short side at most 1080, at most 30 frames per second, quality 85, first try.
+    fn default() -> Self {
+        Params {
+            short_side_cap: Some(1080),
+            full_frame_rate: false,
+            q: 85,
+            r: 0,
+        }
+    }
+}
+
+impl Params {
+    /// [`Error::InvalidParams`] for `q` above 100 or `r` above 2. The cap is checked where it is
+    /// used ([`scale::size`]).
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if self.q > 100 || self.r > 2 {
+            return Err(Error::InvalidParams);
+        }
+        Ok(())
+    }
 }
 
 /// The error codes.
@@ -90,6 +132,8 @@ pub enum Error {
     Container(&'static str),
     /// The reader failed.
     Io(std::io::ErrorKind),
+    /// A [`Params`] value no copy is made with: `q` above 100 or `r` above 2.
+    InvalidParams,
 }
 
 /// The feature behind an [`Error::Unsupported`].

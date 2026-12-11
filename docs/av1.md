@@ -17,17 +17,31 @@ pub struct Av1 {
     pub config: Check, pub colour: Check, pub size: Check, pub frames: Check,
     pub flags: Check, pub level: Check, pub limits: Check, pub btrt: Check,
     pub metadata: Check,
+    pub q_idx: Option<QIdx>,
 }
+pub struct QIdx { pub min: u8, pub max: u8, pub lowered: u64 }
 
-vidgate::av1::check(source: impl Read + Seek, copy: impl Read + Seek, opt_in: bool,
-                    cap: Option<u32>, limits: &Limits, cancel: &AtomicBool)
-                    -> Result<Av1, Error>
+vidgate::av1::check(source: impl Read + Seek, copy: impl Read + Seek, params: &Params,
+                    limits: &Limits, cancel: &AtomicBool) -> Result<Av1, Error>
 ```
 
-`opt_in` is the full-frame-rate opt-in, as for `timing::check`: it decides which source frames
-are kept, and so which SEI messages each copy sample carries. `cap` is the short-side cap the
-copy was made with (`None`: the full-resolution opt-in); the expected copy size is `scale::size`
-of the source SPS size.
+`params` are the copy's parameters, the same values the encoder was given (`docs/record.md`).
+`params.full_frame_rate` is the full-frame-rate opt-in, as for `timing::check`: it decides which
+source frames are kept, and so which SEI messages each copy sample carries.
+`params.short_side_cap` is the short-side cap the copy was made with (`None`: the
+full-resolution opt-in); the expected copy size is `scale::size` of the source SPS size. A `q`
+above 100 or an `r` above 2 is `InvalidParams`, before anything is read.
+
+`q_idx` is report-only: no check reads it. It holds the lowest and highest `base_q_idx` (AV1
+5.9.12) of the copy's frame headers, `show_existing_frame` left out, and `lowered`, the frames
+whose `base_q_idx` is not the one of `params.q`: the frames the byte-rate cap encoded at a lower
+quality (with `r` above 0 the encoder starts below `q`, so every frame). It is `None` when no
+frame header was read. The `base_q_idx` of a quality `q` is av1-rs's encoder mapping for 4:2:0
+(a private function there; the crate keeps a copy with golden vectors): with `k` 45 at 8 bits
+and 51 at 10 (the source depth), `255 - (255 - k) * q / 85` up to 85 and
+`k - (k - 1) * (q - 85) / 15` above, in integers, `q` above 100 taken as 100. Quality 85 and the
+byte-rate cap's steps below it (70, 55, 40, 25) give 45, 83, 120, 157 and 194 at 8 bits and 51,
+87, 123, 159 and 195 at 10.
 
 A problem in the source is an `Err`; a problem in the copy is a failed `Check` (except a copy
 that cannot be read: `Container`, `Malformed`, `Io`, `LimitExceeded`, `Cancelled`). A copy
@@ -288,7 +302,11 @@ Unit tests in `src/av1.rs`, on sources built by the byte builders of `src/boxes.
 `hvc1` entry whose `hvcC` holds a written SPS) and copies written by isobmff-rs's `MovieWriter`
 from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
 
-- The pass case: every check runs and passes, `level` `[0, 0]`, `colour` `[0, BT.709]`.
+- The pass case: every check runs and passes, `level` `[0, 0]`, `colour` `[0, BT.709]`,
+  `q_idx` `{45, 45, 0}` at quality 85 and `lowered` 3 counted against quality 70.
+- The `base_q_idx` mapping: the 8-bit and 10-bit vectors above, 0 to 255, 100 to 1, 255 taken
+  as 100, and 93 between the steps; `q` 101 and `r` 3 are `InvalidParams`, `q` 100 with `r` 2
+  passes.
 - Each source error above, from an SPS builder or a patched byte, and a cap of 8.
 - One copy failure per rule bit, with its exact bitmask: two sequence headers in
   `configOBUs`, an `av1C` level, a frame with `temporal_id` 1, a 10-bit source, a sample with

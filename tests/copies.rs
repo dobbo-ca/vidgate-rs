@@ -1,15 +1,16 @@
-//! The sample census, the sample-entry walk, the timing checks, the track and box checks and the
-//! AV1 bitstream checks over real copies (`docs/testing.md`, Copies): fragmented AV1 copies made
-//! by vidcopy-rs's pipeline tests at a pinned commit, so the census reads `trun` boxes from real
-//! files. `VIDGATE_COPIES` is the directory that the `copies` stage of `.github/ci/Dockerfile`
-//! fills; the timing, track and AV1 checks also read the source fixtures from `VIDGATE_FIXTURES`.
+//! The sample census, the sample-entry walk, the timing checks, the track and box checks, the
+//! AV1 bitstream checks and the record over real copies (`docs/testing.md`, Copies): fragmented
+//! AV1 copies made by vidcopy-rs's pipeline tests at a pinned commit, so the census reads `trun`
+//! boxes from real files. `VIDGATE_COPIES` is the directory that the `copies` stage of
+//! `.github/ci/Dockerfile` fills; the timing, track and AV1 checks and the record also read the
+//! source fixtures from `VIDGATE_FIXTURES`.
 
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use vidgate::Limits;
+use vidgate::{Limits, Params};
 
 /// Every copy, with its video sample count (the kept frames).
 const COPIES: [(&str, u64); 7] = [
@@ -34,13 +35,35 @@ const SOURCES: [(&str, bool); 7] = [
     ("hdr_boxes.mov", false),
 ];
 
+/// The short-side cap each copy was made with.
+const CAPS: [u32; 7] = [360, 360, 360, 360, 360, 180, 360];
+
+/// The copies of the 10-bit sources (`hdr`, `hdr_boxes`), in the order of `COPIES`.
+const TEN_BIT: [bool; 7] = [false, false, true, false, false, false, true];
+
 const LIMITS: Limits = Limits {
     max_alloc: 64 << 20,
 };
 
+/// The parameters vidcopy-rs made a copy with: its cap, no opt-in, quality 85, first try.
+fn params(cap: u32) -> Params {
+    Params {
+        short_side_cap: Some(cap),
+        full_frame_rate: false,
+        q: 85,
+        r: 0,
+    }
+}
+
 fn open(name: &str) -> BufReader<File> {
     let dir = PathBuf::from(std::env::var_os("VIDGATE_COPIES").expect("VIDGATE_COPIES"));
     BufReader::new(File::open(dir.join(name)).expect(name))
+}
+
+/// The length of the file `name` in the directory of the variable `var`.
+fn size(var: &str, name: &str) -> u64 {
+    let dir = PathBuf::from(std::env::var_os(var).expect(var));
+    std::fs::metadata(dir.join(name)).expect(name).len()
 }
 
 fn fixture(name: &str) -> BufReader<File> {
@@ -133,7 +156,6 @@ fn tracks_pass_on_every_copy() {
 #[test]
 fn av1_passes_on_every_copy() {
     let cancel = AtomicBool::new(false);
-    const CAPS: [u32; 7] = [360, 360, 360, 360, 360, 180, 360];
     // The `level` summary of each copy: pass, and the declared `seq_level_idx`.
     let want: [[i64; 2]; 7] = [
         [0, 1],
@@ -150,20 +172,88 @@ fn av1_passes_on_every_copy() {
         .zip(COPIES)
         .zip(CAPS.into_iter().zip(want))
     {
-        let a = vidgate::av1::check(
-            fixture(source),
-            open(name),
-            false,
-            Some(cap),
-            &LIMITS,
-            &cancel,
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let a = vidgate::av1::check(fixture(source), open(name), &params(cap), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         for c in [
             a.config, a.colour, a.size, a.frames, a.flags, a.level, a.limits, a.btrt, a.metadata,
         ] {
             assert!(c.ran && c.pass, "{name}: {a:?}");
         }
         assert_eq!(a.level.summary, level, "{name}");
+    }
+}
+
+/// The record of every copy: every check but the reference checks runs and passes, the reference
+/// checks do not run, so no record passes yet.
+#[test]
+fn check_av1_on_every_copy() {
+    let cancel = AtomicBool::new(false);
+    for (i, ((source, audio), (name, frames))) in SOURCES.into_iter().zip(COPIES).enumerate() {
+        let r = vidgate::check_av1(
+            fixture(source),
+            open(name),
+            &params(CAPS[i]),
+            &LIMITS,
+            &cancel,
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let t = r.timing.unwrap_or_else(|| panic!("{name}: {r:?}"));
+        let k = r.tracks.as_ref().unwrap_or_else(|| panic!("{name}: {r:?}"));
+        let a = r.av1.unwrap_or_else(|| panic!("{name}: {r:?}"));
+        for c in [
+            r.copy_readable,
+            r.census[0],
+            r.census[1],
+            t.frame_count,
+            t.pts,
+            t.edit_list,
+            t.av_offset,
+            k.tracks,
+            k.samples,
+            k.headers,
+            k.rotation,
+            k.colour,
+            k.entry,
+            k.aperture,
+            k.metadata,
+            k.sidx,
+            k.dolby,
+            a.config,
+            a.colour,
+            a.size,
+            a.frames,
+            a.flags,
+            a.level,
+            a.limits,
+            a.btrt,
+            a.metadata,
+            r.ftyp,
+        ] {
+            assert!(c.ran && c.pass, "{name}: {r:?}");
+        }
+        assert!(r.reference.iter().all(|c| !c.ran), "{name}");
+        assert!(!r.pass(), "{name}");
+        // The writer's brand rule: `iso6` for the two copies with an AAC track, whose `roll`
+        // group the copy carries as an `sbgp` in each audio `traf`; `iso5` for the others.
+        assert_eq!(r.ftyp.summary, [0, 5 + i64::from(audio)], "{name}");
+        // Quality 85 and the byte-rate cap's steps below it, at the copy's bit depth.
+        let ladder: [u8; 5] = if TEN_BIT[i] {
+            [51, 87, 123, 159, 195]
+        } else {
+            [45, 83, 120, 157, 194]
+        };
+        let q = a.q_idx.unwrap_or_else(|| panic!("{name}: {a:?}"));
+        assert!(
+            ladder.contains(&q.min) && ladder.contains(&q.max),
+            "{name}: {q:?}"
+        );
+        assert!(q.lowered <= frames, "{name}: {q:?}");
+        assert_eq!(r.source.size, size("VIDGATE_FIXTURES", source), "{name}");
+        assert_eq!(r.copy.size, size("VIDGATE_COPIES", name), "{name}");
+        assert_eq!(r.params, params(CAPS[i]), "{name}");
+        assert!(
+            r.to_json().starts_with("{\"v\":1,\"rendition\":\"av1\","),
+            "{name}"
+        );
     }
 }
