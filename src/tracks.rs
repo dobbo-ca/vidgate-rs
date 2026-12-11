@@ -1656,8 +1656,13 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
             if a.iter().any(|n| (n.kind, n.key) == (m.kind, m.key)) {
                 continue;
             }
-            // The writer gives every audio track an `smhd`; without one in the source it is 0.
-            let added = lv == Level::Minf && !video && m.kind == *b"smhd";
+            // The writer gives an audio track an `smhd` when the source has no media header.
+            let added = lv == Level::Minf
+                && !video
+                && (&m.kind, m.key) == (b"smhd", 0)
+                && !a
+                    .iter()
+                    .any(|n| matches!(&n.kind, b"smhd" | b"gmhd" | b"nmhd" | b"sthd"));
             if !added || balance(&mut self.copy, m)? != Some([0; 2]) {
                 self.note(step(path, lv, m))?;
             }
@@ -2875,6 +2880,22 @@ mod tests {
         let path = "moov/trak@2/mdia/minf/smhd#1";
         let second = (fails(7, 1), vec![path.to_string()]);
         assert_eq!(unequal(&with(x), &good), second);
+        // A copy may have one `smhd` that the source has not, and none next to a `gmhd`.
+        let mut two = good.clone();
+        let p = find(&two, b"smhd", 0);
+        let more = two[p - 4..p + 12].to_vec();
+        two.splice(p + 12..p + 12, more);
+        for (kind, n) in [(b"moov", 0), (b"trak", 1), (b"mdia", 1), (b"minf", 1)] {
+            let p = find(&two, kind, n);
+            let size = u32::from_be_bytes(two[p - 4..p].try_into().unwrap()) + 16;
+            two[p - 4..p].copy_from_slice(&size.to_be_bytes());
+        }
+        assert_eq!(unequal(&src, &two), one(path));
+        assert_eq!(unequal(&smhd(&[0; 4]), &two), second);
+        let mut x = audio_extra();
+        x.minf.push(bx(b"gmhd", &[]));
+        let both = ["gmhd#0", "smhd#0"].map(|b| format!("moov/trak@2/mdia/minf/{b}"));
+        assert_eq!(unequal(&with(x), &good), (fails(6, 2), both.to_vec()));
         // A QuickTime `minf` data handler, an `iods` and a `pnot` are left out of a copy: in the
         // source they are not compared, in the copy each is unequal.
         let dhlr = fbx(b"hdlr", 0, &cat(&[&b"dhlr"[..], b"alis", &[0; 13]]));
