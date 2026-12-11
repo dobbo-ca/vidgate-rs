@@ -91,7 +91,7 @@ pub(crate) struct Plane<'a> {
 /// read before each row.
 ///
 /// Errors: [`Error::Cancelled`]; [`Error::SizeMismatch`] when a plane's samples do not hold
-// `height` rows of `width` at `stride`, the stride is below the width, or the depth is outside
+/// `height` rows of `width` at `stride`, the stride is below the width, or the depth is outside
 /// 8..=16 (8 for 8-bit samples).
 pub(crate) fn check(
     hash: &PictureHash,
