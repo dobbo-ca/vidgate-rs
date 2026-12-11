@@ -169,7 +169,8 @@ struct Source {
 /// Main 10 Intra; `Unsupported(Colour)` for no VUI, code points outside the allow-list, a
 /// chroma sample location type above 5, or a `colr` that differs from the VUI;
 /// `Unsupported(SampleEntryBox)` for an entry size other than the SPS's cropped size;
-/// `Unsupported(Size)` for [`scale::size`]; the `hvcC` arrays: a record or a parameter set id
+/// `Unsupported(Size)` for [`scale::size`]; `Unsupported(SampleEntryBox)` for an entry that the
+/// sample-entry walk fails (`entry::Fail`); the `hvcC` arrays: a record or a parameter set id
 /// that does not parse `Malformed`. These run before the copy is read. Then the source walks:
 /// the [`timing::check`] source errors of its first walk (`Unsupported(Timing)`,
 /// `Unsupported(EditList)`); and in the SEI scan of each sample, `Malformed` for a NAL unit
@@ -1813,6 +1814,9 @@ pub(crate) mod tests {
         assert_eq!(run(&avc1, Some(24)), err(Feature::Codec));
         let bare = file(&[video_trak(1, visual(b"hvc1", &[nclx(1, 1, 1, false)]))]);
         assert_eq!(run(&bare, Some(24)), err(Feature::Codec));
+        // An entry the sample-entry walk fails: a repeated `mdcv`.
+        let twice = source_of(&SPS, &[bx(b"mdcv", &[0; 24]), bx(b"mdcv", &[0; 24])]);
+        assert_eq!(run(&twice, Some(24)), err(Feature::SampleEntryBox));
         // An `hvcC` without an SPS: invalid data.
         let empty = file(&[video_trak(1, visual(b"hvc1", &[hvcc()]))]);
         assert_eq!(run(&empty, Some(24)), Err(Error::Malformed));

@@ -83,20 +83,22 @@ error in a late sample is always an `Err`.
    `Unsupported(Colour)`. An ICC `colr`, or none, passes.
 9. An entry size other than the SPS's cropped size: `Unsupported(SampleEntryBox)`.
 10. `scale::size` refuses the size or the cap: `Unsupported(Size)`.
-11. The `hvcC` arrays: a record that does not parse, a NAL unit length size of 3, or an SPS or
+11. The entry is walked by the crate's own reader (`entry::walk`, as for `tracks`); an entry the
+    walk fails (`entry::Fail`): `Unsupported(SampleEntryBox)`. The payloads of its first `mdcv`
+    and `clli` are kept.
+12. The `hvcC` arrays: a record that does not parse, a NAL unit length size of 3, or an SPS or
     PPS whose id does not parse: `Malformed`; its SPS and PPS NAL units are kept for the
     pictures that use them (below); the messages of each prefix SEI NAL unit wait for the first
     picture, as below.
 
-All of them run before the copy is read. The entry is walked by the crate's own reader and the
-payloads of its first `mdcv` and `clli` are kept. The expected `chroma_sample_position` is 2
+All of them run before the copy is read. The expected `chroma_sample_position` is 2
 for a chroma sample location type of 2 and 1 otherwise (`scale::siting`). Then, as the source is
 walked:
 
-12. The first walk (rate design section 1), as for `timing::check`: a timescale of 0, a
+13. The first walk (rate design section 1), as for `timing::check`: a timescale of 0, a
     presentation time outside `i64` or a reorder deeper than 16 frames: `Unsupported(Timing)`;
     an edit list `timing::check` refuses: `Unsupported(EditList)`.
-13. The SEI scan of each sample, in decode order: a NAL unit length past the sample, a NAL unit
+14. The SEI scan of each sample, in decode order: a NAL unit length past the sample, a NAL unit
     shorter than its 2-byte header, `forbidden_zero_bit` set or `nuh_temporal_id_plus1` 0:
     `Malformed`; then the SEI rules and the SPS rule below.
 
