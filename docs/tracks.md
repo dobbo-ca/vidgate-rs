@@ -1,0 +1,219 @@
+# Track and box checks
+
+`tracks::check` compares the tracks and boxes of a copy with its source: the track list, the
+samples of every track that is not video, the movie, track and media headers, the rotation, the
+video sample entry (colour, children, clean aperture), the QuickTime track aperture, the
+metadata boxes, the segment index, and a scan for Dolby Vision signals. The copy is the
+fragmented `av01` MP4 that isobmff-rs's `MovieWriter` makes; everything it rebuilds is checked
+against what the source says, and everything it copies is compared byte for byte. Spec: ISO/IEC
+14496-12 (`tkhd` 8.3.2, `mdhd` 8.4.2, `sbgp` 8.9.2, `sidx` 8.16.3, `trun` 8.8.8, `elst` 8.6.6).
+
+## API
+
+```rust,ignore
+pub struct Tracks {
+    pub tracks: Check, pub samples: Check, pub headers: Check, pub rotation: Check,
+    pub colour: Check, pub entry: Check, pub aperture: Check, pub metadata: Check,
+    pub sidx: Check, pub dolby: Check,
+    pub unequal: Vec<BoxPath>,
+}
+
+pub struct BoxPath { pub track: Option<u32>, pub steps: [([u8; 4], u32); 6], pub depth: u8 }
+
+vidgate::tracks::check(source: impl Read + Seek, copy: impl Read + Seek,
+                       limits: &Limits, cancel: &AtomicBool) -> Result<Tracks, Error>
+```
+
+A problem in the source is an `Err`; a problem in the copy is a failed `Check` (except a copy
+that cannot be read: `Container`, `Malformed`, `Io`, `LimitExceeded`, `Cancelled`). A copy
+without a video track fails `tracks`, and `colour`, `entry`, `aperture`, `sidx` and `dolby` do
+not run (`ran: false`).
+
+A `BoxPath` prints as `moov/trak@1/mdia/minf/hdlr#0`: the track id after `trak`, and the index
+among same-type siblings after the last step and after any other step whose index is not 0.
+
+| Check | `summary[0]` | `summary[1]` |
+|---|---|---|
+| `tracks`, `samples`, `headers` | bitmask of the failed rules | id of the first failing track, or 0 |
+| `rotation` | tracks compared | tracks failing |
+| `colour` | bitmask | the copy's `primaries << 33 \| transfer << 17 \| matrix << 1 \| full_range` |
+| `entry` | bitmask | the first offending child type as a big-endian `u32`, or 0 |
+| `aperture` | bitmask | `tapt` children compared |
+| `metadata` | boxes compared | boxes unequal (their paths in `unequal`) |
+| `sidx` | references | bitmask |
+| `dolby` | copy video samples scanned | signals found |
+
+## Source checks (errors), in order
+
+1. Not exactly one video track (handler `vide` or `pict`): `Unsupported(VideoTrackCount)`.
+2. A video track with other than one sample entry, an entry the sample-entry walk fails
+   (`docs/census.md`), or a `clap` with a denominator of 0: `Unsupported(SampleEntryBox)`.
+3. An entry width or height of 0: `Unsupported(Size)`.
+4. A `tapt` on a track that is not video, two `tapt` boxes, or a `tapt` whose children are not
+   one each of `clef`, `prof` and `enof` of 20 bytes (with nothing else): `Unsupported(ApertureBox)`.
+5. A track that is not video with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or
+   `saio`, or with an `sgpd` or `sbgp` in a `traf`: `Unsupported(SampleTable)`. The copy does
+   not carry them.
+6. A Dolby Vision entry (`dvh1`, `dvhe`, `dav1`, `dvav`, `dva1`) or configuration child
+   (`dvcC`, `dvvC`, `dvwC`): `Unsupported(DolbyVision)`. A video entry other than `hvc1`,
+   `hev1`, `avc1` to `avc4` and `av01`, or an HEVC entry without a parsed `hvcC`:
+   `Unsupported(Codec)`. Then every source video sample is scanned: HEVC NAL units by their
+   `hvcC` length prefix (a NAL unit of type 62 or 63, the RPU and EL types, is Dolby Vision),
+   AV1 OBUs by their size fields (a metadata OBU of type ITU-T T.35 with country 0xB5 and
+   provider 0x003B is Dolby Vision). A prefix or OBU that runs past its sample, a truncated
+   LEB128 or a T.35 payload too short for its codes is `Malformed`. AVC samples are not
+   scanned.
+7. Any edit list other than `[]`, `[edit]` or `[empty, edit]`: `Unsupported(EditList)`.
+8. A source whose top-level boxes do not tile the file (a damaged tail): `Malformed`, from the
+   crate's own reader.
+
+## Rules
+
+**`tracks`**
+
+| Bit | Fails when |
+|---|---|
+| 0 | the track counts differ |
+| 1 | a track id of one file is missing from the other |
+| 2 | a copy track's handler differs from the source track of its id |
+| 3 | the copy does not have exactly one video track, with the source video track's id |
+| 4 | the copy video track has a sample table of the list in source check 5, an `sgpd` or an `sbgp` |
+
+**`samples`**: every source track that is not video, against the copy track of its id, walked
+side by side. `lead` is the source empty edit in the track timescale, rounded half up.
+
+| Bit | Fails when |
+|---|---|
+| 0 | the sample counts differ |
+| 1 | a sample's bytes differ |
+| 2 | a duration or composition offset differs |
+| 3 | a copy decode time is not the source's plus `lead` |
+| 4 | the copy flags are not the source's fragment flags, or for a `moov` sample 0 (sync) or `sample_is_non_sync_sample` |
+| 5 | a sample description index differs |
+| 6 | the sample groups differ (below) |
+| 7 | the copy track has a sample table of the list in source check 5 |
+| 8 | a track that is neither video nor audio does not have the source's last edit as one offset edit (`segment_duration` 0, rate 1, same `media_time`), or no edits without source edits |
+
+Sample groups: for each `sbgp` of the source `stbl`, its runs padded with index 0 to the sample
+count are compared with the copy's: each `traf` of the track in file order, its `sbgp` of the
+same grouping type and parameter, padded with index 0 to the `traf`'s `trun` samples. Empty runs
+are dropped and adjacent runs of one index merged on both sides. A copy `traf` whose runs cover
+more than its samples, an `sgpd` in a copy `traf`, or a copy `sbgp` of a type the source `stbl`
+has not, fails.
+
+**`headers`**: version 0 and 1 fields read by the crate's own reader.
+
+| Bit | Fails when |
+|---|---|
+| 0 | the `mvhd` flags, creation or modification time, timescale or the fields after the duration differ |
+| 1 | a `tkhd`'s flags, times, track id, or the 16 bytes after the duration differ; for a track that is not video, also the width and height (the matrix is `rotation`) |
+| 2 | the copy video `tkhd` width or height is not the source's scaled by the entry sizes, `(2 * v * new + src) / (2 * src)` |
+| 3 | an `mdhd`'s flags, times, timescale or language differ |
+| 4 | the `mdhd` duration of a copy track that is not video is not the sum of its sample durations |
+| 5 | a copy `tkhd` duration is not, in the movie timescale, the media duration rounded up (no edits), or the sum of the edit durations, where a last edit of 0 runs from its `media_time` to the end of the media, rounded up |
+| 6 | the copy `mvhd` duration or `mehd` `fragment_duration` is not the largest copy `tkhd` duration, or there is no `mehd` |
+
+**`rotation`**: the `tkhd` matrix of each source track equals its copy's.
+
+**`colour`**: the copy video entry's `colr`, as the crate's own entry walk lists it.
+
+| Bit | Fails when |
+|---|---|
+| 0 | the entry does not have exactly one `colr` |
+| 1 | it is not `nclx` of 19 bytes with the 7 reserved bits 0 |
+| 2 | the primaries, transfer or matrix differ from the source's `nclx` or `nclc` |
+| 3 | the range bit differs from the source's `nclx` |
+
+**`entry`**
+
+| Bit | Fails when |
+|---|---|
+| 0 | the copy video track does not have exactly one entry, of type `av01` |
+| 1 | the own walk of the entry finds a bad box size, or a child list unlike isobmff-rs's |
+| 2 | a child is not `av1C`, `colr`, `pasp`, `clap`, `mdcv`, `clli`, `amve` or `btrt`, or is repeated |
+| 3 | there is no `av1C` or no `btrt` |
+| 4 | the copy has a `pasp`, `clap`, `mdcv`, `clli` or `amve` the source has not, or lacks one it has |
+| 5 | a copied `pasp`, `mdcv`, `clli` or `amve` is not the source's byte for byte |
+| 6 | a `clap` value is not the source's scaled by the entry sizes, as an exact fraction: `cN * sD * src == sN * new * cD`, `cD` not 0 |
+
+**`aperture`**
+
+| Bit | Fails when |
+|---|---|
+| 0 | one file has a video `tapt` and the other has not |
+| 1 | the child types or their order differ |
+| 2 | a child's version or flags differ |
+| 3 | a width or height is not the source's scaled as in `headers` bit 2 |
+| 4 | the copy `tapt` breaks source check 4, or a child is shorter than 20 bytes |
+
+**`metadata`**: the boxes that the copy carries as they are. Both files are walked level by
+level: the top level, `moov`, each `trak` (paired by track id), `mdia`, `minf` and `stbl`. At
+each level a box is paired with the box of the other file with the same type and the same index
+among the boxes of that type, and compared whole, byte for byte; a box in one file only is
+unequal. The boxes the writer rebuilds are skipped:
+
+| Level | Skipped |
+|---|---|
+| top | `ftyp`, `mdat`, `moof`, `sidx`, `free`, `skip`, `wide`, `mfra`, `styp`, `ssix` |
+| `moov` | `mvhd`, `mvex`, `free`, `skip`, `wide` |
+| `trak` | `tkhd`, `edts`, `tapt` |
+| `mdia` | `mdhd` |
+| `minf` | `vmhd`, `smhd`, `dinf`; the video `stbl` |
+| `stbl` | everything but `stsd` and `sgpd` |
+
+So `udta`, `meta`, `uuid`, each `hdlr`, the audio `stsd` and `sgpd` are compared. A QuickTime
+`minf` `hdlr` (the data handler of a MOV file) is not in a copy, so the copies of MOV sources
+fail with that one path.
+
+**`sidx`**
+
+| Bit | Fails when |
+|---|---|
+| 0 | the copy does not have exactly one `sidx`, after `moov` and before the first `moof` |
+| 1 | its version is above 1, `reference_ID` is not the video track id, `timescale` not the video timescale, or `first_offset` not 0 |
+| 2 | the reference count is not the `moof` count, a reference is of type 1, or the references do not tile the rest of the file as `moof` + `mdat` pairs |
+| 3 | a `subsegment_duration` is not the sum of the video sample durations in its bytes, less the media time before the copy's edit not yet taken off |
+| 4 | a reference holds no video sample, its first is not sync, or its SAP word is not `starts_with_SAP` 1, `SAP_type` 1, `SAP_delta_time` 0 |
+| 5 | `earliest_presentation_time` is not `max(0, min_cts - media_time)` of the first reference |
+
+**`dolby`**: the copy's video entry type and children are counted as signals as in source check
+6, and each copy video sample of an `av01` entry is scanned for the Dolby T.35 metadata OBU. It
+passes with no signal and every sample read; a sample the scan cannot frame fails it.
+
+## Memory and cancel
+
+What isobmff-rs charges for the two movies, the child lists of the two video sample entries, the
+child list of each level of the metadata walk (32 bytes a box, kept only for boxes that are not
+skipped, given back after the level), and the `unequal` paths, all charged to
+`Limits::max_alloc`. The sample walks of source and copy run side by side and each gets half of
+what is left. Two 4 KiB stack buffers compare bytes. Nothing grows with the number of samples or
+fragments. The cancel flag is checked at every box of the crate's own reader, every 4 KiB of a
+compare, every sample, and in every isobmff-rs walk.
+
+## Choices
+
+- A Dolby Vision configuration box the sample-entry allow-list does not hold (`dvwC`) fails the
+  walk first: `Unsupported(SampleEntryBox)`.
+- A zero-length NAL unit is skipped by the HEVC scan.
+- The `mdhd` comparison includes its flags.
+- The `tkhd` comparison leaves out the matrix (`rotation` checks it) and, for the video track,
+  the width and height (`headers` bit 2).
+- The `dolby` summary counts the copy's Dolby Vision entry type and configuration children as
+  signals, beside the samples.
+
+## Tests
+
+Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte builders of
+`src/boxes.rs` and a copy written by isobmff-rs's `MovieWriter`:
+
+- The copy of a source with a 64x48 `hvc1` track (rotated 90 degrees, a `tapt`, `colr`,
+  `pasp`, `fiel`, `mdcv`, `clli`, `amve` and `clap`), an `mp4a` track in one `roll` group, a
+  `moov` `udta` and a top-level `uuid`, written at 32x24 in two fragments: every check passes,
+  with 6 metadata boxes compared.
+- Each source error above, from a builder or a patched byte.
+- Copy failures: the range bit and primaries, a missing `pasp`, a `clap` width, an `mdcv` byte,
+  no `tapt`, an unscaled `clef`, the video width, a matrix value, the `mvhd` duration, an audio
+  sample byte, a group index of the second fragment, the `sidx` earliest presentation time, an
+  audio handler, a renamed `uuid` (paths `uuid#0` and `uuie#0`), Dolby T.35 OBUs and a broken
+  OBU in the copy samples, a copy with no video track.
+- The HEVC NAL and AV1 OBU scans; `BoxPath` printing; `max_alloc` 0 and the cancel flag.

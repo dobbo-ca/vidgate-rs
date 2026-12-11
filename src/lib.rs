@@ -18,6 +18,9 @@
 //!   reader and by the isobmff-rs sample walk, which must agree; [`entry::source`] and
 //!   [`entry::check`]: the source video sample entry walked by the crate's own reader, against
 //!   the allow-list and isobmff-rs `children()` (`docs/census.md`).
+//! - [`tracks::check`]: the tracks, non-video samples, headers, rotation, video sample entry,
+//!   aperture, metadata boxes, segment index and Dolby Vision signals of a copy against its
+//!   source (`docs/tracks.md`).
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
@@ -36,6 +39,7 @@
 
 mod boxes;
 pub mod census;
+mod dolby;
 pub mod entry;
 pub mod level;
 pub mod rate;
@@ -43,6 +47,7 @@ pub mod scale;
 pub mod sha256;
 pub mod ssimulacra2;
 pub mod timing;
+pub mod tracks;
 
 pub use ssimulacra2::{Image, Ssimulacra2};
 
@@ -95,6 +100,20 @@ pub enum Feature {
     EditList,
     /// An edit whose media rate is not 1.
     EditListRate,
+    /// A video track with other than one sample entry, an entry the sample-entry walk fails, or
+    /// a `clap` with a denominator of 0.
+    SampleEntryBox,
+    /// A `tapt` on a track that is not video, a second `tapt`, or one with children other than
+    /// one each of `clef`, `prof` and `enof` of 20 bytes.
+    ApertureBox,
+    /// A track that is not video with a sample table the copy does not carry (`sdtp`, `padb`,
+    /// `stdp`, `subs`, `stps`, `stsh`, `saiz`, `saio`) or a sample group box in a fragment.
+    SampleTable,
+    /// A Dolby Vision sample entry, configuration box, HEVC RPU NAL unit or AV1 metadata OBU.
+    DolbyVision,
+    /// A video sample entry other than HEVC, AVC or AV1, or an HEVC entry without a readable
+    /// `hvcC`.
+    Codec,
 }
 
 /// One gate check. `summary` holds two numbers whose meaning each check documents

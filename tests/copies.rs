@@ -1,8 +1,8 @@
-//! The sample census, the sample-entry walk and the timing checks over real copies
-//! (`docs/testing.md`, Copies): fragmented AV1 copies made by vidcopy-rs's pipeline tests at a
-//! pinned commit, so the census reads `trun` boxes from real files. `VIDGATE_COPIES` is the
-//! directory that the `copies` stage of `.github/ci/Dockerfile` fills; the timing checks also
-//! read the source fixtures from `VIDGATE_FIXTURES`.
+//! The sample census, the sample-entry walk, the timing checks and the track and box checks over
+//! real copies (`docs/testing.md`, Copies): fragmented AV1 copies made by vidcopy-rs's pipeline
+//! tests at a pinned commit, so the census reads `trun` boxes from real files. `VIDGATE_COPIES`
+//! is the directory that the `copies` stage of `.github/ci/Dockerfile` fills; the timing and
+//! track checks also read the source fixtures from `VIDGATE_FIXTURES`.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -92,5 +92,41 @@ fn timing_passes_on_every_copy() {
         assert_eq!(t.frame_count.summary, [k, k], "{name}");
         // The video track, and the audio track when the source has one.
         assert_eq!(t.av_offset.summary, [1 + i64::from(audio), 0], "{name}");
+    }
+}
+
+/// Every track and box check passes, except `metadata` on the copies of the MOV sources: their
+/// video `minf` holds a QuickTime `hdlr` that the copy does not carry.
+#[test]
+fn tracks_pass_on_every_copy() {
+    let cancel = AtomicBool::new(false);
+    // The `sidx`, `rotation` and `dolby` summaries of each copy.
+    let want: [[[i64; 2]; 3]; 5] = [
+        [[1, 0], [1, 0], [60, 0]],
+        [[1, 0], [1, 0], [60, 0]],
+        [[1, 0], [1, 0], [30, 0]],
+        [[2, 0], [2, 0], [120, 0]],
+        [[1, 0], [2, 0], [60, 0]],
+    ];
+    for (((source, _), (name, _)), summaries) in SOURCES.into_iter().zip(COPIES).zip(want) {
+        let t = vidgate::tracks::check(fixture(source), open(name), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for c in [
+            t.tracks, t.samples, t.headers, t.rotation, t.colour, t.entry, t.aperture, t.sidx,
+            t.dolby,
+        ] {
+            assert!(c.ran && c.pass, "{name}: {t:?}");
+        }
+        let mov = source.ends_with(".mov");
+        assert!(t.metadata.ran && t.metadata.pass != mov, "{name}: {t:?}");
+        let unequal: Vec<String> = t.unequal.iter().map(ToString::to_string).collect();
+        let hdlr: &[&str] = if mov {
+            &["moov/trak@1/mdia/minf/hdlr#0"]
+        } else {
+            &[]
+        };
+        assert_eq!(unequal, hdlr, "{name}");
+        let got = [t.sidx.summary, t.rotation.summary, t.dolby.summary];
+        assert_eq!(got, summaries, "{name}");
     }
 }

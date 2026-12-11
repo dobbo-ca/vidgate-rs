@@ -112,7 +112,7 @@ pub struct Timing {
     pub av_offset: Check,
 }
 
-const SKIPPED: Check = Check {
+pub(crate) const SKIPPED: Check = Check {
     ran: false,
     pass: false,
     summary: [0, 0],
@@ -413,7 +413,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
 }
 
 /// Reads a movie, charging what isobmff-rs keeps to `budget`.
-fn movie<R: Read + Seek>(
+pub(crate) fn movie<R: Read + Seek>(
     r: &mut R,
     budget: &mut usize,
     cancel: &AtomicBool,
@@ -425,7 +425,7 @@ fn movie<R: Read + Seek>(
     Ok(m)
 }
 
-fn is_audio(t: &Track) -> bool {
+pub(crate) fn is_audio(t: &Track) -> bool {
     t.handler.0 == *b"soun"
 }
 
@@ -435,7 +435,7 @@ fn rate_one(e: &Edit) -> bool {
 
 /// The empty edit's duration (0 without one) and the edit of an edit list of the supported
 /// shapes, `[]`, `[edit]` and `[empty, edit]`; `Unsupported(EditList)` for any other.
-fn shape(edits: &[Edit]) -> Result<(u64, Option<Edit>), Error> {
+pub(crate) fn shape(edits: &[Edit]) -> Result<(u64, Option<Edit>), Error> {
     match edits {
         [] => Ok((0, None)),
         [e] if e.media_time >= 0 => Ok((0, Some(*e))),
@@ -489,24 +489,24 @@ fn twice_gap(copy: (i128, i128), src: (i128, i128), lead: i128, m: i128) -> Opti
 }
 
 /// A count as a summary number.
-fn int(n: u64) -> i64 {
+pub(crate) fn int(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// The failed rules of a check, and where the first failure was.
 #[derive(Default)]
-struct Fails {
+pub(crate) struct Fails {
     bits: i64,
     at: Option<i64>,
 }
 
 impl Fails {
-    fn fail(&mut self, bit: u32, at: Option<i64>) {
+    pub(crate) fn fail(&mut self, bit: u32, at: Option<i64>) {
         self.bits |= 1 << bit;
         self.at = self.at.or(at);
     }
 
-    fn check(&self, none: i64) -> Check {
+    pub(crate) fn check(&self, none: i64) -> Check {
         Check {
             ran: true,
             pass: self.bits == 0,
@@ -712,6 +712,7 @@ mod tests {
             ctts: ctts.map(<[i32]>::to_vec),
             tkhd: 0,
             mdhd: None,
+            size: 1,
         }
     }
 
@@ -727,6 +728,7 @@ mod tests {
             ctts: None,
             tkhd: 0,
             mdhd: None,
+            size: 1,
         }
     }
 

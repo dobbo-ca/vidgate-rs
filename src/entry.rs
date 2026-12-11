@@ -115,7 +115,7 @@ pub fn check<R: Read + Seek>(
     walk(&mut src, range, &mut budget, cancel)
 }
 
-fn walk<R: Read + Seek>(
+pub(crate) fn walk<R: Read + Seek>(
     r: &mut R,
     range: isobmff::Extent,
     budget: &mut usize,

@@ -12,7 +12,7 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
   natively on arm64 (the aarch64 SHA2 kernel), then again with `VIDGATE_SIMD=scalar`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
-  tests over both and the timing checks over each copy (Fixtures and Copies, below).
+  tests over both and the timing and track checks over each copy (Fixtures and Copies, below).
 
 The one dependency, isobmff-rs, is fetched by `cargo fetch --locked` in its own image layer; every
 cargo step of the crate after it runs offline. The crate root denies `unsafe_code`,
@@ -48,7 +48,10 @@ In `src/ssimulacra2.rs`:
 Symmetry is not asserted: SSIMULACRA2 is not symmetric.
 
 The box reader, the sample census and the sample-entry walk have byte-builder unit tests in
-`src/boxes.rs`, `src/census.rs` and `src/entry.rs`, listed in `docs/census.md`.
+`src/boxes.rs`, `src/census.rs` and `src/entry.rs`, listed in `docs/census.md`. The timing
+checks and the track and box checks have them in `src/timing.rs`, `src/tracks.rs` and
+`src/dolby.rs`, each with a copy written by isobmff-rs's `MovieWriter`, listed in
+`docs/timing.md` and `docs/tracks.md`.
 
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
@@ -95,7 +98,14 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   `m4_full.mp4`, `m4a_full.mp4`) without the full-frame-rate opt-in, as vidcopy-rs made them:
   `frame_count`, `pts`, `edit_list` and `av_offset` all run and pass, `frame_count` is
   `[K, K]` with K the kept frame count above, and `av_offset` compares the video track plus the
-  AAC track of the two `_full` fixtures.
+  AAC track of the two `_full` fixtures;
+- `tracks::check` of each copy against its source fixture: every check runs and passes, except
+  `metadata` on the copies of the three MOV sources, which fails with the one unequal path
+  `moov/trak@1/mdia/minf/hdlr#0` (the QuickTime data handler a copy does not carry). The `sidx`
+  summaries are `[1, 0]`, `[1, 0]`, `[1, 0]`, `[2, 0]` and `[1, 0]` (references), the
+  `rotation` summaries `[1, 0]`, `[1, 0]`, `[1, 0]`, `[2, 0]` and `[2, 0]` (tracks compared),
+  and the `dolby` summaries `[60, 0]`, `[60, 0]`, `[30, 0]`, `[120, 0]` and `[60, 0]` (samples
+  scanned).
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 
