@@ -116,6 +116,19 @@ pub struct Av1Level {
     pub max_tile_cols: u32,
 }
 
+impl HevcLevel {
+    /// The CPB input rate and size for [`cpb`] at this level: `(MaxBR * BrVclFactor` bits/s,
+    /// `MaxCPB * CpbVclFactor` bits), both factors 1000 for Main and Main 10. The rate comes from
+    /// `MaxBR` and the size from `MaxCPB`. The VCL factors are below the NAL ones (1100), so a
+    /// stream that passes with them also passes the NAL-unit limits.
+    pub const fn cpb_vcl(&self) -> (u32, u32) {
+        (
+            self.max_br.saturating_mul(1000),
+            self.max_cpb.saturating_mul(1000),
+        )
+    }
+}
+
 /// A row from its Table A.8 columns `(MaxLumaPs, MaxCPB, MaxSliceSegmentsPerPicture,
 /// MaxTileRows, MaxTileCols)` and Table A.9 columns `(MaxLumaSr, MaxBR, MinCrBase)`.
 const fn hevc(idc: u8, a8: (u64, u32, u32, u32, u32), a9: (u64, u32, u32)) -> HevcLevel {
@@ -885,6 +898,17 @@ mod tests {
             Ok(Some(1))
         );
         assert_eq!(run(&[], 600, rate, buf), Ok(None));
+        // Level 1, where MaxBR (128) and MaxCPB (350) differ: the rate is 128,000 bit/s and the
+        // buffer 350,000 bits. Unit 0 holds at most 43,750 bytes, and units at 0 and 2 s at most
+        // 2 * 128,000 + 350,000 bits = 75,750 bytes. With the two swapped, unit 0 would fail.
+        assert_eq!(HEVC[0].idc, 30);
+        let (rate, buf) = HEVC[0].cpb_vcl();
+        assert_eq!((rate, buf), (128_000, 350_000));
+        assert_eq!(run(&[(43_750, 0)], 1, rate, buf), Ok(None));
+        assert_eq!(run(&[(43_751, 0)], 1, rate, buf), Ok(Some(0)));
+        assert_eq!(run(&[(43_750, 0), (32_000, 2)], 1, rate, buf), Ok(None));
+        assert_eq!(run(&[(43_750, 0), (32_001, 2)], 1, rate, buf), Ok(Some(1)));
+        assert_eq!(run(&[(43_750, 0)], 1, buf, rate), Ok(Some(0)));
         assert_eq!(
             run(&[(1, 0)], 0, rate, buf),
             Err(Error::Unsupported(Feature::Timing))
