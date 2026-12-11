@@ -107,7 +107,7 @@ side by side. `lead` is the source empty edit in the track timescale, rounded ha
 | 5 | a sample description index differs |
 | 6 | the sample groups differ (below) |
 | 7 | the copy track has a sample table of the list in source check 5 |
-| 8 | a track that is neither video nor audio does not have the source's last edit as one offset edit (`segment_duration` 0, rate 1, same `media_time`), or no edits without source edits |
+| 8 | a track that is neither video nor audio does not have one edit of rate 1 with the source's `media_time` and its `segment_duration` plus the source empty edit (0 stays 0), or no edits without source edits |
 
 Sample groups: for each `sbgp` of the source `stbl`, its runs padded with index 0 to the sample
 count are compared with the copy's: each `traf` of the track in file order, its `sbgp` of the
@@ -174,8 +174,8 @@ real size there; a box in one file only is unequal. The boxes the writer rebuild
 | `moov` | `mvhd`, `mvex`, `free`, `skip`, `wide` |
 | `trak` | `tkhd`, `edts`, `tapt` |
 | `mdia` | `mdhd` |
-| `minf` | `vmhd`, `smhd`, `dinf`; the video `stbl` |
-| `stbl` | everything but `stsd` and `sgpd` |
+| `minf` | `dinf`; `vmhd` and `stbl` of the video track; `smhd` of every other track |
+| `stbl` | `stts`, `ctts`, `cslg`, `stsc`, `stsz`, `stz2`, `stco`, `co64`, `stss`, `sbgp` and the tables of source check 5 |
 
 Some boxes are removed because they would be invalid in the copy. They are skipped in the source
 and must be absent from the copy, where each one is unequal:

@@ -54,7 +54,8 @@ both run:
 - `Gaps`: `g_min`, and `s_max` over a window queue of at most 301 entries.
 
 `rate::plan` collects the frames into a list (it is the test API and returns the kept flags);
-`timing::check` keeps no per-sample list. It walks the source video samples twice (rate design
+`timing::check` keeps no per-sample list. It walks the samples of each source track that is not
+video and has an edit once (source check 4), and the source video samples twice (rate design
 section 1): pass 1 gives `p_end`, the class and the target; pass 2 streams the kept `pts`
 `q[0..K)` into a ring of at most 18 entries, side by side with the one walk of the copy's video
 samples in decode order. The copy's `cts` go through a second `Order` and are compared with `q`
@@ -93,7 +94,11 @@ presentation walk or edit-copy helpers.
    `media_time > 0` is `Unsupported(Timing)` (rate design section 7.3: an empty edit with
    `media_time`). An empty edit on any track with `mvhd_ts = 0` is `Unsupported(Timing)`; for a
    track that is not video `tracks::check` gives the same error.
-4. No video samples: `Unsupported(VideoTrackCount)`; the `timing::end` and `rate::plan` timing
+4. Every track that is not video, with an edit whose `segment_duration` is above 0: the media ends
+   at least one movie tick before the edit, `sum * mvhd_ts <= (segment_duration - 1) * ts_track`
+   with `sum` the media from `media_time` to the end of the last sample: `Unsupported(EditList)`.
+   An edit that is the media rounded up to the next movie tick is accepted.
+5. No video samples: `Unsupported(VideoTrackCount)`; the `timing::end` and `rate::plan` timing
    rules: `Unsupported(Timing)`.
 
 ## Rules
@@ -128,7 +133,7 @@ start shift above, and `S = min(cts_copy) - p0 - E'`.
 | 4 | `S < 0`, or, for one copy video edit, `media_time_copy - media_time_src != S` (`media_time_src = 0` without source edits) |
 | 5 | for one copy video edit, its `segment_duration` is not `segment_duration_src + E` (0 stays 0); without source edits, not `(p_end * mvhd_ts + ts - 1) / ts` |
 | 6 | the source has edits and the copy video `tkhd` duration differs from the source's |
-| 7 | a copied audio track's edits are not `[(0, media_time_src, rate 1)]` (source with edits) or `[]` (source without) |
+| 7 | a copied audio track's edits are not one edit of rate 1 with the source's `media_time` and `segment_duration_src + E` (0 stays 0), or `[]` for a source without edits |
 
 **`av_offset`** (rate design section 7.3). For the video track and
 each source `soun` track with samples: `P` is the first presented time (video: `p0` and the
@@ -145,7 +150,8 @@ timescale, inclusive). A source audio track with no copy track fails. The produc
 
 ## Choices
 
-- A source audio edit that ends before its media is accepted: only its `media_time` is compared.
+- A source audio edit that ends before its media (an end trim) is accepted: the copy holds all of
+  the media and the same edit length.
 - The first audio time is the first sample in decode order (AAC has no composition offsets).
 - An empty edit with `media_time` is `Timing`, as rate design section 7.3 says; the record
   cannot tell it from the other `Timing` cases.
@@ -169,6 +175,9 @@ copy written by isobmff-rs's `MovieWriter`):
 - An empty edit with `media_time` (video and audio, `E'` 16 and 1248) is `Timing`; with `E = 0`
   the edit is copied with `media_time` 15. `E = 25` gives a shift of exactly 15; `ts` 100 and
   `E = 5` give 1, and a shift of 0 passes the A/V offset at `X = 1000` but fails bit 4.
+- Audio edit lengths (`ts` 48000, 2048 ticks after the priming, 25.6 ticks at `mvhd_ts` 600): 20 and
+  26 copied, another length fails bit 7, 27 is `EditList`; an edit of 50 after an empty edit of 26 is
+  76 in the copy.
 - Audio: the offset edit `[(0, 1024)]` copied as is, a different one failing bit 7, a 44.1 kHz
   track behind an empty edit of 26 shifted by 1147 (1146 fails), a missing copy track.
 - Decode times: a reorder delay with `cts < dts`, equal decode times, wrong durations, an

@@ -8,12 +8,12 @@ use std::cell::RefCell;
 use std::io::{Read, Seek};
 use std::sync::atomic::AtomicBool;
 
-use isobmff::{Clap, Colr, Edit, Extent, FourCc, Movie, Sample, SampleEntry, Tapt, Track};
+use isobmff::{Clap, Colr, Extent, FourCc, Movie, Sample, SampleEntry, Tapt, Track};
 
 use crate::boxes::{self, Children, Header, Shared};
 use crate::dolby::Scan;
 use crate::entry::{self, Child, EntryCheck, Fail};
-use crate::timing::{Fails, SKIPPED, int, is_audio, lead, movie, shape};
+use crate::timing::{Fails, SKIPPED, edit_kept, int, is_audio, lead, movie, shape};
 use crate::{Check, Error, Feature, Limits};
 
 const SAMPLE_ENTRY: Error = Error::Unsupported(Feature::SampleEntryBox);
@@ -273,13 +273,13 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
             continue;
         };
         let at = id(st);
-        let (e, last) = shape(&st.edits)?;
+        let (e, _) = shape(&st.edits)?;
         let shift = lead(e, st.timescale, src.timescale)?;
         let sum = pair(&io, (st, ct), shift, budget, &mut sm, at)?;
         if u128::from(ct.duration) != sum {
             hd.fail(4, at);
         }
-        if !is_audio(st) && !offset_edit(last, &ct.edits) {
+        if !is_audio(st) && !edit_kept(&st.edits, &ct.edits)? {
             sm.fail(8, at);
         }
         if !groups(&io, st, ct, end)? {
@@ -623,23 +623,6 @@ fn same_times<S: Read + Seek, C: Read + Seek>(
         (a.flags, a.created, a.modified) == (b.flags, b.created, b.modified)
             && boxes::same(&mut io.s(), a.mid, &mut io.c(), b.mid, io.cancel)?,
     )
-}
-
-/// The edit list of a copied track that is neither video nor audio: the source's last edit as an
-/// offset edit (`segment_duration` 0, rate 1), or none without source edits.
-fn offset_edit(last: Option<Edit>, edits: &[Edit]) -> bool {
-    match (last, edits) {
-        (None, []) => true,
-        (Some(l), [e]) => {
-            *e == Edit {
-                segment_duration: 0,
-                media_time: l.media_time,
-                rate_integer: 1,
-                rate_fraction: 0,
-            }
-        }
-        _ => false,
-    }
 }
 
 /// The `tkhd` duration of a copy track from its own facts, in the movie timescale `mvhd_ts`:
@@ -1521,9 +1504,26 @@ impl Level {
             Level::Trak => matches!(kind, b"tkhd" | b"edts" | b"tapt"),
             Level::Mdia => kind == b"mdhd",
             Level::Minf => {
-                matches!(kind, b"vmhd" | b"smhd" | b"dinf") || (video && kind == b"stbl")
+                kind == b"dinf"
+                    || (video && matches!(kind, b"vmhd" | b"stbl"))
+                    || (!video && kind == b"smhd")
             }
-            Level::Stbl => !matches!(kind, b"stsd" | b"sgpd"),
+            Level::Stbl => {
+                TABLES.contains(&kind)
+                    || matches!(
+                        kind,
+                        b"stts"
+                            | b"ctts"
+                            | b"cslg"
+                            | b"stsc"
+                            | b"stsz"
+                            | b"stz2"
+                            | b"stco"
+                            | b"co64"
+                            | b"stss"
+                            | b"sbgp"
+                    )
+            }
             Level::Item => false,
         }
     }
@@ -2608,7 +2608,7 @@ mod tests {
         // An offset edit runs from its `media_time` to the end of the media: 3072 - 48 ticks
         // are 63 ms, not 64.
         let edit = Timed {
-            edits: vec![(10, 0, RATE1)],
+            edits: vec![(0, 0, RATE1)],
             ..audio()
         };
         let edited = src_of(&video(&kids()), &video_extra(), &edit, &audio_extra());
@@ -2813,6 +2813,20 @@ mod tests {
         };
         let s = src_of(&video(&kids()), &x, &audio(), &audio_extra());
         assert_eq!(unequal(&s, &copy(&s)), one("moov/trak@1/tref#0"));
+        // Boxes of the audio track that a copy does not carry: one in `stbl` that is not a sample
+        // table, and a video media header. An `smhd` is rebuilt.
+        let with = |x: Extra| src_of(&video(&kids()), &video_extra(), &audio(), &x);
+        let mut x = audio_extra();
+        x.stbl.push(bx(b"free", &[]));
+        let s = with(x);
+        assert_eq!(unequal(&s, &good), one("moov/trak@2/mdia/minf/stbl/free#0"));
+        let mut x = audio_extra();
+        x.minf.push(fbx(b"vmhd", 1, &[0; 8]));
+        let s = with(x);
+        assert_eq!(unequal(&s, &good), one("moov/trak@2/mdia/minf/vmhd#0"));
+        let mut x = audio_extra();
+        x.minf.push(fbx(b"smhd", 0, &[0; 4]));
+        assert_eq!(unequal(&with(x), &good), (ok(6, 0), Vec::new()));
         // A QuickTime `minf` data handler, an `iods` and a `pnot` are left out of a copy: in the
         // source they are not compared, in the copy each is unequal.
         let dhlr = fbx(b"hdlr", 0, &cat(&[&b"dhlr"[..], b"alis", &[0; 13]]));
@@ -3091,7 +3105,7 @@ mod tests {
     fn sidx_after_an_edit() {
         let src = source();
         let at = |media_time: i64| {
-            let e: &'static [Edit] = Box::leak(Box::new([Edit {
+            let e: &'static [isobmff::Edit] = Box::leak(Box::new([isobmff::Edit {
                 segment_duration: 67,
                 media_time,
                 rate_integer: 1,
