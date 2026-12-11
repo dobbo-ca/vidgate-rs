@@ -491,7 +491,7 @@ impl Converter {
                 return Err(Error::Cancelled);
             }
             let (y0, c0) = (row * w, (row / 2) * cw);
-            for (x, o) in px.chunks_exact_mut(3).enumerate() {
+            for (x, o) in px.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let ci = c0 + x / 2;
                 let ly = (at(y, y0 + x) - self.y_off) / self.y_range;
                 let pb = (at(cb, ci) - self.c_off) / self.c_range;
@@ -891,8 +891,10 @@ mod tests {
             let [depth, m, t] = [depth, m, t].map(|s| s.parse::<u8>().unwrap());
             let bytes = std::fs::read(dir.join(raw)).unwrap();
             let wide: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
                 .collect();
             let (luma, chroma) = (w * h, w.div_ceil(2) * h.div_ceil(2));
             let planes = if depth == 8 {
@@ -917,8 +919,10 @@ mod tests {
             // zscale's planes are G, B and R.
             let gbr = std::fs::read(dir.join(format!("{case}.gbr"))).unwrap();
             let want: Vec<u16> = gbr
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
                 .collect();
             assert_eq!(want.len(), 3 * luma, "{case}");
             let mut psnr = [0.0f64; 3];
