@@ -536,6 +536,11 @@ fn source_checks<R: Read + Seek>(
     let copy_size = scale::size(size.0, size.1, cap)?;
     let mut left = budget.saturating_sub(bytes.len());
     let walk = entry::walk(r, entry.range, &mut left, cancel)?;
+    // A child the walk cannot read (a 64-bit size, for example) could be an `mdcv` or `clli`
+    // that the equality rule below would not see.
+    if !walk.pass() {
+        return Err(SAMPLE_ENTRY);
+    }
     let mut hdr: [Option<Vec<u8>>; 2] = [None, None];
     for (slot, kind) in hdr.iter_mut().zip([b"mdcv", b"clli"]) {
         let Some(c) = walk.children.iter().find(|c| c.kind == *kind) else {
@@ -550,6 +555,7 @@ fn source_checks<R: Read + Seek>(
         left = left.saturating_sub(v.len());
         *slot = Some(v);
     }
+    drop(walk);
     let first = sei::First {
         depth: info.bit_depth_luma,
         size,

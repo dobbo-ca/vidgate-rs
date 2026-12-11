@@ -227,7 +227,7 @@ fn av1_passes_on_every_copy() {
         }
         assert_eq!(a.level.summary, level, "{name}");
         // The copy carries the source's code points, all of limited range.
-        assert_eq!(a.colour.summary, [0, p << 33 | t << 17 | m << 1], "{name}");
+        assert_eq!(a.colour.summary, [0, (p << 33) | (t << 17) | (m << 1)], "{name}");
     }
 }
 
