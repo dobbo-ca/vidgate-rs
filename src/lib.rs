@@ -9,7 +9,13 @@
 //! - [`level::check`]: a declared HEVC or AV1 level against the copy's size and timing;
 //!   [`level::cpb`] and [`level::au_size`]: the HEVC CPB and access-unit size checks
 //!   (`docs/level.md`).
-#![forbid(unsafe_code)]
+//! - [`sha256::Digest`]: streaming SHA-256 (FIPS 180-4), ported from Go `crypto/sha256` with its
+//!   x86_64 SHA-NI and aarch64 SHA2 kernels; [`sha256::kernel`] names the kernel in use.
+#![deny(
+    unsafe_code,
+    unsafe_op_in_unsafe_fn,
+    clippy::undocumented_unsafe_blocks
+)]
 #![cfg_attr(
     not(test),
     deny(
@@ -24,6 +30,7 @@
 pub mod level;
 pub mod rate;
 pub mod scale;
+pub mod sha256;
 pub mod ssimulacra2;
 pub mod timing;
 
