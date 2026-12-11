@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "28f0bfe6d298a929f3e0c0ae89dd1b1683a1adc3" }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "0496c61dfa5cdd4e5e21df7a35f4403b8748889f" }
+hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "1e6aad750236d4269dc7f16298853ca01b6d8332" }
 
 [features]
 # The fixture tests (tests/census.rs, tests/entry.rs, tests/copies.rs) need the files that the

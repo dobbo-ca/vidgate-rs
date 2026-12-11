@@ -1,5 +1,6 @@
-//! A quality gate for video copies, in pure Rust. Its one dependency is isobmff-rs, the
-//! container parser it checks against.
+//! A quality gate for video copies, in pure Rust. Its dependencies are isobmff-rs, the
+//! container parser it checks against, and av1-rs and hevc-rs, whose header readers give the
+//! bitstream facts of the copy and of the source.
 //!
 //! - [`Ssimulacra2`]: SSIMULACRA2 as computed by the `ssimulacra2` tool of libjxl v0.11.2, ported
 //!   operation for operation (`docs/ssimulacra2.md`). One value holds the buffers for one frame
@@ -21,6 +22,9 @@
 //! - [`tracks::check`]: the tracks, non-video samples, headers, rotation, video sample entry,
 //!   aperture, metadata boxes, segment index and Dolby Vision signals of a copy against its
 //!   source (`docs/tracks.md`).
+//! - [`av1::check`]: the `av1C` and sequence header, colour, frame size, frame structure, sample
+//!   flags, declared level, AV1 Annex A limits, byte-rate cap and `btrt` of a copy against its
+//!   source (`docs/av1.md`).
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
@@ -37,6 +41,7 @@
     )
 )]
 
+pub mod av1;
 mod boxes;
 pub mod census;
 mod dolby;
@@ -73,7 +78,8 @@ pub enum Error {
     Unsupported(Feature),
     /// The crate's own box reader cannot read the file: a box smaller than its header or past
     /// its parent, a table whose entries do not fit its box, a fragment without a track header,
-    /// or a sample run with no size to use.
+    /// or a sample run with no size to use; for [`av1::check`], an `hvcC` whose parameter sets
+    /// hevc-rs finds invalid.
     Malformed,
     /// isobmff-rs cannot parse the file; the text is its error class (`truncated`, `malformed`,
     /// `no-moov`, ...).
@@ -95,14 +101,17 @@ pub enum Feature {
     VideoTrackCount,
     /// A short side outside 16..=2160, or a short-side cap outside 16..=1080.
     Size,
-    /// Colour metadata outside the allow-list: a chroma sample location type above 5.
+    /// Colour metadata outside the allow-list: a chroma sample location type above 5; for
+    /// [`av1::check`], also no VUI, VUI code points outside the allow-list, or a `colr` that
+    /// differs from the VUI.
     Colour,
     /// An edit list shape other than one edit, or one empty edit and one edit.
     EditList,
     /// An edit whose media rate is not 1.
     EditListRate,
     /// A video track with other than one sample entry, an entry the sample-entry walk fails, or
-    /// a `clap` with a denominator of 0.
+    /// a `clap` with a denominator of 0; for [`av1::check`], also `hvcC` profile, tier and level
+    /// bytes that differ from the SPS, or an entry size other than the SPS's cropped size.
     SampleEntryBox,
     /// A `tapt` on a track that is not video, a second `tapt`, or one with children other than
     /// one each of `clef`, `prof` and `enof` of 20 bytes.
@@ -114,8 +123,12 @@ pub enum Feature {
     /// A Dolby Vision sample entry, configuration box, HEVC RPU NAL unit or AV1 metadata OBU.
     DolbyVision,
     /// A video sample entry other than HEVC, AVC or AV1, or an HEVC entry without a readable
-    /// `hvcC`.
+    /// `hvcC`; for [`av1::check`], any source entry other than HEVC, or an HEVC extension hevc-rs
+    /// does not read.
     Codec,
+    /// An HEVC source that is not 4:2:0 at 8 or 10 bits with equal luma and chroma depths, uses a
+    /// range extension tool, or is not Main, Main 10, Main Intra or Main 10 Intra.
+    ChromaOrDepth,
 }
 
 /// One gate check. `summary` holds two numbers whose meaning each check documents

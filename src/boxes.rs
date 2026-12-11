@@ -713,6 +713,202 @@ pub(crate) mod build {
         bx(b"colr", &cat(&[b"nclc", &codes]))
     }
 
+    /// A bit writer, most significant bit first.
+    #[derive(Default)]
+    pub(crate) struct Bits(Vec<bool>);
+
+    impl Bits {
+        /// The low `n` bits of `v`.
+        pub(crate) fn put(&mut self, n: u32, v: u64) {
+            for i in (0..n).rev() {
+                self.0.push((v >> i) & 1 == 1);
+            }
+        }
+
+        /// `ue(v)`, unsigned exponential Golomb (H.265 9.2).
+        pub(crate) fn ue(&mut self, v: u32) {
+            let x = u64::from(v) + 1;
+            let n = 64 - x.leading_zeros();
+            self.put(n - 1, 0);
+            self.put(n, x);
+        }
+
+        /// The bits, padded with zeros to a whole byte.
+        pub(crate) fn align(&self) -> Vec<u8> {
+            let mut out: Vec<u8> = Vec::new();
+            for (i, &b) in self.0.iter().enumerate() {
+                if i.is_multiple_of(8) {
+                    out.push(0);
+                }
+                if b {
+                    *out.last_mut().unwrap() |= 0x80 >> (i % 8);
+                }
+            }
+            out
+        }
+
+        /// The bits, then a 1 and zeros to a whole byte (the trailing bits).
+        pub(crate) fn trailing(mut self) -> Vec<u8> {
+            self.0.push(true);
+            self.align()
+        }
+    }
+
+    /// `rbsp` with emulation prevention bytes (H.265 7.4.2).
+    pub(crate) fn escape(rbsp: &[u8]) -> Vec<u8> {
+        let (mut out, mut zeros) = (Vec::new(), 0);
+        for &b in rbsp {
+            if zeros >= 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+
+    /// The VUI of an [`Sps`]: `video_full_range_flag`, the colour code points (none: no colour
+    /// description) and `chroma_sample_loc_type` of both fields (none: no chroma location).
+    #[derive(Clone, Copy)]
+    pub(crate) struct Vui {
+        pub(crate) full_range: bool,
+        pub(crate) codes: Option<(u8, u8, u8)>,
+        pub(crate) loc: Option<u32>,
+    }
+
+    /// An H.265 SPS for [`hvcc_sps`].
+    #[derive(Clone, Copy)]
+    pub(crate) struct Sps {
+        pub(crate) width: u32,
+        pub(crate) height: u32,
+        /// `chroma_format_idc`.
+        pub(crate) chroma: u32,
+        /// Luma and chroma bit depths.
+        pub(crate) depth: (u32, u32),
+        /// `general_profile_space << 6 | general_tier_flag << 5 | general_profile_idc`.
+        pub(crate) ptl: u8,
+        /// The 32 compatibility flags.
+        pub(crate) compat: u32,
+        /// The 48 constraint flags.
+        pub(crate) constraint: u64,
+        pub(crate) level: u8,
+        /// `None` writes no VUI.
+        pub(crate) vui: Option<Vui>,
+    }
+
+    /// A 64x48 Main 4:2:0 8-bit SPS at level 2 (progressive, frame only) with a BT.709 VUI of
+    /// limited range and no chroma location.
+    pub(crate) const SPS: Sps = Sps {
+        width: 64,
+        height: 48,
+        chroma: 1,
+        depth: (8, 8),
+        ptl: 1,
+        compat: 0x6000_0000,
+        constraint: 0x9000_0000_0000,
+        level: 60,
+        vui: Some(Vui {
+            full_range: false,
+            codes: Some((1, 1, 1)),
+            loc: None,
+        }),
+    };
+
+    /// An `hvcC` with 4-byte NAL lengths and one array of one SPS NAL unit made from `s` (H.265
+    /// 7.3.2.2, no conformance window, 8x8 to 16x16 coding blocks, no extensions); its profile,
+    /// level and format bytes are those of `s`.
+    pub(crate) fn hvcc_sps(s: &Sps) -> Vec<u8> {
+        let mut b = Bits::default();
+        b.put(4, 0); // sps_video_parameter_set_id
+        b.put(3, 0); // sps_max_sub_layers_minus1
+        b.put(1, 1); // sps_temporal_id_nesting_flag
+        b.put(8, u64::from(s.ptl));
+        b.put(32, u64::from(s.compat));
+        b.put(48, s.constraint);
+        b.put(8, u64::from(s.level));
+        b.ue(0); // sps_seq_parameter_set_id
+        b.ue(s.chroma);
+        if s.chroma == 3 {
+            b.put(1, 0); // separate_colour_plane_flag
+        }
+        b.ue(s.width);
+        b.ue(s.height);
+        b.put(1, 0); // conformance_window_flag
+        b.ue(s.depth.0 - 8);
+        b.ue(s.depth.1 - 8);
+        b.ue(4); // log2_max_pic_order_cnt_lsb_minus4
+        b.put(1, 1); // sps_sub_layer_ordering_info_present_flag
+        for _ in 0..3 {
+            b.ue(0); // max_dec_pic_buffering_minus1, max_num_reorder_pics, max_latency_increase
+        }
+        b.ue(0); // log2_min_luma_coding_block_size_minus3
+        b.ue(1); // log2_diff_max_min_luma_coding_block_size
+        b.ue(0); // log2_min_luma_transform_block_size_minus2
+        b.ue(2); // log2_diff_max_min_luma_transform_block_size
+        b.ue(0); // max_transform_hierarchy_depth_inter
+        b.ue(0); // max_transform_hierarchy_depth_intra
+        b.put(4, 0); // scaling_list_enabled, amp, sample_adaptive_offset, pcm
+        b.ue(0); // num_short_term_ref_pic_sets
+        b.put(3, 0); // long_term_ref_pics_present, temporal_mvp, strong_intra_smoothing
+        match s.vui {
+            None => b.put(1, 0),
+            Some(v) => {
+                b.put(1, 1); // vui_parameters_present_flag
+                b.put(2, 0); // aspect_ratio_info_present_flag, overscan_info_present_flag
+                b.put(1, 1); // video_signal_type_present_flag
+                b.put(3, 5); // video_format
+                b.put(1, u64::from(v.full_range));
+                match v.codes {
+                    Some((p, t, m)) => {
+                        b.put(1, 1);
+                        b.put(
+                            24,
+                            (u64::from(p) << 16) | (u64::from(t) << 8) | u64::from(m),
+                        );
+                    }
+                    None => b.put(1, 0),
+                }
+                match v.loc {
+                    Some(l) => {
+                        b.put(1, 1);
+                        b.ue(l);
+                        b.ue(l);
+                    }
+                    None => b.put(1, 0),
+                }
+                // Neutral chroma, field sequence, frame field info, default display window,
+                // timing and bitstream restriction flags.
+                b.put(6, 0);
+            }
+        }
+        b.put(1, 0); // sps_extension_present_flag
+        let nal = [vec![0x42, 0x01], escape(&b.trailing())].concat();
+        let (c, d0, d1) = (s.chroma as u8, (s.depth.0 - 8) as u8, (s.depth.1 - 8) as u8);
+        let mut p = vec![1, s.ptl];
+        p.extend(s.compat.to_be_bytes());
+        p.extend(&s.constraint.to_be_bytes()[2..]);
+        p.push(s.level);
+        p.extend([
+            0xF0,
+            0,
+            0xFC,
+            0xFC | c,
+            0xF8 | d0,
+            0xF8 | d1,
+            0,
+            0,
+            0x0F,
+            1,
+            0xA1,
+            0,
+            1,
+        ]);
+        p.extend(u16::try_from(nal.len()).unwrap().to_be_bytes());
+        p.extend(nal);
+        bx(b"hvcC", &p)
+    }
+
     /// An `hvcC` of 23 bytes with no parameter set arrays and 4-byte NAL lengths.
     pub(crate) fn hvcc() -> Vec<u8> {
         let mut p = [0u8; 23];

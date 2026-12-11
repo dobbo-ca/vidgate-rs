@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "av1"
+version = "0.1.0"
+source = "git+https://github.com/dobbo-ca/av1-rs?rev=0496c61dfa5cdd4e5e21df7a35f4403b8748889f#0496c61dfa5cdd4e5e21df7a35f4403b8748889f"
+dependencies = [
+ "isobmff",
+]
+
+[[package]]
+name = "hevc"
+version = "0.1.0"
+source = "git+https://github.com/dobbo-ca/hevc-rs?rev=1e6aad750236d4269dc7f16298853ca01b6d8332#1e6aad750236d4269dc7f16298853ca01b6d8332"
+dependencies = [
+ "isobmff",
+]
+
+[[package]]
 name = "isobmff"
 version = "0.1.0"
 source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=28f0bfe6d298a929f3e0c0ae89dd1b1683a1adc3#28f0bfe6d298a929f3e0c0ae89dd1b1683a1adc3"
@@ -11,5 +27,7 @@ source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=28f0bfe6d298a929f3e0c0a
 name = "vidgate"
 version = "0.1.0"
 dependencies = [
+ "av1",
+ "hevc",
  "isobmff",
 ]

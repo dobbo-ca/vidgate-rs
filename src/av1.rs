@@ -1,0 +1,2109 @@
+//! The AV1 bitstream checks of a copy against its source (`docs/av1.md`): the `av1C` and the
+//! sequence header, the colour, the frame size, the frame structure, the sample flags, the
+//! declared level, the AV1 Annex A limits with the byte-rate cap, and the `btrt`. The source
+//! facts come from its `hvcC` (hevc-rs `probe_hvcc`); the copy is read with av1-rs's
+//! `HeaderReader` and with the crate's own OBU walk. A problem in the source is an `Err`; a
+//! problem in the copy is a failed [`Check`].
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::AtomicBool;
+
+use ::av1::{FrameFacts, HeaderReader, SequenceFacts, UnitFacts};
+use isobmff::{Av1c, Btrt, Colr, Extent, Movie, PropValue, SampleEntry, Track};
+
+use crate::boxes::{self, Shared};
+use crate::level::{self, Av1Level, Codec};
+use crate::rate::{self, Gaps};
+use crate::timing::{Fails, SKIPPED, int, movie};
+use crate::tracks::is_video;
+use crate::{Check, Error, Feature, Limits, scale};
+
+const SAMPLE_ENTRY: Error = Error::Unsupported(Feature::SampleEntryBox);
+const CODEC: Error = Error::Unsupported(Feature::Codec);
+const CHROMA: Error = Error::Unsupported(Feature::ChromaOrDepth);
+const COLOUR: Error = Error::Unsupported(Feature::Colour);
+const SIZE: Error = Error::Unsupported(Feature::Size);
+
+/// OBU types (AV1 6.2.2).
+const OBU_SEQUENCE_HEADER: u8 = 1;
+const OBU_FRAME_HEADER: u8 = 3;
+const OBU_TILE_GROUP: u8 = 4;
+const OBU_METADATA: u8 = 5;
+const OBU_FRAME: u8 = 6;
+const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
+/// `frame_type` (AV1 6.8.2).
+const KEY_FRAME: u8 = 0;
+const INTRA_ONLY_FRAME: u8 = 2;
+/// `sample_is_non_sync_sample` (ISO/IEC 14496-12 8.8.3.1).
+const NON_SYNC: u32 = 0x0001_0000;
+/// `sample_depends_on`, `sample_is_depended_on` and `sample_is_non_sync_sample`.
+const FLAG_BITS: u32 = 0x0300_0000 | 0x00C0_0000 | NON_SYNC;
+/// The window ring: once a 1 s window holds 301 samples the header rate fails at every level.
+const RING: usize = 301;
+
+/// The AV1 bitstream checks of a copy (`docs/av1.md`). `summary` is
+/// `[bitmask of the failed rules, decode index of the first failing copy sample or -1]` unless
+/// said otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av1 {
+    /// The `av1C` and the sequence header. Bits: 0 not one video track with one `av01` entry
+    /// and a parsed `av1C`; 1 `configOBUs` not exactly one sequence header OBU; 2 an `av1C`
+    /// field differs from the sequence header; 3 not profile 0, tier 0, 4:2:0, one operating
+    /// point with `operating_point_idc` 0 and no still picture, or a frame with a
+    /// `temporal_id` or `spatial_id`; 4 the bit depth is not the source's; 5 a sample's
+    /// sequence header OBU is not `configOBUs` byte for byte; 6 film grain; 7 timing info, a
+    /// decoder model, frame ids or superres enabled.
+    pub config: Check,
+    /// The sequence header colour against the source VUI. Bits: 0 the code points; 1 the range;
+    /// 2 `chroma_sample_position`; 3 the copy `colr` is not `nclx` with the VUI's codes and
+    /// range. `summary[1]` is the sequence header's
+    /// `primaries << 33 | transfer << 17 | matrix << 1 | color_range`.
+    pub colour: Check,
+    /// The frame size. Bits: 0 a frame's `UpscaledWidth` x `FrameHeight` is not the expected
+    /// copy size; 1 superres; 2 a render size differs from the frame size; 3 the sample entry
+    /// size; 4 the sequence header's largest frame size.
+    pub size: Check,
+    /// The frame structure. Bits: 0 the reader refuses a unit; 1 an inter frame; 2 a hidden key
+    /// frame; 3 a `show_existing_frame` of a key or intra-only frame; 4 a unit without exactly
+    /// one shown frame; 5 the own OBU walk fails; 6 the own walk's frame or metadata OBU count
+    /// differs from the reader's; 7 a metadata OBU not between the sequence header and the
+    /// frame.
+    pub frames: Check,
+    /// The sample flags. Bits: 0 no fragment flags; 1 the sync bit; 2 `sample_depends_on`;
+    /// 3 `sample_is_depended_on`; 4 another flag bit set.
+    pub flags: Check,
+    /// The declared level (`level::check`): `[0 on pass, else 1 + the index of the failed
+    /// level::Limit, or -1 for a timescale of 0 or presentation times not strictly increasing;
+    /// seq_level_idx]`.
+    pub level: Check,
+    /// The AV1 Annex A limits of the declared level and the byte-rate cap. Bits (0 unused):
+    /// 1 decode rate; 2 header rate; 3 compressed ratio 0.8; 4 compressed ratio of the level;
+    /// 5 tile counts; 6 tile rate; 7 tile geometry; 8 tile size rate; 9 the byte-rate cap;
+    /// 10 a window of more than 301 samples.
+    pub limits: Check,
+    /// The `btrt`. Bits: 0 none; 1 `bufferSizeDB`; 2 `maxBitrate`; 3 `avgBitrate`.
+    /// `summary[1]` is the `maxBitrate` worked out from the samples.
+    pub btrt: Check,
+}
+
+/// What the source checks keep.
+struct Source {
+    /// The SPS bit depth.
+    depth: u8,
+    vui: ::hevc::Vui,
+    /// The copy's `(width, height)`.
+    size: (u32, u32),
+    /// The copy's `chroma_sample_position`.
+    position: u8,
+}
+
+/// Checks the AV1 bitstream of `copy` against `source` (`docs/av1.md`). `cap` is the copy's
+/// short-side cap (`None`: the full-resolution opt-in).
+///
+/// Memory: what isobmff-rs charges for the two movies, the `s_max` window of 301 and the window
+/// ring of 301 entries (about 20 KiB), all within `limits.max_alloc`; of the rest, a quarter
+/// each for the copy sample walk, the av1-rs reader (half its working memory, half its
+/// metadata) and the `configOBUs`, the copy sample buffer and the facts av1-rs returns for one
+/// unit. The source `hvcC` is read whole, and hevc-rs gets what is left for its probe. Nothing
+/// grows with the number of samples. The cancel flag is checked by every isobmff-rs walk, by
+/// av1-rs before every OBU and at every copy sample.
+///
+/// A copy that breaks a rule fails a [`Check`]. With no single `av01` video track with an
+/// `av1C`, `config` fails and the other checks do not run. When the reader refuses a unit,
+/// `frames` fails, the bitstream walk stops there and `flags` and `limits` do not run.
+///
+/// Errors, for the source, in this order: `Unsupported(VideoTrackCount)` for not exactly one
+/// video track; `Unsupported(SampleEntryBox)` for other than one sample entry;
+/// `Unsupported(Codec)` for an entry other than `hvc1` or `hev1` or without a parsed `hvcC`; the
+/// hevc-rs probe of the `hvcC` (`Unsupported(ChromaOrDepth)` for 4:2:2, 4:4:4, a depth above 12
+/// or a range extension tool, [`Error::Malformed`] for invalid data, `Unsupported(Size)` for
+/// its size limits, `Unsupported(Codec)` for any other); `Unsupported(ChromaOrDepth)` for an
+/// SPS that is not 4:2:0 at 8 or 10 bits with equal luma and chroma depths;
+/// `Unsupported(SampleEntryBox)` for `hvcC` bytes 1 to 12 that differ from the SPS;
+/// `Unsupported(ChromaOrDepth)` for a profile other than Main, Main 10, Main Intra and
+/// Main 10 Intra; `Unsupported(Colour)` for no VUI, code points outside the allow-list, a
+/// chroma sample location type above 5, or a `colr` that differs from the VUI;
+/// `Unsupported(SampleEntryBox)` for an entry size other than the SPS's cropped size;
+/// `Unsupported(Size)` for [`scale::size`]. These run before the copy is read. For either file:
+/// [`Error::Container`], [`Error::LimitExceeded`], [`Error::Cancelled`], [`Error::Io`].
+pub fn check<S: Read + Seek, C: Read + Seek>(
+    mut source: S,
+    copy: C,
+    cap: Option<u32>,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<Av1, Error> {
+    let mut budget = limits.max_alloc;
+    let src_movie = movie(&mut source, &mut budget, cancel)?;
+    let src = source_checks(&mut source, &src_movie, cap, budget)?;
+    let cell = RefCell::new(copy);
+    let dst = movie(&mut Shared(&cell), &mut budget, cancel)?;
+    let Some((cv, centry, av1c)) = copy_track(&dst) else {
+        return Ok(Av1 {
+            config: Check {
+                ran: true,
+                pass: false,
+                summary: [1, -1],
+            },
+            colour: SKIPPED,
+            size: SKIPPED,
+            frames: SKIPPED,
+            flags: SKIPPED,
+            level: SKIPPED,
+            limits: SKIPPED,
+            btrt: SKIPPED,
+        });
+    };
+    let ts = cv.timescale;
+    let tsi = i128::from(ts);
+    let mut gaps = Gaps::new(tsi, &mut budget)?;
+    let mut window = Window::new(&mut budget)?;
+    let quarter = budget / 4;
+    let reader_limits = ::av1::Limits {
+        max_alloc: quarter / 2,
+        max_threads: 1,
+        max_width: 65536,
+        max_height: 65536,
+        max_pixels: 1 << 32,
+        max_metadata: quarter / 2,
+    };
+    let mut reader = HeaderReader::new(&reader_limits);
+    let mut cr = Shared(&cell);
+    let mut cfg = Vec::new();
+    read_into(&mut cr, av1c.config_obus, &mut cfg, quarter)?;
+    let room = quarter - cfg.len();
+    let mut w = Walk {
+        exp: src.size,
+        cfg: &cfg,
+        config: Fails::default(),
+        size: Fails::default(),
+        frames: Fails::default(),
+        flags: Fails::default(),
+        limits: Fails::default(),
+        seq: None,
+        broken: false,
+    };
+    match reader.read_unit(&cfg, ::av1::Format::Section5, cancel) {
+        Ok(u) => {
+            charge_facts(&u, room)?;
+            let one = u.sequence_headers.as_slice() == [0..cfg.len()];
+            if !one || !u.frames.is_empty() || !u.metadata.is_empty() {
+                w.config.fail(1, None);
+            }
+            w.seq = u.sequence;
+        }
+        Err(e) => {
+            av1_fatal(e)?;
+            w.config.fail(1, None);
+            reader = HeaderReader::new(&reader_limits);
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut ahead = Lookahead::default();
+    let (mut prev_pts, mut ordered) = (None, true);
+    let (mut largest, mut total, mut tile_area) = (0u64, 0u128, 0u64);
+    let iso = boxes::iso_limits(quarter);
+    for (i, s) in (0u64..).zip(cv.samples(Shared(&cell), &iso, cancel)) {
+        let s = s.map_err(boxes::iso_err)?;
+        boxes::check(cancel)?;
+        let at = Some(int(i));
+        // An i64 plus an i32 in i128: no overflow.
+        let pts = i128::from(s.dts) + i128::from(s.cto);
+        if prev_pts.is_some_and(|q| pts <= q) {
+            ordered = false;
+        }
+        if ordered {
+            gaps.push(pts);
+        }
+        prev_pts = Some(pts);
+        let len = s.range.length;
+        largest = largest.max(len);
+        total = total.saturating_add(u128::from(len));
+        let mut unit = Unit::default();
+        if !w.broken {
+            read_into(&mut cr, s.range, &mut buf, room)?;
+            let o = obus(&buf);
+            if !o.ok {
+                w.frames.fail(5, at);
+            }
+            if !o.placed {
+                w.frames.fail(7, at);
+            }
+            match reader.read_unit(&buf, ::av1::Format::Section5, cancel) {
+                Ok(u) => {
+                    charge_facts(&u, room.saturating_sub(buf.capacity()))?;
+                    unit = w.unit(&buf, &u, &o, s.flags, at);
+                }
+                Err(e) => {
+                    av1_fatal(e)?;
+                    let bit = if e == ::av1::Error::InterFrame { 1 } else { 0 };
+                    w.frames.fail(bit, at);
+                    w.broken = true;
+                }
+            }
+        }
+        let slot = Slot {
+            dts: i128::from(s.dts),
+            bytes: len,
+            headers: u64::from(unit.headers),
+            tiles: u64::from(unit.tile_sum),
+        };
+        let (sums, full) = window.push(slot, tsi);
+        tile_area = tile_area.max(unit.tile_area);
+        if w.broken {
+            continue;
+        }
+        let due = ahead.push(slot.dts, unit, at);
+        if let Some(r) = w.row() {
+            let bits = window_bits(r, &sums, tile_area) | (i64::from(full) << 10);
+            fail_mask(&mut w.limits, bits, at);
+            if let Some(d) = due {
+                fail_mask(&mut w.limits, unit_bits(r, &d.unit, d.gap, tsi), d.at);
+            }
+        }
+    }
+    if let (Some(r), Some(d), false) = (w.row(), ahead.finish(), w.broken) {
+        fail_mask(&mut w.limits, unit_bits(r, &d.unit, d.gap, tsi), d.at);
+    }
+
+    let (mut colour, mut level_check) = (SKIPPED, SKIPPED);
+    if let Some(q) = w.seq {
+        if !av1c_matches(&av1c, &q) {
+            w.config.fail(2, None);
+        }
+        let tier = q.seq_tier[0];
+        let one_point = q.operating_points_cnt_minus_1 == 0 && q.operating_point_idc[0] == 0;
+        let yuv420 = !q.mono_chrome && q.subsampling_x && q.subsampling_y;
+        if q.seq_profile != 0
+            || q.still_picture
+            || q.reduced_still_picture_header
+            || !one_point
+            || tier != 0
+            || !yuv420
+        {
+            w.config.fail(3, None);
+        }
+        if q.bit_depth != src.depth {
+            w.config.fail(4, None);
+        }
+        if q.film_grain_params_present {
+            w.config.fail(6, None);
+        }
+        if q.timing_info_present_flag
+            || q.decoder_model_info_present_flag
+            || q.frame_id_numbers_present_flag
+            || q.enable_superres
+        {
+            w.config.fail(7, None);
+        }
+        if (q.max_frame_width, q.max_frame_height) != src.size {
+            w.size.fail(4, None);
+        }
+        colour = colour_check(&q, &src, centry);
+        let idx = q.seq_level_idx[0];
+        let first = if ts == 0 || !ordered {
+            -1
+        } else {
+            let (g_min, s_max) = gaps.finish();
+            let t = level::Timing { ts, g_min, s_max };
+            let (mw, mh) = (q.max_frame_width, q.max_frame_height);
+            match level::check(Codec::Av1, idx, mw, mh, &t, limits)? {
+                None => 0,
+                Some(l) => 1 + l as i64,
+            }
+        };
+        level_check = Check {
+            ran: true,
+            pass: first == 0,
+            summary: [first, i64::from(idx)],
+        };
+    }
+    if centry.size.map(|(a, b)| (u32::from(a), u32::from(b))) != Some(src.size) {
+        w.size.fail(3, None);
+    }
+    let btrt = centry.video.and_then(|v| v.btrt);
+    let rates = (largest, window.peak, total);
+    let bits = btrt_bits(btrt, rates, ts, cv.duration);
+    let max = int(window.peak.saturating_mul(8));
+    let limits_check = if w.broken || w.row().is_none() {
+        SKIPPED
+    } else {
+        w.limits.check(-1)
+    };
+    Ok(Av1 {
+        config: w.config.check(-1),
+        colour,
+        size: w.size.check(-1),
+        frames: w.frames.check(-1),
+        flags: if w.broken { SKIPPED } else { w.flags.check(-1) },
+        level: level_check,
+        limits: limits_check,
+        btrt: Check {
+            ran: true,
+            pass: bits == 0,
+            summary: [bits, max],
+        },
+    })
+}
+
+/// The source checks (`docs/av1.md`, Errors), in order. `budget` is what is left of
+/// `max_alloc`.
+fn source_checks<R: Read + Seek>(
+    r: &mut R,
+    src: &Movie,
+    cap: Option<u32>,
+    budget: usize,
+) -> Result<Source, Error> {
+    let mut videos = src.tracks.iter().filter(|t| is_video(t));
+    let (Some(video), None) = (videos.next(), videos.next()) else {
+        return Err(Error::Unsupported(Feature::VideoTrackCount));
+    };
+    let [entry] = video.entries.as_slice() else {
+        return Err(SAMPLE_ENTRY);
+    };
+    let hvcc = match (&entry.kind.0, entry.config().map(|p| &p.value)) {
+        (b"hvc1" | b"hev1", Some(PropValue::Hvcc(h))) => h.raw,
+        _ => return Err(CODEC),
+    };
+    let mut bytes = Vec::new();
+    read_into(r, hvcc, &mut bytes, budget)?;
+    let hl = ::hevc::Limits {
+        max_alloc: budget - bytes.len(),
+        max_threads: 1,
+        ..::hevc::Limits::default()
+    };
+    let info = ::hevc::probe_hvcc(&bytes, &hl).map_err(hevc_err)?;
+    if info.chroma_format != ::hevc::ChromaFormat::Yuv420
+        || info.bit_depth_luma != info.bit_depth_chroma
+        || !matches!(info.bit_depth_luma, 8 | 10)
+    {
+        return Err(CHROMA);
+    }
+    if !hvcc_matches(&bytes, &info) {
+        return Err(SAMPLE_ENTRY);
+    }
+    let (idc, compat) = (info.profile_idc, info.profile_compatibility_flags);
+    if !profile_ok(idc, compat, info.profile_constraint_flags) {
+        return Err(CHROMA);
+    }
+    let vui = info.vui.ok_or(COLOUR)?;
+    let allowed = matches!(vui.colour_primaries, 1 | 9)
+        && matches!(vui.transfer_characteristics, 1 | 13 | 14 | 15 | 18)
+        && matches!(vui.matrix_coeffs, 1 | 9);
+    if !allowed {
+        return Err(COLOUR);
+    }
+    let position = match scale::siting(Some(vui.chroma_sample_loc_type_top))? {
+        Some(2) => 2,
+        _ => 1,
+    };
+    if !colr_matches(entry.video.and_then(|v| v.colr), &vui) {
+        return Err(COLOUR);
+    }
+    let size = (info.width, info.height);
+    if entry.size.map(|(w, h)| (u32::from(w), u32::from(h))) != Some(size) {
+        return Err(SAMPLE_ENTRY);
+    }
+    Ok(Source {
+        depth: info.bit_depth_luma,
+        vui,
+        size: scale::size(size.0, size.1, cap)?,
+        position,
+    })
+}
+
+/// A hevc-rs error of the `hvcC` probe as a crate error.
+fn hevc_err(e: ::hevc::Error) -> Error {
+    use ::hevc::Error as E;
+    match e {
+        E::Unsupported(
+            "chroma format" | "chroma_format_idc 2 or 3" | "sps range extension tool",
+        ) => CHROMA,
+        E::Unsupported(what) if what.starts_with("bit depth") => CHROMA,
+        E::InvalidData(_) => Error::Malformed,
+        E::WidthLimit | E::HeightLimit | E::PixelLimit => SIZE,
+        E::AllocLimit | E::OutOfMemory => Error::LimitExceeded,
+        E::Cancelled => Error::Cancelled,
+        // The multilayer, 3D and SCC extensions, and the errors a probe does not return (the
+        // enum is non-exhaustive).
+        _ => CODEC,
+    }
+}
+
+/// The av1-rs errors that stop the check: the cancel flag and the limits.
+fn av1_fatal(e: ::av1::Error) -> Result<(), Error> {
+    match e {
+        ::av1::Error::Cancelled => Err(Error::Cancelled),
+        ::av1::Error::AllocLimit | ::av1::Error::OutOfMemory | ::av1::Error::MetadataLimit => {
+            Err(Error::LimitExceeded)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `hvcC` bytes 1 to 12 equal the SPS's (ISO/IEC 14496-15 8.3.3.1): byte 1
+/// `general_profile_space << 6 | general_tier_flag << 5 | general_profile_idc`, bytes 2 to 5 the
+/// compatibility flags, bytes 6 to 11 the 48 constraint flags, byte 12 `general_level_idc`. A
+/// shorter record differs.
+fn hvcc_matches(hvcc: &[u8], i: &::hevc::Info) -> bool {
+    let [f0, f1, f2, f3] = i.profile_compatibility_flags.to_be_bytes();
+    let [_, _, c0, c1, c2, c3, c4, c5] = i.profile_constraint_flags.to_be_bytes();
+    let byte1 = (i.profile_space << 6) | (u8::from(i.tier_flag) << 5) | i.profile_idc;
+    let sps = [byte1, f0, f1, f2, f3, c0, c1, c2, c3, c4, c5, i.level_idc];
+    hvcc.get(1..13) == Some(&sps[..])
+}
+
+/// Main, Main 10, Main Intra or Main 10 Intra (H.265 A.3.2, A.3.3, A.3.5), from the SPS
+/// (`flag[j]` in bit `31 - j`, the constraint flags in bits 47 to 0): `general_profile_idc` 1 or
+/// `flag[1]`, 2 or `flag[2]`, or 4 or `flag[4]` with constraint bits 43 to 36 equal to the
+/// H.265 Table A.2 row of Main Intra or of Main 10 Intra (bit 35, `lower_bit_rate`, either).
+fn profile_ok(idc: u8, compat: u32, constraint: u64) -> bool {
+    let main = matches!(idc, 1 | 2) || compat & 0x6000_0000 != 0;
+    let rext = idc == 4 || compat & 0x0800_0000 != 0;
+    let row = constraint & 0x0FF0_0000_0000;
+    main || (rext && matches!(row, 0x0FA0_0000_0000 | 0x0DA0_0000_0000))
+}
+
+/// A source `colr` (`nclx` or `nclc`) has the VUI's codes, and an `nclx` its range. Any other
+/// `colr`, or none, matches.
+fn colr_matches(colr: Option<Colr>, v: &::hevc::Vui) -> bool {
+    let codes = |p: u16, t: u16, m: u16| {
+        (p, t, m)
+            == (
+                u16::from(v.colour_primaries),
+                u16::from(v.transfer_characteristics),
+                u16::from(v.matrix_coeffs),
+            )
+    };
+    match colr {
+        Some(Colr::Nclx {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        }) => codes(primaries, transfer, matrix) && full_range == v.video_full_range,
+        Some(Colr::Nclc {
+            primaries,
+            transfer,
+            matrix,
+        }) => codes(primaries, transfer, matrix),
+        _ => true,
+    }
+}
+
+/// The copy's video track, its entry and `av1C`: exactly one video track, with one `av01` entry
+/// whose configuration child is a parsed `av1C`.
+fn copy_track(m: &Movie) -> Option<(&Track, &SampleEntry, Av1c)> {
+    let mut videos = m.tracks.iter().filter(|t| is_video(t));
+    let (Some(t), None) = (videos.next(), videos.next()) else {
+        return None;
+    };
+    let [e] = t.entries.as_slice() else {
+        return None;
+    };
+    match (&e.kind.0, e.config().map(|p| &p.value)) {
+        (b"av01", Some(PropValue::Av1c(a))) => Some((t, e, *a)),
+        _ => None,
+    }
+}
+
+/// Reads the bytes of `e` into `buf`; more than `cap` bytes is [`Error::LimitExceeded`].
+fn read_into<R: Read + Seek>(
+    r: &mut R,
+    e: Extent,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> Result<(), Error> {
+    let n = usize::try_from(e.length)
+        .ok()
+        .filter(|&n| n <= cap)
+        .ok_or(Error::LimitExceeded)?;
+    buf.clear();
+    buf.try_reserve_exact(n).map_err(|_| Error::LimitExceeded)?;
+    buf.resize(n, 0);
+    let io = |x: std::io::Error| Error::Io(x.kind());
+    r.seek(SeekFrom::Start(e.offset)).map_err(io)?;
+    r.read_exact(buf).map_err(io)
+}
+
+/// The facts av1-rs returned for one unit, which it does not count, must fit `room` bytes.
+fn charge_facts(u: &UnitFacts, room: usize) -> Result<(), Error> {
+    let frames = u.frames.iter().fold(0usize, |a, f| {
+        let starts = f.mi_col_starts.len().saturating_add(f.mi_row_starts.len());
+        a.saturating_add(size_of::<FrameFacts>())
+            .saturating_add(starts.saturating_mul(4))
+    });
+    let metadata = u.metadata.iter().fold(0usize, |a, m| {
+        a.saturating_add(size_of::<::av1::Metadata>())
+            .saturating_add(m.payload.len())
+    });
+    let ranges = u
+        .sequence_headers
+        .len()
+        .saturating_mul(size_of::<std::ops::Range<usize>>());
+    let bytes = size_of::<UnitFacts>()
+        .saturating_add(ranges)
+        .saturating_add(frames)
+        .saturating_add(metadata);
+    if bytes > room {
+        return Err(Error::LimitExceeded);
+    }
+    Ok(())
+}
+
+/// Fails every bit of `mask` at `at`.
+fn fail_mask(f: &mut Fails, mask: i64, at: Option<i64>) {
+    for bit in 0..16 {
+        if (mask >> bit) & 1 == 1 {
+            f.fail(bit, at);
+        }
+    }
+}
+
+/// The copy walk: the expected size, the `configOBUs`, the failures so far and the active
+/// sequence header.
+struct Walk<'a> {
+    exp: (u32, u32),
+    cfg: &'a [u8],
+    config: Fails,
+    size: Fails,
+    frames: Fails,
+    flags: Fails,
+    limits: Fails,
+    /// The sequence header of `configOBUs`, else of the first unit that has one.
+    seq: Option<SequenceFacts>,
+    /// The reader refused a unit: the bitstream walk stopped there.
+    broken: bool,
+}
+
+impl Walk<'_> {
+    /// The level row of the declared level; `None` for a level outside the table.
+    fn row(&self) -> Option<&'static Av1Level> {
+        let idx = self.seq?.seq_level_idx[0];
+        level::AV1.iter().find(|r| r.idx == idx)
+    }
+
+    /// The per-sample rules of the unit `u` read from `data`, whose own walk is `o`; returns
+    /// the unit as the Annex A rules see it.
+    fn unit(
+        &mut self,
+        data: &[u8],
+        u: &UnitFacts,
+        o: &Obus,
+        flags: Option<u32>,
+        at: Option<i64>,
+    ) -> Unit {
+        self.seq = self.seq.or(u.sequence);
+        for f in &u.frames {
+            let i = &f.info;
+            if i.temporal_id != 0 || i.spatial_id != 0 {
+                self.config.fail(3, at);
+            }
+            if (i.width, i.height) != self.exp {
+                self.size.fail(0, at);
+            }
+            if f.superres_denom != 8 || i.frame_width != i.width {
+                self.size.fail(1, at);
+            }
+            if (i.render_width, i.render_height) != (i.width, i.height) {
+                self.size.fail(2, at);
+            }
+        }
+        for r in &u.sequence_headers {
+            if data.get(r.clone()) != Some(self.cfg) {
+                self.config.fail(5, at);
+            }
+        }
+        fail_mask(&mut self.frames, frame_bits(u), at);
+        if o.frames != u.frames.len() || o.metadata != u.metadata.len() {
+            self.frames.fail(6, at);
+        }
+        fail_mask(&mut self.flags, flag_bits(flags, u), at);
+        unit_of(u, o.bytes)
+    }
+}
+
+/// `frames` bits 2 to 4 of a unit.
+fn frame_bits(u: &UnitFacts) -> i64 {
+    let (mut bits, mut shown) = (0, 0usize);
+    for f in &u.frames {
+        let i = &f.info;
+        if i.show_existing_frame {
+            shown += 1;
+            if matches!(i.frame_type, KEY_FRAME | INTRA_ONLY_FRAME) {
+                bits |= 1 << 3;
+            }
+        } else {
+            shown += usize::from(i.show_frame);
+            if i.frame_type == KEY_FRAME && !i.show_frame {
+                bits |= 1 << 2;
+            }
+        }
+    }
+    if shown != 1 {
+        bits |= 1 << 4;
+    }
+    bits
+}
+
+/// The `flags` bits of a sample with fragment flags `flags` and facts `u`. Sync: the first frame
+/// header is a shown key frame (not a `show_existing_frame`) after a sequence header OBU.
+fn flag_bits(flags: Option<u32>, u: &UnitFacts) -> i64 {
+    let Some(f) = flags else {
+        return 1;
+    };
+    let mut bits = 0;
+    let first = u.frames.first();
+    let key = first.is_some_and(|x| {
+        let i = &x.info;
+        !i.show_existing_frame && i.frame_type == KEY_FRAME && i.show_frame
+    });
+    let after_seq = first.is_some_and(|x| {
+        u.sequence_headers
+            .first()
+            .is_some_and(|h| h.start < x.obu.start)
+    });
+    if (f & NON_SYNC == 0) != (key && after_seq) {
+        bits |= 1 << 1;
+    }
+    let intra = u
+        .frames
+        .iter()
+        .all(|x| matches!(x.info.frame_type, KEY_FRAME | INTRA_ONLY_FRAME));
+    if (f >> 24) & 3 != if intra { 2 } else { 1 } {
+        bits |= 1 << 2;
+    }
+    let unreferenced = u.frames.iter().all(|x| x.refresh_frame_flags == 0);
+    if (f >> 22) & 3 != if unreferenced { 2 } else { 1 } {
+        bits |= 1 << 3;
+    }
+    if f & !FLAG_BITS != 0 {
+        bits |= 1 << 4;
+    }
+    bits
+}
+
+/// The crate's own walk of the OBUs of a sample (AV1 5.3): each OBU header, its extension byte
+/// and its LEB128 `obu_size` (an OBU without a size field runs to the end of the sample).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Obus {
+    /// Every OBU fits the sample and is a sequence header, frame header, tile group, metadata,
+    /// frame or redundant frame header OBU.
+    ok: bool,
+    /// `OBU_FRAME` and `OBU_FRAME_HEADER` OBUs.
+    frames: usize,
+    /// `OBU_METADATA` OBUs.
+    metadata: usize,
+    /// The bytes of the `OBU_FRAME`, `OBU_FRAME_HEADER`, `OBU_TILE_GROUP` and `OBU_METADATA`
+    /// OBUs, headers included (`CompressedSize` plus 128, AV1 Annex A.3).
+    bytes: u64,
+    /// Every metadata OBU comes after a sequence header OBU and before the first frame OBU.
+    placed: bool,
+}
+
+fn obus(data: &[u8]) -> Obus {
+    let mut o = Obus {
+        ok: true,
+        frames: 0,
+        metadata: 0,
+        bytes: 0,
+        placed: true,
+    };
+    let (mut pos, mut seq, mut frame) = (0usize, false, false);
+    while let Some(&h) = data.get(pos) {
+        let start = pos;
+        pos = pos.saturating_add(if h & 0x04 != 0 { 2 } else { 1 });
+        let size = if h & 0x02 != 0 {
+            match leb128(data.get(pos..).unwrap_or_default()) {
+                Some((v, n)) => {
+                    pos = pos.saturating_add(n);
+                    usize::try_from(v).ok()
+                }
+                None => None,
+            }
+        } else {
+            Some(data.len().saturating_sub(pos))
+        };
+        let end = size
+            .and_then(|s| pos.checked_add(s))
+            .filter(|&e| e <= data.len() && pos <= data.len());
+        let Some(end) = end else {
+            o.ok = false;
+            break;
+        };
+        let len = (end - start) as u64;
+        match (h >> 3) & 0x0F {
+            OBU_SEQUENCE_HEADER => seq = true,
+            OBU_FRAME_HEADER | OBU_FRAME => {
+                o.frames += 1;
+                frame = true;
+                o.bytes = o.bytes.saturating_add(len);
+            }
+            OBU_TILE_GROUP => o.bytes = o.bytes.saturating_add(len),
+            OBU_METADATA => {
+                o.metadata += 1;
+                o.bytes = o.bytes.saturating_add(len);
+                if !seq || frame {
+                    o.placed = false;
+                }
+            }
+            OBU_REDUNDANT_FRAME_HEADER => {}
+            _ => o.ok = false,
+        }
+        pos = end;
+    }
+    o
+}
+
+/// An unsigned LEB128 of at most 8 bytes (AV1 4.10.5): the value and its length.
+fn leb128(b: &[u8]) -> Option<(u64, usize)> {
+    let mut v = 0u64;
+    for (i, &x) in b.iter().take(8).enumerate() {
+        v |= u64::from(x & 0x7F) << (7 * i);
+        if x & 0x80 == 0 {
+            return Some((v, i + 1));
+        }
+    }
+    None
+}
+
+/// One temporal unit as the AV1 Annex A.3 rules see it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Unit {
+    /// The largest `UpscaledWidth * FrameHeight` of its frames.
+    pic: u64,
+    /// `UpscaledWidth * FrameHeight` summed over its frame headers with `show_existing_frame` 0.
+    decoded: u64,
+    /// [`Obus::bytes`].
+    bytes: u64,
+    /// Frame headers with `show_existing_frame` 0.
+    headers: u32,
+    /// The most tiles and tile columns of one frame.
+    tiles: u32,
+    cols: u32,
+    /// The tiles of all its frames.
+    tile_sum: u32,
+    /// The largest tile, in luma samples.
+    tile_area: u64,
+    /// A frame breaks a tile geometry rule.
+    geometry: bool,
+}
+
+/// The unit of the facts `u` with own-walk bytes `bytes`.
+fn unit_of(u: &UnitFacts, bytes: u64) -> Unit {
+    let mut x = Unit {
+        bytes,
+        ..Unit::default()
+    };
+    for f in &u.frames {
+        let i = &f.info;
+        let pic = u64::from(i.width) * u64::from(i.height);
+        x.pic = x.pic.max(pic);
+        if i.show_existing_frame {
+            continue;
+        }
+        x.decoded = x.decoded.saturating_add(pic);
+        x.headers = x.headers.saturating_add(1);
+        let (cols, rows) = (&f.mi_col_starts, &f.mi_row_starts);
+        let t = tiles(i.frame_width, i.height, f.superres_denom, cols, rows);
+        x.tiles = x.tiles.max(t.count);
+        x.cols = x.cols.max(t.cols);
+        x.tile_sum = x.tile_sum.saturating_add(t.count);
+        x.tile_area = x.tile_area.max(t.area);
+        x.geometry |= !t.ok;
+    }
+    x
+}
+
+/// The tiles of one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tiles {
+    count: u32,
+    cols: u32,
+    /// The largest tile, cropped to the frame, in luma samples.
+    area: u64,
+    /// The AV1 Annex A.3 tile geometry holds.
+    ok: bool,
+}
+
+/// The tiles of a frame of `FrameWidth` `fw`, `FrameHeight` `fh` and `SuperresDenom` `denom`
+/// with `MiColStarts` `cols` and `MiRowStarts` `rows` (AV1 5.9.15, 4 luma samples a unit), each
+/// tile cropped to the frame. The geometry rules: `FrameWidth` and `FrameHeight` at least 16,
+/// every tile at least 8 x 8, every tile but the rightmost at least 64 wide (128 with superres),
+/// `TileWidth * SuperresDenom / 8` at most 4096 and `TileWidth * TileHeight` at most
+/// 4096 x 2304.
+fn tiles(fw: u32, fh: u32, denom: u8, cols: &[u32], rows: &[u32]) -> Tiles {
+    let min_w = if denom == 8 { 64 } else { 128 };
+    let mut ok = fw >= 16 && fh >= 16;
+    let (mut mw, mut mh) = (0u64, 0u64);
+    for (w, last) in spans(cols, fw) {
+        ok &= w >= 8 && (last || w >= min_w) && w * u64::from(denom) / 8 <= 4096;
+        mw = mw.max(w);
+    }
+    for (h, _) in spans(rows, fh) {
+        ok &= h >= 8;
+        mh = mh.max(h);
+    }
+    let area = mw * mh;
+    ok &= area <= 4096 * 2304;
+    let n = |s: &[u32]| u32::try_from(s.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    Tiles {
+        count: n(cols).saturating_mul(n(rows)),
+        cols: n(cols),
+        area,
+        ok,
+    }
+}
+
+/// The tile sizes in luma samples from the starts `s` in 4-sample units, cropped to `size`, and
+/// whether each is the last.
+fn spans(s: &[u32], size: u32) -> impl Iterator<Item = (u64, bool)> + '_ {
+    let n = s.len().saturating_sub(1);
+    s.windows(2).enumerate().map(move |(i, w)| match w {
+        [a, b] => {
+            let end = (u64::from(*b) * 4).min(u64::from(size));
+            (end.saturating_sub(u64::from(*a) * 4), i + 1 == n)
+        }
+        _ => (0, true),
+    })
+}
+
+/// The product of `v`; `None` on overflow.
+fn prod(v: &[i128]) -> Option<i128> {
+    v.iter().try_fold(1i128, |a, &x| a.checked_mul(x))
+}
+
+/// `limits` bits 1, 3, 4, 5 and 7 of the unit `u` at level `r`, whose decode-time gap to the
+/// next unit is `gap` ticks of `ts` (`None`: a single unit, where only bits 3, 5 and 7 apply).
+/// `U = (W * H * 15) >> 3` and `B` = the unit's bytes minus 128 (AV1 Annex A.3): bit 1
+/// `n * ts > MaxDecodeRate * gap`; bit 3 `5 * U < 4 * B`; bit 4
+/// `U * MaxDisplayRate * gap < B * MainCR * n * ts`, failing on an overflow of the right side.
+fn unit_bits(r: &Av1Level, u: &Unit, gap: Option<i128>, ts: i128) -> i64 {
+    let mut bits = 0;
+    let big_u = (i128::from(u.pic) * 15) >> 3;
+    let b = i128::from(u.bytes) - 128;
+    let n = i128::from(u.decoded);
+    if 5 * big_u < 4 * b {
+        bits |= 1 << 3;
+    }
+    if let Some(g) = gap {
+        if prod(&[n, ts]) > prod(&[i128::from(r.max_decode_rate), g]) {
+            bits |= 1 << 1;
+        }
+        let lhs = prod(&[big_u, i128::from(r.max_display_rate), g]);
+        let rhs = prod(&[b, i128::from(r.main_cr), n, ts]);
+        let low = match (lhs, rhs) {
+            (Some(l), Some(r)) => l < r,
+            (None, Some(_)) => false,
+            (_, None) => true,
+        };
+        if low {
+            bits |= 1 << 4;
+        }
+    }
+    if u.tiles > r.max_tiles || u.cols > r.max_tile_cols {
+        bits |= 1 << 5;
+    }
+    if u.geometry {
+        bits |= 1 << 7;
+    }
+    bits
+}
+
+/// `limits` bits 2, 6, 8 and 9 of the window `w` at level `r`, with `tile_area` the largest tile
+/// so far: headers above `MaxHeaderRate`; tiles above `MaxTiles * 120`;
+/// `MaxTileSizeInLumaSamples * NumFrameHeadersSec` above 588,251,136 (`TemporalParallelNum` and
+/// `TemporalParallelDen` taken as 1); `8 * bytes` above `MainMbps` (the byte-rate cap, rate
+/// design section 6).
+fn window_bits(r: &Av1Level, w: &Slot, tile_area: u64) -> i64 {
+    let mut bits = 0;
+    if w.headers > u64::from(r.max_header_rate) {
+        bits |= 1 << 2;
+    }
+    if w.tiles > u64::from(r.max_tiles) * 120 {
+        bits |= 1 << 6;
+    }
+    if u128::from(tile_area) * u128::from(w.headers) > 588_251_136 {
+        bits |= 1 << 8;
+    }
+    if u128::from(w.bytes) * 8 > u128::from(r.main_kbps) * 1000 {
+        bits |= 1 << 9;
+    }
+    bits
+}
+
+/// One copy sample in the window ring, or the sums of a window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Slot {
+    dts: i128,
+    bytes: u64,
+    headers: u64,
+    tiles: u64,
+}
+
+/// The 1 s windows `(t - ts, t]` ending at each copy sample, over decode times: the window rules
+/// of `limits`, and the peak bytes for the byte-rate cap and the `btrt` `maxBitrate` (the writer's
+/// rule).
+struct Window {
+    ring: VecDeque<Slot>,
+    sums: Slot,
+    peak: u64,
+}
+
+impl Window {
+    /// Empty; the ring (301 entries) is charged to `budget`.
+    fn new(budget: &mut usize) -> Result<Self, Error> {
+        rate::charge::<Slot>(RING, budget)?;
+        let mut ring = VecDeque::new();
+        ring.try_reserve_exact(RING)
+            .map_err(|_| Error::LimitExceeded)?;
+        Ok(Window {
+            ring,
+            sums: Slot::default(),
+            peak: 0,
+        })
+    }
+
+    fn pop(&mut self) {
+        if let Some(x) = self.ring.pop_front() {
+            self.sums.bytes = self.sums.bytes.saturating_sub(x.bytes);
+            self.sums.headers = self.sums.headers.saturating_sub(x.headers);
+            self.sums.tiles = self.sums.tiles.saturating_sub(x.tiles);
+        }
+    }
+
+    /// Adds a sample; returns the window's sums and whether the ring was full (the oldest
+    /// sample was dropped from the sums).
+    fn push(&mut self, s: Slot, ts: i128) -> (Slot, bool) {
+        while self.ring.front().is_some_and(|x| x.dts <= s.dts - ts) {
+            self.pop();
+        }
+        let full = self.ring.len() >= RING;
+        if full {
+            self.pop();
+        }
+        self.ring.push_back(s);
+        self.sums.bytes = self.sums.bytes.saturating_add(s.bytes);
+        self.sums.headers = self.sums.headers.saturating_add(s.headers);
+        self.sums.tiles = self.sums.tiles.saturating_add(s.tiles);
+        self.peak = self.peak.max(self.sums.bytes);
+        (self.sums, full)
+    }
+}
+
+/// A unit whose per-unit rules can run: it, the decode-time gap to the next unit, and where it
+/// is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Due {
+    unit: Unit,
+    gap: Option<i128>,
+    at: Option<i64>,
+}
+
+/// The one-unit lookahead of the per-unit rules: a unit runs when the next arrives; the last
+/// takes the gap before it, and a single unit has none.
+#[derive(Default)]
+struct Lookahead {
+    pending: Option<(i128, Unit, Option<i64>)>,
+    gap: Option<i128>,
+}
+
+impl Lookahead {
+    /// Adds the unit `unit` at decode time `dts`; returns the unit before it.
+    fn push(&mut self, dts: i128, unit: Unit, at: Option<i64>) -> Option<Due> {
+        let (d, u, a) = self.pending.replace((dts, unit, at))?;
+        self.gap = Some(dts - d);
+        Some(Due {
+            unit: u,
+            gap: self.gap,
+            at: a,
+        })
+    }
+
+    /// The last unit.
+    fn finish(&mut self) -> Option<Due> {
+        let (_, unit, at) = self.pending.take()?;
+        Some(Due {
+            unit,
+            gap: self.gap,
+            at,
+        })
+    }
+}
+
+/// The `av1C` fields equal the sequence header's (AV1-ISOBMFF 2.3.4).
+fn av1c_matches(a: &Av1c, q: &SequenceFacts) -> bool {
+    a.seq_profile == q.seq_profile
+        && a.seq_level_idx_0 == q.seq_level_idx[0]
+        && a.tier == (q.seq_tier[0] != 0)
+        && a.high_bitdepth == (q.bit_depth > 8)
+        && a.twelve_bit == (q.bit_depth == 12)
+        && a.monochrome == q.mono_chrome
+        && a.subsampling_x == q.subsampling_x
+        && a.subsampling_y == q.subsampling_y
+        && a.chroma_sample_position == q.color.chroma_sample_position
+}
+
+/// The `colour` check of the sequence header `q` and the copy entry `e`.
+fn colour_check(q: &SequenceFacts, src: &Source, e: &SampleEntry) -> Check {
+    let (c, v) = (q.color, &src.vui);
+    let mut f = Fails::default();
+    let codes = (
+        v.colour_primaries,
+        v.transfer_characteristics,
+        v.matrix_coeffs,
+    );
+    let seq = (
+        c.color_primaries,
+        c.transfer_characteristics,
+        c.matrix_coefficients,
+    );
+    if seq != codes {
+        f.fail(0, None);
+    }
+    if c.color_range != v.video_full_range {
+        f.fail(1, None);
+    }
+    if c.chroma_sample_position != src.position {
+        f.fail(2, None);
+    }
+    let colr = e.video.and_then(|x| x.colr);
+    let want = (
+        u16::from(codes.0),
+        u16::from(codes.1),
+        u16::from(codes.2),
+        v.video_full_range,
+    );
+    let nclx = matches!(colr, Some(Colr::Nclx { primaries, transfer, matrix, full_range })
+        if (primaries, transfer, matrix, full_range) == want);
+    if !nclx {
+        f.fail(3, None);
+    }
+    let packed = (i64::from(seq.0) << 33)
+        | (i64::from(seq.1) << 17)
+        | (i64::from(seq.2) << 1)
+        | i64::from(c.color_range);
+    let done = f.check(-1);
+    Check {
+        summary: [done.summary[0], packed],
+        ..done
+    }
+}
+
+/// The `btrt` bits for the box `b`: `rates` is `(largest sample, peak window bytes, total
+/// bytes)`, `ts` the timescale and `duration` the `mdhd` duration. `avgBitrate` is
+/// `ceil(8 * total * ts / duration)`, or 0 for a duration of 0 (the isobmff-rs writer's rule).
+fn btrt_bits(b: Option<Btrt>, rates: (u64, u64, u128), ts: u32, duration: u64) -> i64 {
+    let Some(b) = b else {
+        return 1;
+    };
+    let (largest, peak, total) = rates;
+    let mut bits = 0;
+    if u64::from(b.buffer_size) != largest {
+        bits |= 1 << 1;
+    }
+    if u128::from(b.max_bitrate) != u128::from(peak) * 8 {
+        bits |= 1 << 2;
+    }
+    let avg = if duration == 0 {
+        Some(0)
+    } else {
+        total
+            .checked_mul(8)
+            .and_then(|x| x.checked_mul(u128::from(ts)))
+            .map(|x| x.div_ceil(u128::from(duration)))
+    };
+    if avg != Some(u128::from(b.avg_bitrate)) {
+        bits |= 1 << 3;
+    }
+    bits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boxes::build::{
+        Bits, SPS, Sps, Timed, Vui, entry as visual, head, hvcc, hvcc_sps, moov, nclc, nclx,
+        trak_timed,
+    };
+    use ::av1::{ColorInfo, EncodeOptions, Encoded, Image, Layout, VideoTiming};
+    use std::io::Cursor;
+
+    static GO: AtomicBool = AtomicBool::new(false);
+
+    const L: Limits = Limits {
+        max_alloc: 64 << 20,
+    };
+
+    /// `video_flags(true, true, false)`: sync, depends on no sample, may be depended on.
+    const KEY: u32 = 0x0240_0000;
+
+    const BT709: ColorInfo = ColorInfo {
+        color_primaries: 1,
+        transfer_characteristics: 1,
+        matrix_coefficients: 1,
+        color_range: false,
+        chroma_sample_position: 1,
+    };
+
+    /// The `colour` summary of a BT.709 limited-range sequence header.
+    const PACKED: i64 = (1 << 33) | (1 << 17) | (1 << 1);
+
+    /// A video `trak` of 3 samples of 20 ticks at 600 with the sample entry `entry`.
+    fn video_trak(id: u32, entry: Vec<u8>) -> Vec<u8> {
+        trak_timed(&Timed {
+            id,
+            handler: *b"vide",
+            entry,
+            ts: 600,
+            edits: Vec::new(),
+            stts: vec![20; 3],
+            ctts: None,
+            tkhd: 60,
+            mdhd: None,
+            size: 6,
+        })
+    }
+
+    fn file(traks: &[Vec<u8>]) -> Vec<u8> {
+        [head(18), moov(traks)].concat()
+    }
+
+    /// A source with a 64x48 `hvc1` entry of the `hvcC` of `s` and the children `extra`.
+    fn source_of(s: &Sps, extra: &[Vec<u8>]) -> Vec<u8> {
+        let kids = [vec![hvcc_sps(s)], extra.to_vec()].concat();
+        file(&[video_trak(1, visual(b"hvc1", &kids))])
+    }
+
+    fn source() -> Vec<u8> {
+        source_of(&SPS, &[])
+    }
+
+    /// A flat `w` x `h` 4:2:0 frame of `depth` bits, encoded by av1-rs as video at 30 fps.
+    fn enc_with(w: u32, h: u32, depth: u8, color: ColorInfo) -> Encoded {
+        let (wu, hu) = (w as usize, h as usize);
+        let (cw, ch) = (wu.div_ceil(2), hu.div_ceil(2));
+        let mid = 1u16 << (depth - 1);
+        let (y, uv) = (vec![mid; wu * hu], vec![mid; cw * ch]);
+        let img = Image {
+            width: w,
+            height: h,
+            bit_depth: depth,
+            layout: Layout::Yuv420,
+            planes: [&y, &uv, &uv],
+            strides: [wu, cw, cw],
+            color,
+        };
+        let opts = EncodeOptions {
+            still_picture: false,
+            video: Some(VideoTiming {
+                timescale: 600,
+                min_gap: Some(20),
+                max_frames_per_second: 3,
+            }),
+            ..EncodeOptions::default()
+        };
+        let limits = ::av1::Limits::default();
+        ::av1::encode_with_metadata(&img, &opts, &[], &limits, &GO).unwrap()
+    }
+
+    /// The 32x24 copy frame of the 64x48 source at a cap of 24.
+    fn enc() -> Encoded {
+        enc_with(32, 24, 8, BT709)
+    }
+
+    /// What [`write`] makes a copy of.
+    struct Spec {
+        /// `(sample, duration, flags)` in decode order.
+        samples: Vec<(Vec<u8>, u32, u32)>,
+        av1c: Vec<u8>,
+        entry: (u16, u16),
+        /// The `colr`: primaries, transfer, matrix, full range.
+        colr: (u16, u16, u16, bool),
+    }
+
+    /// Three samples of `e` of 20 ticks, its `av1C`, a 32x24 entry and a BT.709 `colr`.
+    fn spec(e: &Encoded) -> Spec {
+        Spec {
+            samples: vec![(e.sample().to_vec(), 20, KEY); 3],
+            av1c: [&e.av1c[..], &e.sequence_header[..]].concat(),
+            entry: (32, 24),
+            colr: (1, 1, 1, false),
+        }
+    }
+
+    /// The copy as isobmff-rs's writer makes it, with the source's headers, in one fragment.
+    fn write(src: &[u8], c: &Spec) -> Vec<u8> {
+        let iso = isobmff::Limits::default();
+        let m = isobmff::read_movie(Cursor::new(src), &iso, &GO).unwrap();
+        let v = &m.tracks[0];
+        let at = |e: Extent| &src[e.offset as usize..e.end().unwrap() as usize];
+        let (primaries, transfer, matrix, full_range) = c.colr;
+        let spec = isobmff::MovieSpec {
+            mvhd: at(m.mvhd),
+            video: isobmff::Av1Track {
+                header: isobmff::TrackHeader {
+                    tkhd: at(v.tkhd),
+                    mdhd: at(v.mdhd),
+                    hdlr: at(v.hdlr),
+                    edits: &[],
+                    start: 0,
+                },
+                width: u32::from(c.entry.0) << 16,
+                height: u32::from(c.entry.1) << 16,
+                entry_width: c.entry.0,
+                entry_height: c.entry.1,
+                av1c: &c.av1c,
+                colr: isobmff::Nclx {
+                    primaries,
+                    transfer,
+                    matrix,
+                    full_range,
+                },
+                pasp: None,
+                mdcv: None,
+                clli: None,
+                amve: None,
+                clap: None,
+                tapt: None,
+            },
+            audio: &[],
+            raw: None,
+        };
+        let mut w = isobmff::MovieWriter::new(Vec::new(), &spec, &iso, &GO).unwrap();
+        for (data, duration, flags) in &c.samples {
+            let s = isobmff::WriteSample {
+                duration: *duration,
+                cto: 0,
+                flags: *flags,
+            };
+            w.push(v.id, s, data).unwrap();
+        }
+        let (top, body) = w.finish().unwrap();
+        [top, body].concat()
+    }
+
+    fn go(src: &[u8], copy: &[u8]) -> Result<Av1, Error> {
+        check(Cursor::new(src), Cursor::new(copy), Some(24), &L, &GO)
+    }
+
+    fn ok(a: i64, b: i64) -> Check {
+        Check {
+            ran: true,
+            pass: true,
+            summary: [a, b],
+        }
+    }
+
+    fn fails(a: i64, b: i64) -> Check {
+        Check {
+            pass: false,
+            ..ok(a, b)
+        }
+    }
+
+    fn named(a: &Av1) -> [(&'static str, Check); 8] {
+        [
+            ("config", a.config),
+            ("colour", a.colour),
+            ("size", a.size),
+            ("frames", a.frames),
+            ("flags", a.flags),
+            ("level", a.level),
+            ("limits", a.limits),
+            ("btrt", a.btrt),
+        ]
+    }
+
+    /// Every check but those in `but` runs and passes.
+    fn pass_but(a: &Av1, but: &[&str]) {
+        for (name, c) in named(a) {
+            if !but.contains(&name) {
+                assert!(c.ran && c.pass, "{name}: {a:?}");
+            }
+        }
+    }
+
+    /// The position of the first `kind` in `f` at or after `from`.
+    fn find(f: &[u8], kind: &[u8; 4], from: usize) -> usize {
+        from + f[from..].windows(4).position(|w| w == kind).unwrap()
+    }
+
+    /// An OBU with a one-byte size field.
+    fn obu(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let size = u8::try_from(payload.len()).unwrap();
+        [vec![(kind << 3) | 2, size], payload.to_vec()].concat()
+    }
+
+    /// A sequence header OBU in the layout of av1-rs's own facts tests: 32x24, 8-bit 4:2:0,
+    /// BT.709 limited range, `chroma_sample_position` 1, 64x64 superblocks, no order hints,
+    /// screen content tools, CDEF or loop restoration; `level`, superres and film grain given.
+    fn toy_seq(level: u8, superres: bool, grain: bool) -> Vec<u8> {
+        let mut w = Bits::default();
+        w.put(3, 0); // seq_profile
+        w.put(1, 0); // still_picture
+        w.put(1, 0); // reduced_still_picture_header
+        w.put(1, 0); // timing_info_present_flag
+        w.put(1, 0); // initial_display_delay_present_flag
+        w.put(5, 0); // operating_points_cnt_minus_1
+        w.put(12, 0); // operating_point_idc[0]
+        w.put(5, u64::from(level)); // seq_level_idx[0]
+        if level > 7 {
+            w.put(1, 0); // seq_tier[0]
+        }
+        w.put(4, 4); // frame_width_bits_minus_1
+        w.put(4, 4); // frame_height_bits_minus_1
+        w.put(5, 31); // max_frame_width_minus_1
+        w.put(5, 23); // max_frame_height_minus_1
+        w.put(1, 0); // frame_id_numbers_present_flag
+        w.put(1, 0); // use_128x128_superblock
+        w.put(1, 0); // enable_filter_intra
+        w.put(1, 0); // enable_intra_edge_filter
+        w.put(4, 0); // interintra, masked, warped, dual_filter
+        w.put(1, 0); // enable_order_hint
+        w.put(1, 0); // seq_choose_screen_content_tools
+        w.put(1, 0); // seq_force_screen_content_tools
+        w.put(1, u64::from(superres)); // enable_superres
+        w.put(2, 0); // enable_cdef, enable_restoration
+        w.put(1, 0); // high_bitdepth
+        w.put(1, 0); // mono_chrome
+        w.put(1, 1); // color_description_present_flag
+        w.put(24, 0x01_01_01); // color_primaries, transfer_characteristics, matrix_coefficients
+        w.put(1, 0); // color_range
+        w.put(2, 1); // chroma_sample_position
+        w.put(1, 0); // separate_uv_delta_q
+        w.put(1, u64::from(grain)); // film_grain_params_present
+        obu(1, &w.trailing())
+    }
+
+    /// An `OBU_FRAME` of one tile for a 32x24 [`toy_seq`] (the frame header of av1-rs's facts
+    /// tests, with no tile info bits at this size): `frame_type` 0 (key) or 2 (intra only); a
+    /// hidden frame is showable; `superres` is `SuperresDenom` for a sequence with superres
+    /// enabled; `render` a render size.
+    fn toy_frame(
+        frame_type: u64,
+        show: bool,
+        refresh: u8,
+        superres: Option<u64>,
+        render: Option<(u64, u64)>,
+    ) -> Vec<u8> {
+        let mut w = Bits::default();
+        w.put(1, 0); // show_existing_frame
+        w.put(2, frame_type);
+        w.put(1, u64::from(show));
+        if !show {
+            w.put(1, 1); // showable_frame
+        }
+        let shown_key = frame_type == 0 && show;
+        if !shown_key {
+            w.put(1, 0); // error_resilient_mode
+        }
+        w.put(1, 0); // disable_cdf_update
+        w.put(1, 0); // frame_size_override_flag
+        if !shown_key {
+            w.put(8, u64::from(refresh)); // refresh_frame_flags
+        }
+        if let Some(d) = superres {
+            w.put(1, 1); // use_superres
+            w.put(3, d - 9); // coded_denom
+        }
+        match render {
+            Some((rw, rh)) => {
+                w.put(1, 1); // render_and_frame_size_different
+                w.put(16, rw - 1);
+                w.put(16, rh - 1);
+            }
+            None => w.put(1, 0),
+        }
+        w.put(1, 0); // disable_frame_end_update_cdf
+        w.put(1, 1); // uniform_tile_spacing_flag
+        w.put(8, 100); // base_q_idx
+        w.put(3, 0); // DeltaQYDc, DeltaQUDc, DeltaQUAc coded
+        w.put(1, 0); // using_qmatrix
+        w.put(1, 0); // segmentation_enabled
+        w.put(1, 0); // delta_q_present
+        w.put(12, 0); // loop_filter_level[0], loop_filter_level[1]
+        w.put(3, 0); // loop_filter_sharpness
+        w.put(1, 0); // loop_filter_delta_enabled
+        w.put(1, 1); // tx_mode_select
+        w.put(1, 0); // reduced_tx_set
+        obu(OBU_FRAME, &[w.align(), vec![1, 2, 3, 4]].concat())
+    }
+
+    /// An `OBU_FRAME_HEADER` with `show_existing_frame` of `slot`.
+    fn show_existing(slot: u64) -> Vec<u8> {
+        let mut w = Bits::default();
+        w.put(1, 1); // show_existing_frame
+        w.put(3, slot); // frame_to_show_map_idx
+        obu(OBU_FRAME_HEADER, &w.trailing())
+    }
+
+    /// Three units `unit` of a [`toy_seq`] `seq` at `level`.
+    fn toy(seq: &[u8], level: u8, unit: &[u8]) -> Spec {
+        Spec {
+            samples: vec![(unit.to_vec(), 20, KEY); 3],
+            av1c: [&[0x81, level, 0x0D, 0][..], seq].concat(),
+            entry: (32, 24),
+            colr: (1, 1, 1, false),
+        }
+    }
+
+    /// The level row of `seq_level_idx` `idx`.
+    fn row(idx: u8) -> &'static Av1Level {
+        level::AV1.iter().find(|r| r.idx == idx).unwrap()
+    }
+
+    #[test]
+    fn encoder_copy_passes() {
+        let src = source();
+        let e = enc();
+        let a = go(&src, &write(&src, &spec(&e))).unwrap();
+        pass_but(&a, &[]);
+        assert_eq!(a.config, ok(0, -1));
+        assert_eq!(a.colour, ok(0, PACKED));
+        assert_eq!(a.level, ok(0, 0));
+        // Every sample in one 1 s window.
+        let n = i64::try_from(e.sample().len()).unwrap();
+        assert_eq!(a.btrt, ok(0, 8 * 3 * n));
+    }
+
+    #[test]
+    fn source_errors() {
+        let copy = write(&source(), &spec(&enc()));
+        let run = |src: &[u8], cap: Option<u32>| {
+            check(Cursor::new(src), Cursor::new(copy.as_slice()), cap, &L, &GO).map(|_| ())
+        };
+        let err = |f: Feature| -> Result<(), Error> { Err(Error::Unsupported(f)) };
+        let with = |s: Sps| source_of(&s, &[]);
+        let hvc1 = || visual(b"hvc1", &[hvcc_sps(&SPS)]);
+        assert_eq!(run(&source(), Some(24)), Ok(()));
+        // Two video tracks; two sample entries; an `avc1` entry; an `hvc1` without `hvcC`.
+        let two = file(&[video_trak(1, hvc1()), video_trak(2, hvc1())]);
+        assert_eq!(run(&two, Some(24)), err(Feature::VideoTrackCount));
+        let mut two = file(&[video_trak(1, [hvc1(), hvc1()].concat())]);
+        let p = find(&two, b"stsd", 0);
+        two[p + 11] = 2;
+        assert_eq!(run(&two, Some(24)), err(Feature::SampleEntryBox));
+        let avc1 = file(&[video_trak(1, visual(b"avc1", &[]))]);
+        assert_eq!(run(&avc1, Some(24)), err(Feature::Codec));
+        let bare = file(&[video_trak(1, visual(b"hvc1", &[nclx(1, 1, 1, false)]))]);
+        assert_eq!(run(&bare, Some(24)), err(Feature::Codec));
+        // An `hvcC` without an SPS: invalid data.
+        let empty = file(&[video_trak(1, visual(b"hvc1", &[hvcc()]))]);
+        assert_eq!(run(&empty, Some(24)), Err(Error::Malformed));
+        // 4:2:2 (refused by the probe), 4:0:0, 9 bits, and luma and chroma depths that differ.
+        for s in [
+            Sps { chroma: 2, ..SPS },
+            Sps { chroma: 0, ..SPS },
+            Sps {
+                depth: (9, 9),
+                ..SPS
+            },
+            Sps {
+                depth: (10, 8),
+                ..SPS
+            },
+        ] {
+            assert_eq!(run(&with(s), Some(24)), err(Feature::ChromaOrDepth));
+        }
+        // Wider than hevc-rs's default limit of 16384.
+        let wide = Sps {
+            width: 16392,
+            ..SPS
+        };
+        assert_eq!(run(&with(wide), Some(24)), err(Feature::Size));
+        // An `hvcC` level byte other than the SPS's.
+        let mut f = source();
+        let p = find(&f, b"hvcC", 0);
+        f[p + 4 + 12] = 63;
+        assert_eq!(run(&f, Some(24)), err(Feature::SampleEntryBox));
+        // Main Still Picture.
+        let still = Sps {
+            ptl: 3,
+            compat: 0x1000_0000,
+            ..SPS
+        };
+        assert_eq!(run(&with(still), Some(24)), err(Feature::ChromaOrDepth));
+        // No VUI, primaries 5, chroma sample location type 6.
+        let vui = |codes: (u8, u8, u8), loc: Option<u32>| {
+            Some(Vui {
+                full_range: false,
+                codes: Some(codes),
+                loc,
+            })
+        };
+        for v in [None, vui((5, 1, 1), None), vui((1, 1, 1), Some(6))] {
+            let s = Sps { vui: v, ..SPS };
+            assert_eq!(run(&with(s), Some(24)), err(Feature::Colour));
+        }
+        // A `colr` that differs from the VUI, and one that matches.
+        for c in [nclx(1, 1, 9, false), nclx(1, 1, 1, true), nclc(1, 1, 9)] {
+            assert_eq!(run(&source_of(&SPS, &[c]), Some(24)), err(Feature::Colour));
+        }
+        let same = source_of(&SPS, &[nclx(1, 1, 1, false)]);
+        assert_eq!(run(&same, Some(24)), Ok(()));
+        // An entry size other than the SPS's, and a cap outside 16..=1080.
+        let short = Sps { height: 40, ..SPS };
+        assert_eq!(run(&with(short), Some(24)), err(Feature::SampleEntryBox));
+        assert_eq!(run(&source(), Some(8)), err(Feature::Size));
+    }
+
+    #[test]
+    fn hvcc_and_sps_agree() {
+        let b = hvcc_sps(&SPS);
+        let payload = &b[8..];
+        let info = ::hevc::probe_hvcc(payload, &::hevc::Limits::default()).unwrap();
+        assert!(hvcc_matches(payload, &info));
+        // `general_profile_idc`, a compatibility byte, a constraint byte, the level.
+        for at in [1, 3, 8, 12] {
+            let mut p = payload.to_vec();
+            p[at] ^= 1;
+            assert!(!hvcc_matches(&p, &info), "{at}");
+        }
+        assert!(!hvcc_matches(&payload[..12], &info));
+    }
+
+    #[test]
+    fn profile_vectors() {
+        let intra = 0x0800_0000;
+        // Main Intra: profile_idc 4, flag[4] and the Table A.2 constraint row.
+        assert!(profile_ok(4, intra, 0x9FA8_0000_0000));
+        assert!(profile_ok(4, intra, 0x9DA8_0000_0000)); // Main 10 Intra
+        assert!(profile_ok(4, intra, 0x9FA0_0000_0000)); // lower_bit_rate clear
+        assert!(!profile_ok(4, intra, 0x99A8_0000_0000)); // Main 12 Intra
+        assert!(!profile_ok(4, intra, 0x9F88_0000_0000)); // intra_constraint clear
+        assert!(profile_ok(4, 0x4000_0000, 0)); // flag[1]: Main
+        assert!(!profile_ok(4, 0, 0));
+        assert!(profile_ok(1, 0, 0) && profile_ok(2, 0, 0) && profile_ok(0, 0x2000_0000, 0));
+        assert!(!profile_ok(3, 0x1000_0000, 0)); // Main Still Picture
+    }
+
+    #[test]
+    fn config_bits() {
+        let src = source();
+        let e = enc();
+        let run = |c: &Spec| go(&src, &write(&src, c)).unwrap();
+        // Two sequence headers in `configOBUs` (bit 1), which no sample's equals (bit 5).
+        let mut c = spec(&e);
+        c.av1c.extend_from_slice(&e.sequence_header);
+        let a = run(&c);
+        assert_eq!(a.config, fails(34, 0));
+        pass_but(&a, &["config"]);
+        // `av1C` `seq_level_idx_0` 1 against the sequence header's 0.
+        let mut c = spec(&e);
+        c.av1c[1] = 1;
+        let a = run(&c);
+        assert_eq!(a.config, fails(4, -1));
+        pass_but(&a, &["config"]);
+        // A frame OBU with an extension header of `temporal_id` 1.
+        let h = e.sequence_header.len();
+        assert_eq!(e.sample()[h], 0x32);
+        let mut c = spec(&e);
+        c.samples[0].0 = [&e.sample()[..h], &[0x36, 0x20][..], &e.sample()[h + 1..]].concat();
+        let a = run(&c);
+        assert_eq!(a.config, fails(8, 0));
+        pass_but(&a, &["config"]);
+        // A 10-bit Main 10 source.
+        let s10 = Sps {
+            depth: (10, 10),
+            ptl: 2,
+            compat: 0x2000_0000,
+            ..SPS
+        };
+        let src10 = source_of(&s10, &[]);
+        let a = go(&src10, &write(&src10, &spec(&e))).unwrap();
+        assert_eq!(a.config, fails(16, -1));
+        pass_but(&a, &["config"]);
+        // Sample 2 with another sequence header (matrix 9).
+        let mut c = spec(&e);
+        let bt2020 = ColorInfo {
+            matrix_coefficients: 9,
+            ..BT709
+        };
+        c.samples[2].0 = enc_with(32, 24, 8, bt2020).sample().to_vec();
+        let a = run(&c);
+        assert_eq!(a.config, fails(32, 2));
+        pass_but(&a, &["config"]);
+        // Film grain (bit 6) and superres (bit 7) in `configOBUs` alone, so bit 5 too.
+        for (seq, bits) in [
+            (toy_seq(0, false, true), 96),
+            (toy_seq(0, true, false), 160),
+        ] {
+            let mut c = spec(&e);
+            c.av1c = [&e.av1c[..], &seq[..]].concat();
+            let a = run(&c);
+            assert_eq!(a.config, fails(bits, 0));
+            pass_but(&a, &["config"]);
+        }
+    }
+
+    #[test]
+    fn copy_without_one_av01_track() {
+        let src = source();
+        let f = write(&src, &spec(&enc()));
+        let mut other = f.clone();
+        let p = find(&f, b"av01", find(&f, b"stsd", 0));
+        other[p + 3] = b'2';
+        let mut no_av1c = f.clone();
+        let p = find(&f, b"av1C", 0);
+        no_av1c[p + 3] = b'D';
+        for x in [other, no_av1c] {
+            let a = go(&src, &x).unwrap();
+            assert_eq!(a.config, fails(1, -1));
+            for (name, c) in named(&a).into_iter().skip(1) {
+                assert_eq!(c, SKIPPED, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn colour_bits() {
+        let e = enc();
+        let vui = |full_range: bool, codes: (u8, u8, u8), loc: Option<u32>| Sps {
+            vui: Some(Vui {
+                full_range,
+                codes: Some(codes),
+                loc,
+            }),
+            ..SPS
+        };
+        for (s, colr, bits) in [
+            (vui(false, (9, 14, 9), None), (9, 14, 9, false), 1),
+            (vui(true, (1, 1, 1), None), (1, 1, 1, true), 2),
+            (vui(false, (1, 1, 1), Some(2)), (1, 1, 1, false), 4),
+            (SPS, (1, 1, 9, false), 8),
+        ] {
+            let src = source_of(&s, &[]);
+            let mut c = spec(&e);
+            c.colr = colr;
+            let a = go(&src, &write(&src, &c)).unwrap();
+            assert_eq!(a.colour, fails(bits, PACKED));
+            pass_but(&a, &["colour"]);
+        }
+    }
+
+    #[test]
+    fn size_bits() {
+        let src = source();
+        let e = enc();
+        let run = |c: &Spec| go(&src, &write(&src, c)).unwrap();
+        // Sample 1 is 34 wide (bit 0), with its own sequence header.
+        let wide = enc_with(34, 24, 8, BT709);
+        let mut c = spec(&e);
+        c.samples[1].0 = wide.sample().to_vec();
+        let a = run(&c);
+        assert_eq!((a.size, a.config), (fails(1, 1), fails(32, 1)));
+        pass_but(&a, &["size", "config"]);
+        // A 30-wide entry.
+        let mut c = spec(&e);
+        c.entry = (30, 24);
+        let a = run(&c);
+        assert_eq!(a.size, fails(8, -1));
+        pass_but(&a, &["size"]);
+        // `configOBUs` of a 34x24 sequence (bit 4).
+        let mut c = spec(&e);
+        c.av1c = [&e.av1c[..], &wide.sequence_header[..]].concat();
+        let a = run(&c);
+        assert_eq!((a.size, a.config), (fails(16, -1), fails(32, 0)));
+        pass_but(&a, &["size", "config"]);
+        // A 16x16 render size (bit 2).
+        let seq = toy_seq(0, false, false);
+        let unit = [seq.clone(), toy_frame(0, true, 0, None, Some((16, 16)))].concat();
+        let a = run(&toy(&seq, 0, &unit));
+        assert_eq!(a.size, fails(4, 0));
+        pass_but(&a, &["size"]);
+        // Superres at `SuperresDenom` 16 (bit 1), which the sequence enables (config bit 7).
+        let seq = toy_seq(0, true, false);
+        let unit = [seq.clone(), toy_frame(0, true, 0, Some(16), None)].concat();
+        let a = run(&toy(&seq, 0, &unit));
+        assert_eq!((a.size, a.config), (fails(2, 0), fails(128, -1)));
+        pass_but(&a, &["size", "config"]);
+    }
+
+    #[test]
+    fn frames_bits() {
+        let src = source();
+        let e = enc();
+        let run = |c: &Spec| go(&src, &write(&src, c)).unwrap();
+        let seq = toy_seq(0, false, false);
+        let key = [seq.clone(), toy_frame(0, true, 0, None, None)].concat();
+        pass_but(&run(&toy(&seq, 0, &key)), &[]);
+        // Unit 1: a hidden key frame (bit 2), shown by a `show_existing_frame` (bit 3).
+        let mut c = toy(&seq, 0, &key);
+        let hidden = [
+            seq.clone(),
+            toy_frame(0, false, 1, None, None),
+            show_existing(0),
+        ];
+        c.samples[1] = (hidden.concat(), 20, 0x0241_0000);
+        let a = run(&c);
+        assert_eq!(a.frames, fails(12, 1));
+        pass_but(&a, &["frames"]);
+        let h = e.sequence_header.len();
+        // Two shown frames in unit 1 (bit 4), a temporal delimiter (bit 5), a metadata OBU after
+        // the frame (bit 7).
+        let twice = [e.sample(), &e.sample()[h..]].concat();
+        let delimited = [&[0x12, 0][..], e.sample()].concat();
+        let late = [e.sample(), &obu(OBU_METADATA, &[6, 1, 2, 3, 0x80])[..]].concat();
+        for (unit, bits) in [(twice, 16), (delimited, 32), (late, 128)] {
+            let mut c = spec(&e);
+            c.samples[1].0 = unit;
+            let a = run(&c);
+            assert_eq!(a.frames, fails(bits, 1));
+            pass_but(&a, &["frames"]);
+        }
+        // A unit the reader refuses (a truncated metadata OBU, bit 0) and an inter frame
+        // (bit 1): the walk stops, and `flags` and `limits` do not run.
+        for (tail, bits) in [
+            (obu(OBU_METADATA, &[]), 1),
+            (obu(OBU_FRAME_HEADER, &[0x30]), 2),
+        ] {
+            let mut c = spec(&e);
+            c.samples[1].0 = [e.sequence_header.clone(), tail].concat();
+            let a = run(&c);
+            assert_eq!(a.frames, fails(bits, 1));
+            assert_eq!((a.flags, a.limits), (SKIPPED, SKIPPED));
+            pass_but(&a, &["frames", "flags", "limits"]);
+        }
+    }
+
+    #[test]
+    fn own_obu_walk() {
+        let e = enc();
+        let s = e.sample();
+        let h = e.sequence_header.len();
+        let o = obus(s);
+        let frame = Obus {
+            ok: true,
+            frames: 1,
+            metadata: 0,
+            bytes: (s.len() - h) as u64,
+            placed: true,
+        };
+        assert_eq!(o, frame);
+        // A metadata OBU between the sequence header and the frame counts and is placed.
+        let meta = obu(OBU_METADATA, &[6, 1, 2, 3, 0x80]);
+        let with = [&s[..h], &meta[..], &s[h..]].concat();
+        let want = Obus {
+            metadata: 1,
+            bytes: (with.len() - h) as u64,
+            ..o
+        };
+        assert_eq!(obus(&with), want);
+        // Before the sequence header or after the frame it is not placed.
+        assert!(!obus(&[&meta[..], s].concat()).placed);
+        assert!(!obus(&[s, &meta[..]].concat()).placed);
+        // A size past the sample, a truncated LEB128, padding and tile list OBUs.
+        assert!(!obus(&s[..s.len() - 1]).ok);
+        assert!(!obus(&[0x32, 0x80]).ok);
+        assert!(!obus(&obu(15, &[])).ok);
+        assert!(!obus(&obu(8, &[0])).ok);
+        // Without a size field a tile group runs to the end of the sample.
+        let bare = obus(&[OBU_TILE_GROUP << 3, 1, 2, 3]);
+        let want = Obus {
+            frames: 0,
+            bytes: 4,
+            ..o
+        };
+        assert_eq!(bare, want);
+    }
+
+    #[test]
+    fn flags_bits() {
+        let src = source();
+        let e = enc();
+        let run = |c: &Spec| go(&src, &write(&src, c)).unwrap();
+        // Sample 1 not sync (bit 1), and also depending on others (bit 2).
+        for (flags, bits) in [(0x0241_0000, 2), (0x0141_0000, 6)] {
+            let mut c = spec(&e);
+            c.samples[1].2 = flags;
+            let a = run(&c);
+            assert_eq!(a.flags, fails(bits, 1));
+            pass_but(&a, &["flags"]);
+        }
+        // `video_flags(true, true, true)`: not depended on, though a shown key frame refreshes
+        // every slot.
+        let mut c = spec(&e);
+        for s in &mut c.samples {
+            s.2 = 0x0280_0000;
+        }
+        let a = run(&c);
+        assert_eq!(a.flags, fails(8, 0));
+        pass_but(&a, &["flags"]);
+        // No fragment flags (bit 0), and a flag outside the three fields (bit 4).
+        let mut reader = HeaderReader::new(&::av1::Limits::default());
+        let u = reader
+            .read_unit(e.sample(), ::av1::Format::Section5, &GO)
+            .unwrap();
+        assert_eq!(flag_bits(Some(KEY), &u), 0);
+        assert_eq!(flag_bits(None, &u), 1);
+        assert_eq!(flag_bits(Some(KEY | 0x0800_0000), &u), 16);
+        assert_eq!(flag_bits(Some(KEY | 1), &u), 16);
+    }
+
+    #[test]
+    fn level_bits() {
+        let src = source();
+        let e = enc();
+        let run = |c: &Spec| go(&src, &write(&src, c)).unwrap();
+        // Gaps of 1 tick at 600 are below the 2.0 minimum presentation interval:
+        // `Limit::PresentationInterval`, index 9.
+        let mut c = spec(&e);
+        for s in &mut c.samples {
+            s.1 = 1;
+        }
+        let a = run(&c);
+        assert_eq!(a.level, fails(10, 0));
+        pass_but(&a, &["level"]);
+        // Presentation times not strictly increasing.
+        let mut c = spec(&e);
+        c.samples[1].1 = 0;
+        assert_eq!(run(&c).level, fails(-1, 0));
+        // A timescale of 0.
+        let mut f = write(&src, &spec(&e));
+        let p = find(&f, b"mdhd", 0);
+        f[p + 16..p + 20].fill(0);
+        assert_eq!(go(&src, &f).unwrap().level, fails(-1, 0));
+        // Level 5.0, above the highest allowed (index 1), and level 31, where `limits` does not
+        // run.
+        for level in [12, 31] {
+            let seq = toy_seq(level, false, false);
+            let unit = [seq.clone(), toy_frame(0, true, 0, None, None)].concat();
+            let a = run(&toy(&seq, level, &unit));
+            assert_eq!(a.level, fails(2, i64::from(level)));
+            assert_eq!(a.limits.ran, level == 12);
+            assert_eq!(a.limits.pass, level == 12);
+            pass_but(&a, &["level", "limits"]);
+        }
+    }
+
+    #[test]
+    fn annex_a_unit_rules() {
+        // 640x360 at level 2.1 with a gap of 20 at 600: U = 432,000 and n = 230,400, so
+        // B = 261,360 is the most bytes U * MaxDisplayRate * gap >= B * MainCR * n * ts allows.
+        let u = Unit {
+            pic: 230_400,
+            decoded: 230_400,
+            bytes: 261_360 + 128,
+            headers: 1,
+            tiles: 1,
+            cols: 1,
+            tile_sum: 1,
+            tile_area: 230_400,
+            geometry: false,
+        };
+        assert_eq!(unit_bits(row(1), &u, Some(20), 600), 0);
+        let over = Unit {
+            bytes: u.bytes + 1,
+            ..u
+        };
+        assert_eq!(unit_bits(row(1), &over, Some(20), 600), 1 << 4);
+        // A single unit: only 5U >= 4B and the tile rules apply.
+        assert_eq!(unit_bits(row(1), &over, None, 600), 0);
+        let dense = Unit {
+            bytes: 540_001 + 128,
+            ..u
+        };
+        assert_eq!(unit_bits(row(1), &dense, None, 600), 1 << 3);
+        // Decode rate: n * ts = 138,240,000 against 10,454,400 * gap.
+        assert_eq!(unit_bits(row(1), &u, Some(14), 600) & (1 << 1), 0);
+        assert_eq!(unit_bits(row(1), &u, Some(13), 600) & (1 << 1), 1 << 1);
+        // MaxTiles 8 and MaxTileCols 4 at 2.1, and the tile geometry.
+        for (x, bits) in [
+            (Unit { tiles: 9, ..u }, 1 << 5),
+            (Unit { cols: 5, ..u }, 1 << 5),
+            (
+                Unit {
+                    geometry: true,
+                    ..u
+                },
+                1 << 7,
+            ),
+        ] {
+            assert_eq!(unit_bits(row(1), &x, Some(20), 600), bits);
+        }
+    }
+
+    #[test]
+    fn lookahead_gaps() {
+        let u = |bytes| Unit {
+            bytes,
+            ..Unit::default()
+        };
+        let due = |bytes, gap, at| {
+            Some(Due {
+                unit: u(bytes),
+                gap,
+                at: Some(at),
+            })
+        };
+        let mut l = Lookahead::default();
+        assert_eq!(l.push(0, u(1), Some(0)), None);
+        assert_eq!(l.push(20, u(2), Some(1)), due(1, Some(20), 0));
+        assert_eq!(l.push(50, u(3), Some(2)), due(2, Some(30), 1));
+        // The last unit takes the gap before it.
+        assert_eq!(l.finish(), due(3, Some(30), 2));
+        assert_eq!(l.finish(), None);
+        // A single unit has none.
+        let mut l = Lookahead::default();
+        assert_eq!(l.push(0, u(1), Some(0)), None);
+        assert_eq!(l.finish(), due(1, None, 0));
+    }
+
+    #[test]
+    fn annex_a_window_rules() {
+        let w = |bytes, headers| Slot {
+            dts: 0,
+            bytes,
+            headers,
+            tiles: headers,
+        };
+        // The byte-rate cap at 2.1 (MainMbps 3.0): 375,000 bytes in a second pass.
+        assert_eq!(window_bits(row(1), &w(375_000, 30), 1024), 0);
+        assert_eq!(window_bits(row(1), &w(375_001, 30), 1024), 1 << 9);
+        // 151 frame headers in a second at 2.0 (MaxHeaderRate 150).
+        assert_eq!(window_bits(row(0), &w(1000, 150), 1024), 0);
+        assert_eq!(window_bits(row(0), &w(1000, 151), 1024), 1 << 2);
+        // Tiles above MaxTiles * 120 = 960 at 2.0.
+        let tiles = Slot {
+            tiles: 961,
+            ..w(1000, 30)
+        };
+        assert_eq!(window_bits(row(0), &tiles, 1024), 1 << 6);
+        // MaxTileSizeInLumaSamples * NumFrameHeadersSec against 588,251,136.
+        assert_eq!(window_bits(row(0), &w(1000, 150), 3_921_674), 0);
+        assert_eq!(window_bits(row(0), &w(1000, 150), 3_921_675), 1 << 8);
+        // The window (t - ts, t]: a sample exactly ts back is out.
+        let mut budget = 1 << 20;
+        let mut win = Window::new(&mut budget).unwrap();
+        let s = |dts, bytes| Slot {
+            dts,
+            bytes,
+            headers: 1,
+            tiles: 1,
+        };
+        win.push(s(0, 1), 10);
+        win.push(s(5, 2), 10);
+        let sums = |bytes, n| Slot {
+            dts: 0,
+            bytes,
+            headers: n,
+            tiles: n,
+        };
+        assert_eq!(win.push(s(10, 4), 10), (sums(6, 2), false));
+        // A full ring drops the oldest sample.
+        let mut win = Window::new(&mut budget).unwrap();
+        for _ in 0..RING {
+            assert!(!win.push(s(0, 1), 600).1);
+        }
+        assert_eq!(win.push(s(0, 1), 600), (sums(301, 301), true));
+        assert_eq!(win.peak, 301);
+    }
+
+    #[test]
+    fn tile_geometry() {
+        let ok = |fw, fh, denom, cols: &[u32], rows: &[u32]| tiles(fw, fh, denom, cols, rows).ok;
+        let two = Tiles {
+            count: 2,
+            cols: 2,
+            area: 64 * 64,
+            ok: true,
+        };
+        assert_eq!(tiles(96, 64, 8, &[0, 16, 24], &[0, 16]), two);
+        // A 4-wide last tile, and a first tile of 32.
+        assert!(!ok(68, 64, 8, &[0, 16, 18], &[0, 16]));
+        assert!(!ok(96, 64, 8, &[0, 8, 24], &[0, 16]));
+        // With superres every tile but the rightmost is at least 128 wide.
+        assert!(!ok(192, 64, 16, &[0, 16, 48], &[0, 16]));
+        assert!(ok(192, 64, 16, &[0, 32, 48], &[0, 16]));
+        // A frame under 16 wide; a tile over 4096 wide; a tile over 4096 x 2304.
+        assert!(!ok(8, 64, 8, &[0, 2], &[0, 16]));
+        assert!(!ok(4100, 64, 8, &[0, 1025], &[0, 16]));
+        assert!(ok(4096, 64, 8, &[0, 1024], &[0, 16]));
+        assert!(!ok(4096, 2305, 8, &[0, 1024], &[0, 577]));
+        assert!(ok(4096, 2304, 8, &[0, 1024], &[0, 576]));
+    }
+
+    #[test]
+    fn btrt_rules() {
+        let rates = (10, 30, 30);
+        let b = Btrt {
+            buffer_size: 10,
+            max_bitrate: 240,
+            avg_bitrate: 0,
+        };
+        assert_eq!(btrt_bits(Some(b), rates, 600, 0), 0);
+        assert_eq!(btrt_bits(Some(b), rates, 600, 60), 8);
+        let avg = Btrt {
+            avg_bitrate: 2400,
+            ..b
+        };
+        assert_eq!(btrt_bits(Some(avg), rates, 600, 60), 0);
+        assert_eq!(btrt_bits(None, rates, 600, 60), 1);
+    }
+
+    #[test]
+    fn btrt_bits_of_the_copy() {
+        let src = source();
+        let f = write(&src, &spec(&enc()));
+        let p = find(&f, b"btrt", 0);
+        // `bufferSizeDB`, `maxBitrate`, `avgBitrate`, each one off in both directions.
+        for (off, bit) in [(4, 2), (8, 4), (12, 8)] {
+            for d in [1, u32::MAX] {
+                let mut x = f.clone();
+                let r = p + off..p + off + 4;
+                let v = u32::from_be_bytes(x[r.clone()].try_into().unwrap()).wrapping_add(d);
+                x[r].copy_from_slice(&v.to_be_bytes());
+                let a = go(&src, &x).unwrap();
+                assert_eq!((a.btrt.pass, a.btrt.summary[0]), (false, bit));
+                pass_but(&a, &["btrt"]);
+            }
+        }
+        let mut x = f;
+        x[p + 3] = b'X';
+        let a = go(&src, &x).unwrap();
+        assert_eq!((a.btrt.pass, a.btrt.summary[0]), (false, 1));
+        pass_but(&a, &["btrt"]);
+    }
+
+    #[test]
+    fn budget_and_cancel() {
+        let src = source();
+        let c = write(&src, &spec(&enc()));
+        let at = |max_alloc: usize| {
+            let limits = Limits { max_alloc };
+            check(
+                Cursor::new(src.as_slice()),
+                Cursor::new(c.as_slice()),
+                Some(24),
+                &limits,
+                &GO,
+            )
+        };
+        assert_eq!(at(0), Err(Error::LimitExceeded));
+        // `lo` fails and `hi` passes.
+        let (mut lo, mut hi) = (0, L.max_alloc);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if at(mid).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        assert!(at(hi).is_ok());
+        assert_eq!(at(lo), Err(Error::LimitExceeded));
+        let stop = AtomicBool::new(true);
+        let r = check(
+            Cursor::new(src.as_slice()),
+            Cursor::new(c.as_slice()),
+            Some(24),
+            &L,
+            &stop,
+        );
+        assert_eq!(r, Err(Error::Cancelled));
+    }
+}

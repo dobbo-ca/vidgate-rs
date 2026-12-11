@@ -538,7 +538,7 @@ fn data_handlers<R: Read + Seek>(
     Ok(true)
 }
 
-fn is_video(t: &Track) -> bool {
+pub(crate) fn is_video(t: &Track) -> bool {
     matches!(&t.handler.0, b"vide" | b"pict")
 }
 
