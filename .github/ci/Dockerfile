@@ -1,7 +1,7 @@
 # CI image: every check runs inside this Dockerfile, so CI and a local `docker buildx build` run the
-# same steps. The one dependency, isobmff-rs, is a git dependency pinned by rev in a public GitHub
-# repo. It is fetched in its own layer from the manifest and lockfile alone, so only a change to
-# those fetches again; every later step runs offline.
+# same steps. The dependencies, isobmff-rs, av1-rs and hevc-rs, are git dependencies pinned by rev
+# in public GitHub repos. They are fetched in their own layer from the manifest and lockfile alone,
+# so only a change to those fetches again; every later step runs offline.
 FROM rust:1.99.1-bookworm AS toolchain
 RUN rustup component add rustfmt clippy
 WORKDIR /src
