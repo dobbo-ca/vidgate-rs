@@ -12,14 +12,15 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
   natively on arm64 (the aarch64 SHA2 kernel), then again with `VIDGATE_SIMD=scalar`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
-  tests over both and the timing and track checks over each copy (Fixtures and Copies, below).
+  tests over both and the timing, track and AV1 checks over each copy (Fixtures and Copies,
+  below).
 
-The one dependency, isobmff-rs, is fetched by `cargo fetch --locked` in its own image layer; every
-cargo step of the crate after it runs offline. The crate root denies `unsafe_code`,
-`unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`; only the SHA-256 kernel
-dispatch functions and their load/store helper modules in `src/sha256.rs` allow `unsafe_code`,
-and every region is listed in `docs/safety.md`. Non-test code also denies `unwrap`, `expect`,
-`panic`, `todo` and `unimplemented` (`src/lib.rs`).
+The dependencies, isobmff-rs, av1-rs and hevc-rs, are fetched by `cargo fetch --locked` in their
+own image layer; every cargo step of the crate after it runs offline. The crate root denies
+`unsafe_code`, `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`; only the
+SHA-256 kernel dispatch functions and their load/store helper modules in `src/sha256.rs` allow
+`unsafe_code`, and every region is listed in `docs/safety.md`. Non-test code also denies
+`unwrap`, `expect`, `panic`, `todo` and `unimplemented` (`src/lib.rs`).
 
 ## Unit tests (`cargo test`)
 
@@ -51,7 +52,9 @@ The box reader, the sample census and the sample-entry walk have byte-builder un
 `src/boxes.rs`, `src/census.rs` and `src/entry.rs`, listed in `docs/census.md`. The timing
 checks and the track and box checks have them in `src/timing.rs`, `src/tracks.rs` and
 `src/dolby.rs`, each with a copy written by isobmff-rs's `MovieWriter`, listed in
-`docs/timing.md` and `docs/tracks.md`.
+`docs/timing.md` and `docs/tracks.md`. The AV1 bitstream checks have them in `src/av1.rs`, with
+copies of av1-rs encodes and hand-written AV1 headers and the AV1 Annex A vectors, listed in
+`docs/av1.md`.
 
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
@@ -106,7 +109,11 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   `[1, 0]`, `[2, 0]`, `[1, 0]`, `[1, 0]` and `[1, 0]` (references), the `rotation` summaries
   `[1, 0]`, `[1, 0]`, `[1, 0]`, `[2, 0]`, `[2, 0]`, `[1, 0]` and `[1, 0]` (tracks compared), and
   the `dolby` summaries `[60, 0]`, `[60, 0]`, `[30, 0]`, `[120, 0]`, `[60, 0]`, `[3, 0]` and
-  `[3, 0]` (samples scanned).
+  `[3, 0]` (samples scanned);
+- `av1::check` of each copy against its source fixture at the cap it was made with (360, and
+  180 for `tapt`): every check runs and passes, and the `level` summary is `[0, 1]` (level 2.1)
+  for the six 640x360 copies and `[0, 0]` (level 2.0, the lowest level the level table allows
+  for the small `tapt` copy).
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

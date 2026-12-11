@@ -1,8 +1,8 @@
-//! The sample census, the sample-entry walk, the timing checks and the track and box checks over
-//! real copies (`docs/testing.md`, Copies): fragmented AV1 copies made by vidcopy-rs's pipeline
-//! tests at a pinned commit, so the census reads `trun` boxes from real files. `VIDGATE_COPIES`
-//! is the directory that the `copies` stage of `.github/ci/Dockerfile` fills; the timing and
-//! track checks also read the source fixtures from `VIDGATE_FIXTURES`.
+//! The sample census, the sample-entry walk, the timing checks, the track and box checks and the
+//! AV1 bitstream checks over real copies (`docs/testing.md`, Copies): fragmented AV1 copies made
+//! by vidcopy-rs's pipeline tests at a pinned commit, so the census reads `trun` boxes from real
+//! files. `VIDGATE_COPIES` is the directory that the `copies` stage of `.github/ci/Dockerfile`
+//! fills; the timing, track and AV1 checks also read the source fixtures from `VIDGATE_FIXTURES`.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -125,5 +125,38 @@ fn tracks_pass_on_every_copy() {
         }
         let got = [t.sidx.summary, t.rotation.summary, t.dolby.summary];
         assert_eq!(got, summaries, "{name}");
+    }
+}
+
+/// Every AV1 bitstream check runs and passes on every copy, at the short-side cap each copy was
+/// made with.
+#[test]
+fn av1_passes_on_every_copy() {
+    let cancel = AtomicBool::new(false);
+    const CAPS: [u32; 7] = [360, 360, 360, 360, 360, 180, 360];
+    // The `level` summary of each copy: pass, and the declared `seq_level_idx`.
+    let want: [[i64; 2]; 7] = [
+        [0, 1],
+        [0, 1],
+        [0, 1],
+        [0, 1],
+        [0, 1],
+        // Level 2.0: the level table's lowest level that holds the small `tapt` copy.
+        [0, 0],
+        [0, 1],
+    ];
+    for (((source, _), (name, _)), (cap, level)) in SOURCES
+        .into_iter()
+        .zip(COPIES)
+        .zip(CAPS.into_iter().zip(want))
+    {
+        let a = vidgate::av1::check(fixture(source), open(name), Some(cap), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for c in [
+            a.config, a.colour, a.size, a.frames, a.flags, a.level, a.limits, a.btrt,
+        ] {
+            assert!(c.ran && c.pass, "{name}: {a:?}");
+        }
+        assert_eq!(a.level.summary, level, "{name}");
     }
 }
