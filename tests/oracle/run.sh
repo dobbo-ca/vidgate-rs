@@ -56,10 +56,13 @@ distort() {
 # Scores every distortion of one reference; a scorer that fails is recorded as `fail`.
 pairs() {
 	name=$1 size=$2
-	w=${size%x*}
-	h=${size#*x}
 	ref=ref.ppm
 	ff -f lavfi -i "$(source_graph "$name" "$size")" -frames:v 1 -update 1 -pix_fmt rgb24 "$ref"
+	# The size the source really made (testsrc2 rounds odd sizes down), from ffmpeg's
+	# "P6\nW H\n255\n" header.
+	dims=$(head -n 2 "$ref" | tail -n 1)
+	w=${dims% *}
+	h=${dims#* }
 	for d in same jpeg2 jpeg8 jpeg24 blur rescale yuv420 shift; do
 		distort "$d" "$ref" dist.ppm "$w" "$h"
 		a=$("$oracle" "$ref" dist.ppm 2>/dev/null) || a=fail
