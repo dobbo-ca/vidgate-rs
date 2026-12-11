@@ -15,8 +15,8 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
   tests over both (Fixtures and Copies, below).
 
 The one dependency, isobmff-rs, is fetched by `cargo fetch --locked` in its own image layer; every
-cargo step after it runs offline. The crate root denies `unsafe_code`, `unsafe_op_in_unsafe_fn`
-and `clippy::undocumented_unsafe_blocks`; only the SHA-256 kernel dispatch functions and their
+cargo step of the crate after it runs offline. The crate root denies `unsafe_code`,
+`unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`; only the SHA-256 kernel dispatch functions and their
 load/store helper modules in `src/sha256.rs` allow `unsafe_code`, and every region is listed in
 `docs/safety.md`. Non-test code also denies `unwrap`, `expect`, `panic`, `todo` and
 `unimplemented` (`src/lib.rs`).
@@ -87,8 +87,8 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
 `tests/copies.rs` over the five copies (`m4`, `m4a`, `hdr`, `m4_full`, `m4a_full`, each
 `<stem>.av1.mp4`):
 
-- the census of every copy passes, and the video track has the kept frame count (60, 60, 30, 120
-  and 60) with a non-zero byte total;
+- the census of every copy passes, and the video track (the first track) has the kept frame
+  count (60, 60, 30, 120 and 60) with a non-zero byte total;
 - every copy has one video sample entry, `av01` with an `av1C`, and it passes the sample-entry
   walk.
 

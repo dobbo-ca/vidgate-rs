@@ -23,7 +23,8 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
   reader and with the isobmff-rs sample walk and requires them equal; `entry::source` walks each
   source video sample entry with the own reader, runs the sample-entry allow-list on it and
   requires its child list to equal isobmff-rs `children()` (`docs/census.md`). CI runs both over
-  the fixtures of vidcopy-rs's recipe, fetched at a pinned commit (`docs/testing.md`).
+  the fixtures of vidcopy-rs's recipe, fetched at a pinned commit, and over the AV1 copies that
+  vidcopy-rs makes of them at that commit (`docs/testing.md`).
 - `sha256::hash` is streaming SHA-256 (FIPS 180-4) of a reader, ported from Go `crypto/sha256`
   with its x86_64 SHA-NI and aarch64 SHA2 kernels, picked at run time (`VIDGATE_SIMD=scalar`
   forces the scalar kernel); `sha256::kernel` names the kernel in use. It takes `&Limits` and a

@@ -89,4 +89,5 @@ of version 0 and 1; counts that do not fit
 (`stsz` and `trun`); a census over `moov` tables and fragments with every default rule, a `moof`
 before `moov`, a `traf` of an unknown track (fails); `max_alloc` and cancel; every allow-list rule,
 each child size error, a list that differs from `children()`. The fixture tests run both checks
-over every fixture and expect them to pass (`docs/testing.md`).
+over every fixture and every AV1 copy that vidcopy-rs makes of them, and expect them to pass
+(`docs/testing.md`).

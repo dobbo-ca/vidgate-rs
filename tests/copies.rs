@@ -36,7 +36,9 @@ fn census_agrees_on_every_copy() {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(c.pass(), "{name}: {c:?}");
         assert!(
-            c.own.iter().any(|t| t.samples == frames && t.bytes > 0),
+            c.own
+                .first()
+                .is_some_and(|t| t.samples == frames && t.bytes > 0),
             "{name}: {c:?}"
         );
     }
