@@ -157,8 +157,8 @@ struct Source {
 /// run. The source is read to its end in every case.
 ///
 /// Errors: first [`Error::InvalidParams`] for `params`; then, for the source, in this order:
-/// `Unsupported(VideoTrackCount)` for not exactly one
-/// video track; `Unsupported(SampleEntryBox)` for other than one sample entry;
+/// `Unsupported(VideoTrackCount)` for not exactly one video track;
+/// `Unsupported(SampleEntryBox)` for other than one sample entry;
 /// `Unsupported(Codec)` for an entry other than `hvc1` or `hev1` or without a parsed `hvcC`; the
 /// hevc-rs probe of the `hvcC` (`Unsupported(ChromaOrDepth)` for 4:2:2, 4:4:4, a depth above 12
 /// or a range extension tool, [`Error::Malformed`] for invalid data, `Unsupported(Size)` for
@@ -1729,7 +1729,8 @@ pub(crate) mod tests {
             assert_eq!(q_idx(100, depth), 1);
             assert_eq!(q_idx(255, depth), 1);
         }
-        assert_eq!(q_idx(93, 8), 45 - 44 * 8 / 15);
+        // 45 - 44 * 8 / 15.
+        assert_eq!(q_idx(93, 8), 22);
     }
 
     #[test]

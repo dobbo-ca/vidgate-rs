@@ -76,15 +76,20 @@ copy failure, not an `Err`. It fails when a step returns `Malformed` (the crate'
 or `Container` (isobmff-rs) and the copy was the file read last when the error was raised. Each
 step reads the source first, and each read and seek marks its file, so an error raised while
 reading the copy is the copy's and one raised while reading the source is the source's. Then
-`copy_readable` is `[step, class]` (step 1 census, 2 timing, 3 tracks, 4 AV1, 5 `ftyp`; class 1
-own reader, 2 isobmff-rs), and every other copy check has `ran: false`: `census[1]` and `ftyp`
-are not run, and `timing`, `tracks` and `av1` are `None`, even when a step before ran. On pass
-it is `[0, -1]`. The sizes and hashes are still taken.
+`copy_readable` is `[step, class]` (step 1 census, 2 timing, 3 tracks, 4 AV1, 5 `ftyp`, counted
+from the copy census, step 3 above; class 1 own reader, 2 isobmff-rs), and every other copy
+check has `ran: false`: `census[1]` and `ftyp` are not run, and `timing`, `tracks` and `av1` are
+`None`, even when a step before ran. On pass it is `[0, -1]`. The sizes and hashes are still taken.
 
 In practice the copy census (step 1) reads every box of the copy with both readers, so an
 unreadable copy fails there: a box smaller than its header or past its parent, a table that does
 not fit its box (class 1), or a file isobmff-rs cannot parse, such as one without `moov` (class
-2).
+2). This pre-walk is what makes the last-read rule sound: isobmff-rs serves sample tables from
+cached windows, so a copy table error in a later step could be raised with no copy read after a
+source read, but step 1 has already walked every copy sample with the same walk and limits.
+
+A unit the av1-rs reader refuses is not a `copy_readable` failure: it fails `frames` (or
+`config` for the configuration OBUs) in step 4, as in `docs/av1.md`.
 
 ## Pass rule
 

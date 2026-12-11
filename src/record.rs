@@ -589,6 +589,31 @@ mod tests {
     }
 
     #[test]
+    fn side_marks_last() {
+        let last = Cell::new(false);
+        let mut s = Side {
+            r: Cursor::new([1u8; 4]),
+            copy: false,
+            last: &last,
+        };
+        let mut c = Side {
+            r: Cursor::new([2u8; 4]),
+            copy: true,
+            last: &last,
+        };
+        let mut buf = [0; 2];
+        c.read_exact(&mut buf).unwrap();
+        assert_eq!(copy_fault(Error::Malformed, last.get()), Some(1));
+        // A source read after the copy: an error then is the source's.
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(copy_fault(Error::Malformed, last.get()), None);
+        c.seek(SeekFrom::Start(0)).unwrap();
+        assert!(last.get());
+        s.seek(SeekFrom::Start(0)).unwrap();
+        assert!(!last.get());
+    }
+
+    #[test]
     fn unreadable_copy() {
         let (src, _) = pair();
         // A box smaller than its header (the own reader), and no `moov` (isobmff-rs).
