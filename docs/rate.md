@@ -30,6 +30,10 @@ vidgate::scale::siting(loc: Option<u8>) -> Result<Option<u8>, Error>
 
 `opt_in` is the full-frame-rate opt-in. The errors are `Error::Unsupported(Feature)` codes.
 
+`rate::plan` runs the same streaming parts (presentation order, classifier, target, keep, gaps)
+that `timing::check` runs over a source file (`docs/timing.md`); it only adds the list of kept
+flags.
+
 ## `rate::plan`
 
 Input: every video sample's `pts` (decode time plus composition offset) in decode order.
