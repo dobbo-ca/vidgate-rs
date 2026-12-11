@@ -163,13 +163,12 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     for t in &src.tracks {
         shape(&t.edits)?;
     }
-    for t in src
-        .tracks
-        .iter()
-        .filter(|t| t.id == video.id || is_audio(t))
-    {
+    // An empty edit on any track in a movie of timescale 0 is `Timing` (`lead`), as in
+    // `tracks::check`.
+    for t in &src.tracks {
         let (e, last) = shape(&t.edits)?;
-        if last.is_some_and(|l| l.media_time > 0) && lead(e, t.timescale, src.timescale)? > 0 {
+        let l = lead(e, t.timescale, src.timescale)?;
+        if (t.id == video.id || is_audio(t)) && last.is_some_and(|l| l.media_time > 0) && l > 0 {
             return Err(TIMING);
         }
     }

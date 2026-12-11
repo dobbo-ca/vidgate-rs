@@ -12,22 +12,26 @@ use std::sync::atomic::AtomicBool;
 use vidgate::Limits;
 
 /// Every copy, with its video sample count (the kept frames).
-const COPIES: [(&str, u64); 5] = [
+const COPIES: [(&str, u64); 7] = [
     ("m4.av1.mp4", 60),
     ("m4a.av1.mp4", 60),
     ("hdr.av1.mp4", 30),
     ("m4_full.av1.mp4", 120),
     ("m4a_full.av1.mp4", 60),
+    ("tapt.av1.mp4", 3),
+    ("hdr_boxes.av1.mp4", 3),
 ];
 
 /// The source fixture of each copy, in the order of `COPIES`, and whether it has an audio track
 /// (the `_full` fixtures carry AAC).
-const SOURCES: [(&str, bool); 5] = [
+const SOURCES: [(&str, bool); 7] = [
     ("m4.mov", false),
     ("m4a.mov", false),
     ("hdr.mov", false),
     ("m4_full.mp4", true),
     ("m4a_full.mp4", true),
+    ("tapt.mov", false),
+    ("hdr_boxes.mov", false),
 ];
 
 const LIMITS: Limits = Limits {
@@ -101,12 +105,14 @@ fn timing_passes_on_every_copy() {
 fn tracks_pass_on_every_copy() {
     let cancel = AtomicBool::new(false);
     // The `sidx`, `rotation` and `dolby` summaries of each copy.
-    let want: [[[i64; 2]; 3]; 5] = [
+    let want: [[[i64; 2]; 3]; 7] = [
         [[1, 0], [1, 0], [60, 0]],
         [[1, 0], [1, 0], [60, 0]],
         [[1, 0], [1, 0], [30, 0]],
         [[2, 0], [2, 0], [120, 0]],
         [[1, 0], [2, 0], [60, 0]],
+        [[1, 0], [1, 0], [3, 0]],
+        [[1, 0], [1, 0], [3, 0]],
     ];
     for (((source, _), (name, _)), summaries) in SOURCES.into_iter().zip(COPIES).zip(want) {
         let t = vidgate::tracks::check(fixture(source), open(name), &LIMITS, &cancel)

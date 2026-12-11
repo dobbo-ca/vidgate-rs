@@ -2255,18 +2255,19 @@ mod tests {
             f
         };
         let timing = Some(Error::Unsupported(Feature::Timing));
-        assert_eq!(go(&zero(0), &[0; 16]).err(), timing);
-        // With the edit at media time 10 the timing check says `Timing` too.
-        let src = zero(10);
-        assert_eq!(go(&src, &[0; 16]).err(), timing);
-        let t = crate::timing::check(
-            Cursor::new(src.as_slice()),
-            Cursor::new(&[0u8; 16][..]),
-            false,
-            &L,
-            &GO,
-        );
-        assert_eq!(t.err(), timing);
+        // The timing check says `Timing` too, at media time 0 and 10.
+        for media_time in [0, 10] {
+            let src = zero(media_time);
+            assert_eq!(go(&src, &[0; 16]).err(), timing, "{media_time}");
+            let t = crate::timing::check(
+                Cursor::new(src.as_slice()),
+                Cursor::new(&[0u8; 16][..]),
+                false,
+                &L,
+                &GO,
+            );
+            assert_eq!(t.err(), timing, "{media_time}");
+        }
         // A `minf` `hdlr` that is not a data handler.
         let x = Extra {
             minf: vec![fbx(b"hdlr", 0, &cat(&[&b"mhlr"[..], b"vide", &[0; 13]]))],
