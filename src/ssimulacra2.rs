@@ -182,7 +182,7 @@ impl Ssimulacra2 {
 
 /// Bytes the buffers of a `width` x `height` scorer take: 18 planes of f32 (linear RGB and XYB
 /// of both images, five blurred planes and the blur temp) and 24 bytes of blur state per column.
-fn alloc_bytes(width: usize, height: usize) -> Option<usize> {
+pub(crate) fn alloc_bytes(width: usize, height: usize) -> Option<usize> {
     let p = width.checked_mul(height)?;
     p.checked_mul(72)?.checked_add(width.checked_mul(24)?)
 }
@@ -848,7 +848,7 @@ mod tests {
             Ssimulacra2::new(usize::MAX, 8, &ROOMY).err(),
             Some(Error::LimitExceeded)
         );
-        // The gate's memory row: 1080p fits 160 MiB.
+        // 1080p fits 160 MiB (the gate's part is 200).
         assert!(alloc_bytes(1920, 1080).unwrap() <= 160 << 20);
     }
 

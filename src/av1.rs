@@ -702,6 +702,10 @@ pub(crate) fn read_into<R: Read + Seek>(
         .filter(|&n| n <= cap)
         .ok_or(Error::LimitExceeded)?;
     buf.clear();
+    if buf.capacity() < n {
+        // The old bytes go first: a growth can hold both buffers, and only one is charged.
+        *buf = Vec::new();
+    }
     buf.try_reserve_exact(n).map_err(|_| Error::LimitExceeded)?;
     buf.resize(n, 0);
     let io = |x: std::io::Error| Error::Io(x.kind());
