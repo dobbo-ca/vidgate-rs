@@ -263,6 +263,6 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
   T.35 OBUs in AV1 samples, `tapt` boxes with an `abcd` child, a repeated `clef`, two `tapt` and
   a 21-byte child, an `mhlr` `minf` `hdlr`, an audio `traf` with an `sbgp` or an `sgpd` (a copy
   as the source), and an empty edit in a movie of timescale 0 against a copy that cannot be
-  read: `Timing`, and with the edit at media time 10 `timing::check` says `Timing` too.
+  read: `Timing`, and `timing::check` says `Timing` too, with the edit at media time 0 and 10.
 - The HEVC NAL and AV1 OBU scans; `BoxPath` printing; `max_alloc` 0, the budget one byte below
   what the check needs, and the cancel flag.

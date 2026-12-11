@@ -135,7 +135,8 @@ const RING: usize = 18;
 /// fails and the other checks do not run.
 ///
 /// Errors, for the source: `Unsupported(Timing)` for a video timescale of 0, an empty edit
-/// before an edit at a `media_time` above 0 on the video or an audio track, and the
+/// before an edit at a `media_time` above 0 on the video or an audio track, an empty edit on
+/// any track in a movie of timescale 0, and the
 /// [`end`] and [`rate::plan`] rules; `Unsupported(EditListRate)` for an edit of any track
 /// with a media rate other than 1; `Unsupported(EditList)` for an edit list other than one
 /// edit, or one empty edit and one edit; `Unsupported(VideoTrackCount)` for no video track or

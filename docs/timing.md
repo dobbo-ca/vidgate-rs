@@ -91,8 +91,8 @@ presentation walk or edit-copy helpers.
 3. The video track and every `soun` track: with `E` the empty edit's duration (0 without one)
    and `E' = (2 * E * ts_track + mvhd_ts) / (2 * mvhd_ts)` (half up), `E' > 0` and the edit's
    `media_time > 0` is `Unsupported(Timing)` (rate design section 7.3: an empty edit with
-   `media_time`). An empty edit on any track with `mvhd_ts = 0` is `Unsupported(Timing)`, as in
-   `tracks::check`.
+   `media_time`). An empty edit on any track with `mvhd_ts = 0` is `Unsupported(Timing)`; for a
+   track that is not video `tracks::check` gives the same error.
 4. No video samples: `Unsupported(VideoTrackCount)`; the `timing::end` and `rate::plan` timing
    rules: `Unsupported(Timing)`.
 
