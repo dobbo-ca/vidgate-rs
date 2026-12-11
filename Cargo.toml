@@ -1,0 +1,10 @@
+[package]
+name = "vidgate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "A quality gate for video copies, in pure Rust: SSIMULACRA2 ported from libjxl."
+publish = false
+
+[dependencies]
