@@ -1002,7 +1002,7 @@ mod tests {
             (F, "hdr.mov", Some(360), false, 1, 30, (640, 360), 10),
             (F, "tapt.mov", Some(180), false, 1, 3, (320, 180), 8),
             (F, "m4.mov", None, true, 2, 120, (1280, 720), 8),
-            (H, "crop_crc.mov", Some(360), false, 1, 8, (204, 60), 8),
+            (H, "crop_crc.mov", Some(360), false, 1, 8, (204, 64), 8),
             (H, "crop_sum.mov", Some(58), false, 2, 12, (102, 58), 10),
         ];
         for (var, name, cap, opt_in, threads, pictures, size, depth) in cases {

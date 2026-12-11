@@ -108,6 +108,10 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
 - In CI the conformance streams are Annex B, which the own scan does not read, so their SEI
   messages come from hevc-rs (`Picture::sei`). The own scan is tested on the MP4 and MOV
   fixtures and by unit tests.
+- Known limit: x265 3.5 with `hash=2` (CRC, not its default) starts the chroma CRC again at
+  every CTU row, so its CRC of a picture taller than one CTU row is wrong. Such a source fails
+  `source_hash` although its pictures are good; the check stays fail closed. This is read from the
+  x265 3.5 source (`FrameEncoder::initDecodedPictureHashSEI`), not confirmed by another decoder.
 - Needs hevc-rs to give the uncropped picture and the conformance window offsets (a small
   opt-in hevc-rs option, default output unchanged; plan step H below). The reference crops by
   those offsets before the scale.

@@ -154,7 +154,7 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
   opt-ins on two threads: every picture matches its x265 MD5 hash SEI (`[N, -1]`), and the kept
   frames are as many as `timing::check` keeps, in order, at the copy's size and the source depth.
 - The same over the two movies of the `hash-fixtures` stage (`VIDGATE_HASH`), both coded with a
-  conformance window (asserted): 204x60 with x265's CRC at 8 bits, and 204x116 with its checksum
+  conformance window (asserted): 204x64 with x265's CRC at 8 bits, and 204x116 with its checksum
   at 10 bits, at 60 frames per second, scaled to a short side of 58. The CRC movie is one row of
   CTUs, because x265 3.5 starts the chroma CRC again at every CTU row: its `hash=2` is wrong for
   a taller picture, and the check fails such a source.
