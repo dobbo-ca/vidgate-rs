@@ -16,7 +16,7 @@ use yuvscale::{ChromaLoc, Filter, Frame420, Frame420Mut, Scaler, Spec};
 
 use crate::av1::{hevc_err, read_into, source_checks};
 use crate::boxes::{self, Shared};
-use crate::hash::{self, PictureHash, Samples};
+use crate::hash::{self, Kind, PictureHash, Samples};
 use crate::rate::{self, Keep, Order};
 use crate::timing::{int, movie};
 use crate::tracks::is_video;
@@ -116,10 +116,10 @@ pub(crate) struct Frame<'a> {
 /// `Unsupported(Timing)` for a timescale of 0, a reorder deeper than 16 frames, a picture out of
 /// presentation order, or other than one picture per sample; `Unsupported(Sei)` for a reserved
 /// `hash_type` or a hash past the 1 MiB per-picture cap; `Malformed` for a hash payload of the
-/// wrong length, two hashes of one picture that differ, or a sample hevc-rs finds invalid; the
-/// other hevc-rs errors as `av1::hevc_err` maps them; `Unsupported(Size)` for a picture of
-/// another cropped size; `LimitExceeded`, `Cancelled`, `Container` and `Io`. Any error of
-/// `sink` ends the walk.
+/// wrong length, two hashes of one picture and type that differ, a hash outside a picture, or a
+/// sample hevc-rs finds invalid; the other hevc-rs errors as `av1::hevc_err` maps them;
+/// `Unsupported(Size)` for a picture of another cropped size; `LimitExceeded`, `Cancelled`,
+/// `Container` and `Io`. Any error of `sink` ends the walk.
 pub(crate) fn source<R: Read + Seek>(
     mut r: R,
     target: Option<(u32, u32)>,
@@ -132,14 +132,8 @@ pub(crate) fn source<R: Read + Seek>(
     let split = Split::new(limits.max_alloc, params.short_side_cap.is_none())?;
     let mut budget = split.walks;
     let m = movie(&mut r, &mut budget, cancel)?;
-    let (src, mut scan, hvcc) = source_checks(
-        &mut r,
-        &m,
-        params.short_side_cap,
-        budget,
-        true,
-        cancel,
-    )?;
+    let (src, mut scan, hvcc) =
+        source_checks(&mut r, &m, params.short_side_cap, budget, true, cancel)?;
     rate::charge::<u8>(hvcc.capacity().saturating_add(scan.held()), &mut budget)?;
     let video = m
         .tracks
@@ -275,27 +269,37 @@ fn fixed(budget: &mut usize, scaled: usize, pulled: usize, later: usize) -> Resu
     rate::charge::<u8>(scaled, budget)?;
     rate::charge::<u8>(pulled, budget)?;
     rate::charge::<(u64, bool)>(RING, budget)?;
-    rate::charge::<(u64, PictureHash)>(sei::HELD, budget)
+    rate::charge::<(u64, Hashes)>(sei::HELD, budget)
 }
 
-/// The decoded picture hash of a picture's SEI messages, parsed. Another hash message with other
-/// bytes is `Malformed`.
-fn hash_of(msgs: &[sei::Message]) -> Result<Option<PictureHash>, Error> {
-    let mut sums = msgs.iter().filter(|m| m.ty == sei::HASH);
-    let Some(first) = sums.next() else {
-        return Ok(None);
-    };
-    if sums.any(|m| m.payload != first.payload) {
-        return Err(Error::Malformed);
+/// The decoded picture hashes of one picture, at most one of each type: MD5, CRC, checksum.
+type Hashes = [Option<PictureHash>; 3];
+
+/// The decoded picture hashes of a picture's SEI messages, parsed. H.265 allows messages of
+/// different types, and repeats, on one picture; two of one type that differ are `Malformed`.
+fn hash_of(msgs: &[sei::Message]) -> Result<Option<Hashes>, Error> {
+    let mut all: Hashes = [None; 3];
+    for m in msgs.iter().filter(|m| m.ty == sei::HASH) {
+        let h = hash::parse(&m.payload)?;
+        let [md5, crc, sum] = &mut all;
+        let slot = match h.kind {
+            Kind::Md5 => md5,
+            Kind::Crc => crc,
+            Kind::Checksum => sum,
+        };
+        if slot.is_some_and(|old| old != h) {
+            return Err(Error::Malformed);
+        }
+        *slot = Some(h);
     }
-    hash::parse(&first.payload).map(Some)
+    Ok(all.iter().any(Option::is_some).then_some(all))
 }
 
 /// The decode walk's state between pictures.
 struct Walk<I> {
     ranks: Ranks<I>,
     /// The hashes of the samples pushed and not yet pulled, by decode index.
-    held: Vec<(u64, PictureHash)>,
+    held: Vec<(u64, Hashes)>,
     scale: Scale,
     /// Pictures pulled, kept frames given and pictures checked.
     pulled: u64,
@@ -616,13 +620,20 @@ fn plane(p: &::hevc::Plane, depth: u8) -> Result<hash::Plane<'_>, Error> {
     })
 }
 
-/// Whether the uncropped picture `pic` matches its decoded picture hash `h` (H.265 D.3.19).
+/// Whether the uncropped picture `pic` matches every one of its decoded picture hashes `hashes`
+/// (H.265 D.3.19).
 fn picture_hash(
     pic: &::hevc::Picture,
-    h: &PictureHash,
+    hashes: &Hashes,
     cancel: &AtomicBool,
 ) -> Result<bool, Error> {
-    hash::check(h, &hash_planes(pic)?, cancel)
+    let planes = hash_planes(pic)?;
+    for h in hashes.iter().flatten() {
+        if !hash::check(h, &planes, cancel)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The bytes of a decoded picture's samples.
@@ -761,35 +772,40 @@ mod tests {
         assert_eq!(Scaled::bytes((5, 3), 10), Ok(2 * (15 + 2 * 3 * 2)));
         let pulled = 4000;
         let ring = RING * size_of::<(u64, bool)>();
-        let held = sei::HELD * size_of::<(u64, PictureHash)>();
+        let held = sei::HELD * size_of::<(u64, Hashes)>();
         let need = scaled + pulled + 100 + ring + held;
         let mut budget = need;
         assert_eq!(fixed(&mut budget, scaled, pulled, 100), Ok(()));
         assert_eq!(budget, 0);
         let mut budget = need - 1;
-        assert_eq!(fixed(&mut budget, scaled, pulled, 100), Err(Error::LimitExceeded));
+        assert_eq!(
+            fixed(&mut budget, scaled, pulled, 100),
+            Err(Error::LimitExceeded)
+        );
     }
 
-    /// A 4K source at the memory of the budget table: the buffers before the first push leave a
-    /// walks share and room for the sample buffer.
+    /// The buffers before the first push for a 4K 10-bit source at the memory of the budget table,
+    /// in bytes, and what they leave the sample buffer and the SEI scan after the two walks.
     #[test]
     fn four_k_fits_the_budget_table() {
-        let coded = (3840, 2160);
-        for (full, depth, size, mib) in [
-            (false, 10, (1920, 1080), 672),
-            (false, 8, (1920, 1080), 672),
-            (true, 10, (3840, 2160), 1608),
-            (true, 8, (3840, 2160), 1608),
+        for (full, coded, size, mib, walks, need, least) in [
+            (false, (3840, 2160), (1920, 1080), 672, 64, 56_067_200, 5),
+            (false, (4096, 2160), (2048, 1080), 672, 64, 59_799_680, 3),
+            (true, (3840, 2160), (3840, 2160), 1608, 192, 149_379_200, 33),
+            (true, (4096, 2160), (4096, 2160), 1608, 192, 159_332_480, 24),
         ] {
             let mut budget = Split::new(mib << 20, full).unwrap().walks;
+            assert_eq!(budget, walks << 20);
             // Two RGB16 frames of `6 * W * H` bytes and the 80 000-byte histogram.
             let later = 12 * size.0 * size.1 + 80_000;
-            let scaled = Scaled::bytes(size, depth).unwrap();
-            let pulled = Scaled::bytes(coded, depth).unwrap();
-            assert_eq!(fixed(&mut budget, scaled, pulled, later), Ok(()), "{full} {depth}");
+            let scaled = Scaled::bytes(size, 10).unwrap();
+            let pulled = Scaled::bytes(coded, 10).unwrap();
+            assert_eq!(later + scaled + pulled, need, "{coded:?}");
+            fixed(&mut budget, scaled, pulled, later).unwrap();
             Order::new(&mut budget).unwrap();
             let share = (budget / 4).min(WALK_MAX);
-            assert!(budget - 2 * share >= 1 << 20, "{full} {depth}");
+            let room = budget - 2 * share;
+            assert_eq!(room >> 20, least, "{coded:?}");
         }
     }
 
@@ -804,13 +820,18 @@ mod tests {
         let b: Vec<u8> = std::iter::once(0).chain([8; 48]).collect();
         assert_eq!(hash_of(&[m(5, &[1])]), Ok(None));
         let one = hash_of(&[m(5, &[1]), m(132, &a)]).unwrap().unwrap();
-        assert_eq!((one.kind, one.values[2][0]), (hash::Kind::Md5, 7));
-        // The same hash twice is one hash; two that differ are Malformed.
+        assert_eq!(one, [Some(hash::parse(&a).unwrap()), None, None]);
+        // The same hash twice is one hash; two of one type that differ are Malformed.
         assert_eq!(hash_of(&[m(132, &a), m(132, &a)]), Ok(Some(one)));
         assert_eq!(hash_of(&[m(132, &a), m(132, &b)]), Err(Error::Malformed));
-        // One component (a 4:0:0 payload), and a reserved hash_type.
+        // Two types: both are kept.
+        let crc = [1, 0, 1, 0, 2, 0, 3];
+        let two = hash_of(&[m(132, &crc), m(132, &a)]).unwrap().unwrap();
+        assert_eq!((two[0], two[2]), (one[0], None));
+        assert_eq!(two[1], Some(hash::parse(&crc).unwrap()));
+        // One component (a 4:0:0 payload), and a reserved hash_type, also beside a good hash.
         assert_eq!(hash_of(&[m(132, &[0; 17])]), Err(Error::Malformed));
-        assert_eq!(hash_of(&[m(132, &[3; 49])]), Err(SEI));
+        assert_eq!(hash_of(&[m(132, &a), m(132, &[3; 49])]), Err(SEI));
     }
 
     /// An 8-bit 4:2:0 picture of `(w, h)` coded samples with the window `win`, a pattern.
@@ -932,7 +953,7 @@ mod tests {
                 m.update(p);
                 out.extend(m.finish());
             }
-            hash::parse(&out).unwrap()
+            [Some(hash::parse(&out).unwrap()), None, None]
         };
         let whole = md5([0, 1, 2].map(|c| samples_of(&pic, c)));
         assert_eq!(picture_hash(&pic, &whole, &GO), Ok(true));
@@ -941,6 +962,10 @@ mod tests {
         let cr = window(&pic, 2, (1, 1), (3, 2));
         let cropped = md5([y.as_slice(), cb.as_slice(), cr.as_slice()]);
         assert_eq!(picture_hash(&pic, &cropped, &GO), Ok(false));
+        // Two hashes of different types: both must match.
+        let sum = hash::parse(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let both = [whole[0], None, Some(sum)];
+        assert_eq!(picture_hash(&pic, &both, &GO), Ok(false));
     }
 
     /// The directory variables of the CI files (`docs/testing.md`).
@@ -977,7 +1002,7 @@ mod tests {
             (F, "hdr.mov", Some(360), false, 1, 30, (640, 360), 10),
             (F, "tapt.mov", Some(180), false, 1, 3, (320, 180), 8),
             (F, "m4.mov", None, true, 2, 120, (1280, 720), 8),
-            (H, "crop_crc.mov", Some(360), false, 1, 8, (204, 116), 8),
+            (H, "crop_crc.mov", Some(360), false, 1, 8, (204, 60), 8),
             (H, "crop_sum.mov", Some(58), false, 2, 12, (102, 58), 10),
         ];
         for (var, name, cap, opt_in, threads, pictures, size, depth) in cases {

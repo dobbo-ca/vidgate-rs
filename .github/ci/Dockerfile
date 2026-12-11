@@ -114,8 +114,10 @@ RUN --mount=type=cache,id=vidgate-copies-target,sharing=locked,target=/vidcopy/t
     && cargo test --release --locked --offline --features fixtures --test pipeline
 
 # The source hash fixtures (docs/testing.md, Reference source side): md5sum's digests of the
-# inputs of the MD5 test, and two HEVC movies of 204x116, which x265 codes with a conformance
-# window, with its CRC and checksum picture hash SEI (the fixtures above carry MD5). The tests
+# inputs of the MD5 test, and two HEVC movies of 204x60 and 204x116, which x265 codes with a
+# conformance window, with its CRC and checksum picture hash SEI (the fixtures above carry MD5).
+# The CRC movie is one row of 64x64 CTUs: x265 3.5 starts the chroma CRC again at every CTU row
+# (FrameEncoder::initDecodedPictureHashSEI), so its CRC of a taller picture is wrong. The tests
 # compare the crate's hash with what coreutils and x265 wrote, so no sum of these files is pinned.
 FROM fixture-tools AS hash-fixtures
 RUN mkdir /hash && cd /hash \
@@ -128,7 +130,7 @@ RUN mkdir /hash && cd /hash \
     && mux='-fflags +bitexact -flags:v +bitexact -map_metadata -1 -tag:v hvc1 -f mov' \
     && col='-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv' \
     && x='pools=none:frame-threads=1:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited' \
-    && $ff -f lavfi -i testsrc2=size=204x116:rate=30 -frames:v 8 -pix_fmt yuv420p \
+    && $ff -f lavfi -i testsrc2=size=204x60:rate=30 -frames:v 8 -pix_fmt yuv420p \
          -c:v libx265 -preset fast $col -x265-params "$x:hash=2" $mux crop_crc.mov \
     && $ff -f lavfi -i testsrc2=size=204x116:rate=60 -frames:v 12 -pix_fmt yuv420p10le \
          -c:v libx265 -preset fast $col -x265-params "$x:hash=3:bframes=3" $mux crop_sum.mov

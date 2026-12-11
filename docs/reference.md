@@ -83,11 +83,13 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
   sample, matched to the picture by its `tag`. The scan never drops a 132 message: one that
   would pass the scan's fixed per-picture cap of 1 MiB is `Unsupported(Sei)`, not a silent
   skip (the `hashes` flag of `Scan::new`, set by the reference path only; `av1::check` still
-  drops what hevc-rs drops). The first 132 message of a picture is its hash; another one with
-  other bytes is `Malformed`, and so is one in a sample with no open picture (before the first
-  slice, or after an end of sequence). In a prefix SEI the type 132 is reserved, so it is no hash
-  and is left out. A sample with two pictures is `Unsupported(Timing)`. The payloads of the pictures between push and pull (at most the 17
-  of the decoder's reorder, 49 bytes each) are held with their tags.
+  drops what hevc-rs drops). H.265 allows more than one 132 message on a picture, also of
+  different types (D.3.1 limits only identical repeats): every type is checked, and all must
+  match. Two messages of one type with different values are `Malformed`, and so is a message in a
+  sample with no open picture (before the first slice, or after an end of sequence). In a prefix
+  SEI the type 132 is reserved (D.2.1), so it is no hash and is left out. A sample with two
+  pictures is `Unsupported(Timing)`. The parsed hashes of the pictures between push and pull (at
+  most the 17 of the decoder's reorder) are held with their tags.
 - The hash is computed by this crate (`src/md5.rs`, `src/hash.rs`) over the **uncropped**
   decoded picture, as H.265 D.3.19 defines it, with samples above 8 bits as two bytes, low byte
   first, one value per colour component:
@@ -103,6 +105,9 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
 - hevc-rs's own `Options::check_hash` is not used: the check must be this crate's.
 - `summary = [pictures checked, decode index of the first mismatch or -1]`. A source with no
   SEI 132 passes with `[0, -1]`; this is the record's "no source hash".
+- In CI the conformance streams are Annex B, which the own scan does not read, so their SEI
+  messages come from hevc-rs (`Picture::sei`). The own scan is tested on the MP4 and MOV
+  fixtures and by unit tests.
 - Needs hevc-rs to give the uncropped picture and the conformance window offsets (a small
   opt-in hevc-rs option, default output unchanged; plan step H below). The reference crops by
   those offsets before the scale.
@@ -223,6 +228,10 @@ the worst-frame crops (sign-off item S2):
   4 MB at 4K). Each library gets its share as its own `max_alloc`; a library's alloc error is
   `LimitExceeded`. `Split::new` gives each part as `base * part / total`, rounded down, with
   checked arithmetic.
+- **What the caller gives.** One part is 1 MiB at 4K 10-bit: `max_alloc` 672 MiB at the default
+  caps and 1608 MiB at full resolution, 4096x2160 included (own buffers of 159 332 480 bytes
+  there, a unit test). The limit of the process must be above that. Less memory is
+  `LimitExceeded`, which is an `Err` and gives no record, never a check that passes.
 - **The crate's own buffers**, charged to the walks-and-buffers part: the uncropped pulled source
   picture (it leaves hevc-rs's ledger on `pull`; reserved up front from the coded size of the
   `hvcC`), the sample buffer for `push` (grown to the largest sample so far and charged as it
@@ -256,8 +265,9 @@ x86_64 and arm64, 1 and 4 threads.
 - The colour codes 2, 5, 6 and PQ (transfer 16) in the conversion as above, from the colour
   allow-list extension.
 - Step 2: the source side with a caller-supplied sink, not yet run by `check_av1`;
-  `Limits::new(max_alloc)` as the one-thread constructor; two different hashes on one picture are
-  `Malformed`; hevc-rs and yuvscale-rs are optimised in test builds.
+  `Limits::new(max_alloc)` as the one-thread constructor; every hash of a picture is checked, and
+  two of one type that differ are `Malformed`; 192 parts for the walks and buffers at full
+  resolution; hevc-rs and yuvscale-rs are optimised in test builds.
 
 ## Plan
 

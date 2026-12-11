@@ -72,7 +72,10 @@ pub use ssimulacra2::{Image, Ssimulacra2};
 /// Resource limits of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Bytes of working memory the call may allocate.
+    /// Bytes of working memory the call may allocate; past it the call is
+    /// [`Error::LimitExceeded`], never a passed check. The reference path splits it in fixed
+    /// parts: a 4K 10-bit source needs 672 MiB with a short-side cap of 1080, and 1608 MiB
+    /// without one (`docs/reference.md`, Memory), and the process needs more than that.
     pub max_alloc: usize,
     /// The most threads a call may use, the calling thread included; 0 is read as 1. The
     /// reference path (`docs/reference.md`) gives it to hevc-rs and to yuvscale-rs, which run one
@@ -147,8 +150,8 @@ pub enum Error {
     /// SEI NAL unit (in a sample or in the `hvcC`) that is not whole `sei_message()`s followed by
     /// exactly the 0x80 trailing byte, an MDCV SEI message other than 24 bytes or a CLL one other
     /// than 4; for the reference path (`docs/reference.md`), a decoded picture hash payload other
-    /// than `1 + 3 * n` bytes, two hashes of one picture that differ, or a source sample that
-    /// hevc-rs finds invalid.
+    /// than `1 + 3 * n` bytes, two hashes of one picture and type that differ, a hash outside a
+    /// picture, or a source sample that hevc-rs finds invalid.
     Malformed,
     /// isobmff-rs cannot parse the file; the text is its error class (`truncated`, `malformed`,
     /// `no-moov`, ...).
