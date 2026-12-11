@@ -151,8 +151,8 @@ chroma depths, or another depth: `Unsupported(ChromaOrDepth)`; another cropped s
 
 | Bit | Fails when |
 |---|---|
-| 0 | the reader refuses a unit (other than at an inter frame) |
-| 1 | an inter frame |
+| 0 | the reader refuses a unit (an inter frame whose header is broken or has no valid reference too) |
+| 1 | an inter or switch frame; the walk stops there, as at bit 0 |
 | 2 | a hidden key frame |
 | 3 | a `show_existing_frame` of a key or intra-only frame |
 | 4 | a unit without exactly one shown frame |
@@ -327,7 +327,8 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
   `configOBUs`, an `av1C` level, a frame with `temporal_id` 1, a 10-bit source, a sample with
   another sequence header, film grain and superres in `configOBUs`; each `colour` bit; a 34-wide
   frame, superres, a render size, the entry size and the sequence header's largest size; a
-  truncated metadata OBU, an inter frame, a hidden key frame shown by `show_existing_frame`, two
+  truncated metadata OBU, an inter frame header cut short, an inter and a switch frame, a hidden key
+  frame shown by `show_existing_frame`, two
   frames in a unit, a temporal delimiter, a metadata OBU after the frame; the sync,
   `sample_depends_on` and `sample_is_depended_on` flags (bits 0 and 4 on the rule alone, since the
   writer refuses such flags); gaps of 1 tick, presentation times not increasing, a timescale of
@@ -386,7 +387,7 @@ Every check bit and the test that covers it (`src/av1.rs` unless named):
 | `config` | 6, 7 | `config_bits` (film grain, superres) |
 | `colour` | 0 to 3 | `colour_bits` |
 | `size` | 0 to 4 | `size_bits` |
-| `frames` | 0, 1 | `frames_bits` (truncated metadata OBU, inter frame) |
+| `frames` | 0, 1 | `frames_bits` (truncated metadata OBU, inter and switch frame) |
 | `frames` | 2, 3 | `frames_bits` (hidden key frame shown by `show_existing_frame`) |
 | `frames` | 4, 5, 7 | `frames_bits` (two frames, temporal delimiter, late metadata OBU) |
 | `frames` | 6 | `frames_bits` (a metadata OBU outside the operating point) |
