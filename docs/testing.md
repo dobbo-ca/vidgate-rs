@@ -163,7 +163,8 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
 - The twelve H.265 conformance streams of `tests/conformance.txt` (`VIDGATE_CONFORMANCE`, fetched
   with size and SHA-256 checked): every picture carries a decoded picture hash SEI, and the
   crate's hash of every uncropped picture matches it. They include 10-bit streams, unequal luma
-  and chroma depths, and pictures of 1920x1080 and 8440x1056.
+  and chroma depths, and pictures of 1920x1080 and 8440x1056. Each also decodes inside the
+  memory formula of `docs/reference.md` for its own SPS, and the log shows its `D` and `R`.
 - MD5 of 55, 56, 63, 64, 119 and 120 bytes against GNU coreutils `md5sum`, run by the same stage.
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
