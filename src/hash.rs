@@ -1,4 +1,4 @@
-//! The decoded picture hash of a source picture (H.265 D.2.20 and D.3.19), computed by this
+//! The decoded picture hash of a source picture (H.265 D.2.20 and D.3.20), computed by this
 //! crate over the uncropped decoded picture, for the `reference.source_hash` check
 //! (`docs/reference.md`). The picture data of a component is its samples in raster order, each
 //! as one byte, or as two bytes, low byte first, when the component's bit depth is above 8.
@@ -13,9 +13,9 @@ use crate::{Error, Feature};
 pub(crate) enum Kind {
     /// 0: MD5 (RFC 1321), 16 bytes per component.
     Md5,
-    /// 1: CRC-16 of D.3.19, 2 bytes per component.
+    /// 1: CRC-16 of D.3.20, 2 bytes per component.
     Crc,
-    /// 2: the checksum of D.3.19, 4 bytes per component.
+    /// 2: the checksum of D.3.20, 4 bytes per component.
     Checksum,
 }
 
@@ -163,7 +163,7 @@ fn rows<'a>(
     Ok(())
 }
 
-/// Feeds the picture data of the plane (D.3.19) to `sink`, in pieces.
+/// Feeds the picture data of the plane (D.3.20) to `sink`, in pieces.
 fn bytes(p: &Plane<'_>, cancel: &AtomicBool, mut sink: impl FnMut(&[u8])) -> Result<(), Error> {
     let wide = p.depth > 8;
     let mut buf = [0u8; 1024];
@@ -192,7 +192,7 @@ fn bytes(p: &Plane<'_>, cancel: &AtomicBool, mut sink: impl FnMut(&[u8])) -> Res
     })
 }
 
-/// The D.3.19 CRC starts its register at 0xFFFF and shifts in the picture data followed by two
+/// The D.3.20 CRC starts its register at 0xFFFF and shifts in the picture data followed by two
 /// zero bytes (an augmented CRC, MSB first, polynomial 0x1021). The same value comes from the
 /// direct table form with the register at 0x1D0F and no augmentation (CRC-16/AUG-CCITT, check
 /// value 0xE5CC); the test `crc_matches_spec` checks the two forms against each other.
@@ -224,7 +224,7 @@ fn crc_update(crc: u16, data: &[u8]) -> u16 {
     })
 }
 
-/// The D.3.19 checksum: each picture data byte XOR a mask of its sample's position, summed
+/// The D.3.20 checksum: each picture data byte XOR a mask of its sample's position, summed
 /// modulo 2^32.
 fn checksum(p: &Plane<'_>, cancel: &AtomicBool) -> Result<u32, Error> {
     let wide = p.depth > 8;
@@ -254,7 +254,7 @@ mod tests {
 
     static GO: AtomicBool = AtomicBool::new(false);
 
-    /// The CRC of D.3.19 exactly as the spec writes it, bit by bit.
+    /// The CRC of D.3.20 exactly as the spec writes it, bit by bit.
     fn spec_crc(data: &[u8]) -> u16 {
         let mut crc: u32 = 0xFFFF;
         let mut aug = data.to_vec();

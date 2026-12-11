@@ -80,8 +80,9 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
 
 - Every source picture whose access unit has a decoded picture hash SEI (payloadType 132, a
   suffix SEI) is checked, kept or dropped. The payload comes from the own SEI scan of that
-  sample, matched to the picture by its `tag`. The scan never drops a 132 message: one that
-  would pass the scan's fixed per-picture cap of 1 MiB is `Unsupported(Sei)`, not a silent
+  sample, matched to the picture by its `tag`. The scan never drops a 132 message of the
+  decoded layer (`nuh_layer_id` 0; a suffix SEI in the `hvcC` has no picture): one that would
+  pass the scan's fixed per-picture cap of 1 MiB is `Unsupported(Sei)`, not a silent
   skip (the `hashes` flag of `Scan::new`, set by the reference path only; `av1::check` still
   drops what hevc-rs drops). H.265 allows more than one 132 message on a picture, also of
   different types (D.3.1 limits only identical repeats): every type is checked, and all must
@@ -91,20 +92,20 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
   pictures is `Unsupported(Timing)`. The parsed hashes of the pictures between push and pull (at
   most the 17 of the decoder's reorder) are held with their tags.
 - The hash is computed by this crate (`src/md5.rs`, `src/hash.rs`) over the **uncropped**
-  decoded picture, as H.265 D.3.19 defines it, with samples above 8 bits as two bytes, low byte
+  decoded picture, as H.265 D.3.20 defines it, with samples above 8 bits as two bytes, low byte
   first, one value per colour component:
   - `hash_type` 0: MD5 (RFC 1321), 16 bytes per component;
   - `hash_type` 1: CRC-16, polynomial 0x1021, initial value 0xFFFF, over the sample bytes
-    followed by two zero bytes (the D.3.19 augmentation; check value of `"123456789"`
+    followed by two zero bytes (the D.3.20 augmentation; check value of `"123456789"`
     0xE5CC, CRC-16/AUG-CCITT), 2 bytes per component;
-  - `hash_type` 2: checksum with the D.3.19 position mask, 4 bytes per component.
+  - `hash_type` 2: checksum with the D.3.20 position mask, 4 bytes per component.
 - `hash_type` is read first: above 2 (reserved) is `Unsupported(Sei)`, since a hash the crate
   cannot check is not a hash that passed; an empty payload is `Malformed`. Then the payload must
   be exactly `1 + 3 * n` bytes (`n` = 16, 2 or 4): three components, since only 4:2:0 sources
   pass the allow-list. Any other length is `Malformed`.
 - hevc-rs's own `Options::check_hash` is not used: the check must be this crate's.
-- `summary = [pictures checked, decode index of the first mismatch or -1]`. A source with no
-  SEI 132 passes with `[0, -1]`; this is the record's "no source hash".
+- `summary = [pictures checked, decode index of the first mismatch in presentation order, or
+  -1]`. A source with no SEI 132 passes with `[0, -1]`; this is the record's "no source hash".
 - In CI the conformance streams are Annex B, which the own scan does not read, so their SEI
   messages come from hevc-rs (`Picture::sei`). The own scan is tested on the MP4 and MOV
   fixtures and by unit tests.
@@ -236,6 +237,10 @@ the worst-frame crops (sign-off item S2):
   caps and 1608 MiB at full resolution, 4096x2160 included (own buffers of 159 332 480 bytes
   there, a unit test). The limit of the process must be above that. Less memory is
   `LimitExceeded`, which is an `Err` and gives no record, never a check that passes.
+  The source decode part (256 MiB) holds about 10 pictures of 3840x2160 at 10 bits, or 9 of 4096x2160,
+  with the decoder's grids: the references, the current picture and the output copies that wait
+  for their turn. A legal Level 5.1 stream can need more (5 references and a reorder of 4 are
+  11 pictures); such a source is `LimitExceeded` too.
 - **The crate's own buffers**, charged to the walks-and-buffers part: the uncropped pulled source
   picture (it leaves hevc-rs's ledger on `pull`; reserved up front from the coded size of the
   `hvcC`), the sample buffer for `push` (grown to the largest sample so far and charged as it
@@ -281,7 +286,7 @@ Each step is one PR, with its tests, docs and CI in the same PR.
 |---|---|---|---|
 | 0 | vidgate-rs | This note | docs |
 | H | hevc-rs | `Options::uncropped` and `Info::conformance_window` (hevc-rs #66); default output byte-identical; a test with a cropped stream. The output copy is made at decode time, so the DPB is unchanged | S |
-| 1 | vidgate-rs | `src/md5.rs` (RFC 1321 A.5 vectors), `src/hash.rs` (D.3.19 MD5, CRC, checksum on planes; synthetic vectors for each `hash_type`, the CRC check value, payload-length and reserved-type cases) | about 400 lines |
+| 1 | vidgate-rs | `src/md5.rs` (RFC 1321 A.5 vectors), `src/hash.rs` (D.3.20 MD5, CRC, checksum on planes; synthetic vectors for each `hash_type`, the CRC check value, payload-length and reserved-type cases) | about 400 lines |
 | 2 | vidgate-rs | `src/reference.rs` source side: decode walk, timestamp cursor, own SEI 132, pairing, kept set, crop, scale; `Limits::max_threads`; the split; pin hevc-rs (step H) and add yuvscale-rs; CI: the hevc-rs conformance streams with SEI 132 (cropped ones included) through the own hash | about 700 lines; the code is `src/reference.rs` |
 | 3 | vidgate-rs | `src/colour.rs` (conversion, fdlibm ports, `NOTICE`), histogram, temporal, floor table; CI: libjxl `ssimulacra2` on the PPM pairs, the conversion against `zscale` | about 600 lines |
 | 4 | vidgate-rs | Copy decode, the four checks in `Record` and the JSON (`docs/record.md`), alloc and cancel tests, dav1d bit-exact in CI, the cost report | about 500 lines |

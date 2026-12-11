@@ -102,7 +102,7 @@ pub(crate) struct Frame<'a> {
 /// must be as many pictures as samples. Every picture with a decoded picture hash SEI is checked
 /// over the uncropped picture; each kept one is cropped to its conformance window and scaled
 /// (Lanczos-3, `scale::size` and `scale::siting`; the scaler always runs). `summary` is
-/// `[pictures checked, decode index of the first mismatch or -1]`.
+/// `[pictures checked, decode index of the first mismatch in presentation order, or -1]`.
 ///
 /// Memory: hevc-rs and yuvscale-rs get their parts as their own `max_alloc`. The movie, the
 /// `hvcC` and the SEI scan, `later`, the scaled reference, the uncropped pulled picture (from
@@ -218,7 +218,8 @@ pub(crate) fn source<R: Read + Seek>(
         let s = s.map_err(boxes::iso_err)?;
         boxes::check(cancel)?;
         count = i.saturating_add(1);
-        read_into(&mut sr, s.range, &mut sample, room)?;
+        let free = room.saturating_sub(scan.held());
+        read_into(&mut sr, s.range, &mut sample, free)?;
         let at = Extent {
             offset: 0,
             length: s.range.length,
@@ -621,7 +622,7 @@ fn plane(p: &::hevc::Plane, depth: u8) -> Result<hash::Plane<'_>, Error> {
 }
 
 /// Whether the uncropped picture `pic` matches every one of its decoded picture hashes `hashes`
-/// (H.265 D.3.19).
+/// (H.265 D.3.20).
 fn picture_hash(
     pic: &::hevc::Picture,
     hashes: &Hashes,
