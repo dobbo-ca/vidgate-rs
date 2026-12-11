@@ -12,9 +12,12 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
 
 - SSIMULACRA2 is ported operation for operation: f32 and f64 where libjxl uses them, and fused
   multiply-adds where libjxl's x86-64 build fuses them (`docs/ssimulacra2.md`).
-- CI compares it with the libjxl tool on 272 synthetic pairs, with a bound of 0.001 on the score
-  difference (`docs/testing.md`).
-- Alpha input and score histograms are not implemented yet.
+- CI compares it with the libjxl tool on 362 synthetic pairs, 8-bit and 16-bit, with a bound of
+  0.001 on the score difference (`docs/testing.md`).
+- Alpha input is not implemented yet.
+- `src/colour.rs` (the conversion of decoded frames to 16-bit sRGB-encoded RGB, checked against
+  ffmpeg `zscale` in CI) and `src/score.rs` (the score histogram, the temporal figure and the
+  floors) are step 3 of the reference path (`docs/reference.md`); step 4 wires them in.
 - `rate::plan` (rate class, target rate, expected kept set, `g_min`, `s_max`), `timing::end`,
   `scale::size` and `scale::siting` hold the copy's rate, timing and scale rules in exact
   integers, with the rate design's golden vectors as unit tests (`docs/rate.md`).
@@ -85,4 +88,5 @@ failed check in the record. The caller records the library revisions, lockfile h
 ## Licence
 
 MIT (`LICENSE`). `src/ssimulacra2.rs` is a port of libjxl code. libjxl is under the BSD-3-Clause
-licence, and its copyright notice and licence text are in `NOTICE`.
+licence, and its copyright notice and licence text are in `NOTICE`. `pow` and `exp` in
+`src/colour.rs` are ports of fdlibm (from FreeBSD msun); its notice is in `NOTICE` too.

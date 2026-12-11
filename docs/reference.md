@@ -4,7 +4,9 @@ The four reference checks of a `Record` (`reference.ssimulacra2`, `reference.tem
 `reference.source_hash`, `reference.decode`) compare the copy with a reference that this crate
 builds from the source bytes itself. Until they land they report `ran: false`, so no record
 passes (`docs/record.md`). This note is the design and the implementation plan. The source side
-(step 2 of the plan) is `src/reference.rs`; `check_av1` runs it from step 4 on.
+(step 2 of the plan) is `src/reference.rs`. Step 3 is done: the conversion to the SSIMULACRA2
+input is `src/colour.rs`, and the SSIMULACRA2 histogram, the temporal figure and the floor table
+are `src/score.rs`. `check_av1` runs them from step 4 on.
 
 ```text
 source samples, decode order        source timestamps        copy samples
@@ -88,7 +90,9 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
   different types (D.3.1 limits only identical repeats): every type is checked, and all must
   match. Two messages of one type with different values are `Malformed`, and so is a message in a
   sample with no open picture (before the first slice, or after an end of sequence). In a prefix
-  SEI the type 132 is reserved (D.2.1), so it is no hash and is left out. A sample with two
+  SEI the type 132 is reserved (D.2.1), so it is no hash and is not given to the reference path;
+  its bytes still count toward the 1 MiB cap of its picture, as hevc-rs counts every message it
+  keeps with metadata on, so the cap is the same with and without `hashes`. A sample with two
   pictures is `Unsupported(Timing)`. The parsed hashes of the pictures between push and pull (at
   most the 17 of the decoder's reorder) are held with their tags.
 - The hash is computed by this crate (`src/md5.rs`, `src/hash.rs`) over the **uncropped**
@@ -158,7 +162,13 @@ RGB, written as 16-bit PPM, so the oracle checks the metric; a separate CI check
 conversion against ffmpeg `zscale` (point chroma resampling, `npl=1000` for HLG and PQ, the source
 matrix, range and transfer, with code 2 passed to zscale as 709 explicitly; PSNR per channel at
 least 50 dB). The HLG oracle fixtures use primaries 9, because zimg takes the HLG luminance from
-the signalled primaries while this crate fixes the BT.2020 coefficients.
+the signalled primaries while this crate fixes the BT.2020 coefficients. zimg 3.0.4 also needs
+the centre chroma siting (its point filter then replicates), approximate gamma off (ffmpeg's
+default `agamma=1` puts every curve in a table and gives HLG a gamma of 1.2 per channel), output
+primaries equal to the input ones (no gamut step), and two steps with 16-bit R'G'B' between them,
+because zimg clips only when it writes integers and the HLG OOTF mixes the channels
+(`tests/oracle/colour.sh`, `docs/testing.md`). The 16-bit oracle pairs are made by that zscale
+graph.
 
 1. Chroma to 4:4:4 by replication: each chroma sample covers its 2x2 luma block (the same for
    both frames, so the siting does not matter here).
@@ -206,8 +216,8 @@ the table with the extension's fixtures.
 
 ## Floors
 
-One table in `src/reference.rs`. Every value is a **proposal** until the floors are fixed after
-the worst-frame crops (sign-off item S2):
+One table, `FLOORS` in `src/score.rs`. Every value is a **proposal** until the floors are fixed
+after the worst-frame crops (sign-off item S2):
 
 | Floor | Value | Unit |
 |---|---|---|
@@ -239,7 +249,7 @@ the worst-frame crops (sign-off item S2):
   | Copy decode, intra | 160 | 7538x386, 10 bit, 8 pictures kept, 4 threads | 138 271 388 | 512 | 7680x1154, the same | 353 928 864 |
   | Copy decode, inter (forecast) | 160 | 386x7544, 10 bit, 8 references, 4 threads | 150 236 779 | 512 | 1170x7576, the same | 390 148 189 |
   | SSIMULACRA2 `*` | 200 | copy 2696x1080 | 209 705 664 | 640 | 8192x1088 | 641 925 120 |
-  | Walks and buffers `*` | 96 | 8 912 896 coded samples to 2696x1080, 10 bit | 92 562 976 | 192 | 8192x1088, 10 bit | 182 581 216 |
+  | Walks and buffers `*` | 96 | 8 912 896 coded samples to 2696x1080, 10 bit | 93 087 272 | 192 | 8192x1088, 10 bit | 183 105 512 |
 
   - *Source decode*: the derivation is below. Level 5.2, High tier, allows an access unit of
     33 000 000 bytes; that one can need 370 727 826 bytes and is then `LimitExceeded`.
@@ -257,7 +267,7 @@ the worst-frame crops (sign-off item S2):
     bytes). A wider copy, for example 3840x1080, is `LimitExceeded`. At 2696x1080 only 9 536 bytes
     are left, so the bytes the record already holds can refuse that copy at exactly 840 MiB.
   - *Walks and buffers*: the buffers listed below and a source sample of the whole CPB,
-    22 000 000 bytes. The worst case leaves 8 100 320 bytes at the default caps and 18 745 376 at
+    22 000 000 bytes. The worst case leaves 7 576 024 bytes at the default caps and 18 221 080 at
     full resolution for the SEI scan and the sample tables of both files.
   - The temporal check has no buffer of its own: it reads the luma of the scaled reference and of
     the copy's frame.
@@ -309,12 +319,13 @@ the worst-frame crops (sign-off item S2):
   picture (it leaves hevc-rs's ledger on `pull`; reserved up front from the coded size of the
   `hvcC`), the sample buffer for `push` (grown to the largest sample so far and charged as it
   grows, as `av1::check` reads samples), the scaled reference, two RGB16 frames of `6 * W * H`
-  bytes each, the histogram of 80 000 bytes, the SEI scan with the held 132 payloads, the cursor
-  ring, and the two sample walks (decode and timestamps), 32 KiB each (isobmff-rs's seven windows
-  of 4 KiB). The SSIMULACRA2 scorer is charged to its own part. At most one decoded source picture
-  is held, and it is freed before the scaled frame goes on. Only the sample tables of a fragmented
-  file grow with the video length. What is left after the buffers allocated up front is for the
-  sample buffer and the SEI scan.
+  bytes each, the histogram of 80 000 bytes, the interpolation tables of the conversion (65 537
+  `f32` nodes each: one table, 262 148 bytes, or two for HLG, 524 296; `Converter::bytes`), the
+  SEI scan with the held 132 payloads, the cursor ring, and the two sample walks (decode and
+  timestamps), 32 KiB each (isobmff-rs's seven windows of 4 KiB). The SSIMULACRA2 scorer is
+  charged to its own part. At most one decoded source picture is held, and it is freed before the
+  scaled frame goes on. Only the sample tables of a fragmented file grow with the video length.
+  What is left after the buffers allocated up front is for the sample buffer and the SEI scan.
 - **The copy side** (step 4) adds a third sample walk and no large buffer: the decoded copy frame,
   which av1-rs stops charging when it returns it, takes the room of the freed source picture (a
   copy is never larger than its coded source), and the copy's samples go through the sample buffer
@@ -356,7 +367,7 @@ Each step is one PR, with its tests, docs and CI in the same PR.
 | H | hevc-rs | `Options::uncropped` and `Info::conformance_window` (hevc-rs #66); default output byte-identical; a test with a cropped stream. The output copy is made at decode time, so the DPB is unchanged | S |
 | 1 | vidgate-rs | `src/md5.rs` (RFC 1321 A.5 vectors), `src/hash.rs` (D.3.20 MD5, CRC, checksum on planes; synthetic vectors for each `hash_type`, the CRC check value, payload-length and reserved-type cases) | about 400 lines |
 | 2 | vidgate-rs | `src/reference.rs` source side: decode walk, timestamp cursor, own SEI 132, pairing, kept set, crop, scale; `Limits::max_threads`; the split; pin hevc-rs (step H) and add yuvscale-rs; CI: the hevc-rs conformance streams with SEI 132 (cropped ones included) through the own hash | about 700 lines; the code is `src/reference.rs` |
-| 3 | vidgate-rs | `src/colour.rs` (conversion, fdlibm ports, `NOTICE`), histogram, temporal, floor table; CI: libjxl `ssimulacra2` on the PPM pairs, the conversion against `zscale` | about 600 lines |
+| 3 | vidgate-rs | `src/colour.rs` (conversion, fdlibm ports, `NOTICE`), histogram, temporal, floor table; CI: libjxl `ssimulacra2` on the PPM pairs, the conversion against `zscale` | about 600 lines; done: `src/colour.rs`, `src/score.rs` |
 | 4 | vidgate-rs | Copy decode, the four checks in `Record` and the JSON (`docs/record.md`), alloc and cancel tests, dav1d bit-exact in CI, the cost report | about 500 lines |
 
 Tests that must exist when the path is wired in:

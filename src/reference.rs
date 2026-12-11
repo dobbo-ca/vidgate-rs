@@ -666,6 +666,7 @@ fn scale_err(e: yuvscale::Error) -> Error {
 mod tests {
     use super::*;
     use crate::boxes::build::{be, entry, fbx, frag, head, moov, mvex, trak};
+    use crate::colour::Converter;
     use crate::md5::Md5;
     use crate::ssimulacra2::alloc_bytes;
 
@@ -799,22 +800,26 @@ mod tests {
     /// samples of Level 5.1 (cropped, so the coded shape does not matter).
     #[test]
     fn level_5_1_fits_the_budget_table() {
+        // The converter's tables are the largest for HLG, which has two.
+        let hlg = Converter::new(9, 18, false, 10, &Limits::new(usize::MAX)).unwrap();
+        assert_eq!(hlg.bytes(), 524_296);
         for (full, coded, size, total, need, least) in [
-            (false, (3840, 2160), (1920, 1080), 840, 56_067_200, 42),
-            (false, (4096, 2160), (2048, 1080), 840, 59_799_680, 38),
-            (false, (3840, 1600), (2592, 1080), 840, 60_502_400, 38),
-            (false, (1600, 3840), (1080, 2592), 840, 60_502_400, 38),
-            (false, (4096, 2176), (2696, 1080), 840, 70_493_888, 28),
-            (true, (3840, 2160), (3840, 2160), 1704, 149_379_200, 49),
-            (true, (4096, 2160), (4096, 2160), 1704, 159_332_480, 39),
-            (true, (8192, 1088), (8192, 1088), 1704, 160_512_128, 38),
+            (false, (3840, 2160), (1920, 1080), 840, 56_591_496, 41),
+            (false, (4096, 2160), (2048, 1080), 840, 60_323_976, 38),
+            (false, (3840, 1600), (2592, 1080), 840, 61_026_696, 37),
+            (false, (1600, 3840), (1080, 2592), 840, 61_026_696, 37),
+            (false, (4096, 2176), (2696, 1080), 840, 71_018_184, 28),
+            (true, (3840, 2160), (3840, 2160), 1704, 149_903_496, 48),
+            (true, (4096, 2160), (4096, 2160), 1704, 159_856_776, 39),
+            (true, (8192, 1088), (8192, 1088), 1704, 161_036_424, 38),
         ] {
             let split = Split::new(total << 20, full).unwrap();
             let walks = if full { 192 } else { 96 };
             assert_eq!(split.walks, walks << 20);
             let mut budget = split.walks;
-            // Two RGB16 frames of `6 * W * H` bytes and the 80 000-byte histogram.
-            let later = 12 * size.0 * size.1 + 80_000;
+            // Two RGB16 frames of `6 * W * H` bytes, the 80 000-byte histogram and the
+            // converter's tables.
+            let later = 12 * size.0 * size.1 + 80_000 + hlg.bytes();
             let scaled = Scaled::bytes(size, 10).unwrap();
             let pulled = Scaled::bytes(coded, 10).unwrap();
             assert_eq!(later + scaled + pulled, need, "{coded:?}");
@@ -1122,6 +1127,8 @@ mod tests {
     const F: &str = "VIDGATE_FIXTURES";
     #[cfg(feature = "fixtures")]
     const H: &str = "VIDGATE_HASH";
+    #[cfg(feature = "fixtures")]
+    const C: &str = "VIDGATE_COPIES";
 
     #[cfg(feature = "fixtures")]
     fn open(var: &str, name: &str) -> std::io::BufReader<std::fs::File> {
@@ -1237,6 +1244,151 @@ mod tests {
         let got = source(open(F, "m4a.mov"), target, &params, &limits, 0, &GO, sink);
         assert_eq!(got, Err(Error::LimitExceeded));
         assert_eq!(frames, 0);
+    }
+
+    /// The luma plane `y` of a frame of `size` luma samples, rows packed, at `depth` bits.
+    #[cfg(feature = "fixtures")]
+    fn luma<S>(y: &[S], (w, h): (usize, usize), depth: u8) -> crate::score::Luma<'_, S> {
+        crate::score::Luma {
+            plane: y,
+            stride: w,
+            w,
+            h,
+            depth: u32::from(depth),
+        }
+    }
+
+    /// The rehearsal of step 4 of `docs/reference.md` on the real copies of `m4a_full` and
+    /// `m4_full`: `source` gives each kept frame to a sink that decodes the copy's next sample
+    /// with av1-rs (film grain and metadata off), converts both frames, scores them with
+    /// SSIMULACRA2 and feeds both accumulators. The log shows the figures, the floors, whether
+    /// each check would pass, and the wall time per frame of the conversion and of the score.
+    /// For information only: it fails only when a step returns an error.
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_copy_scores() {
+        use std::time::{Duration, Instant};
+
+        use crate::score::{FLOORS, HIST_BYTES, Scores, Temporal};
+        use crate::{Image, Ssimulacra2};
+
+        if cfg!(debug_assertions) {
+            println!("dev profile: the crate's own code is not optimised");
+        }
+        let params = Params {
+            short_side_cap: Some(360),
+            ..Params::default()
+        };
+        let limits = Limits::new(840 << 20);
+        let split = Split::new(limits.max_alloc, false).unwrap();
+        for (name, copy) in [
+            ("m4a_full.mp4", "m4a_full.av1.mp4"),
+            ("m4_full.mp4", "m4_full.av1.mp4"),
+        ] {
+            let l = Limits::new(64 << 20);
+            let timed = crate::timing::check(open(F, name), open(C, copy), false, &l, &GO);
+            let target = timed.unwrap().rate.target;
+            // The source's colour codes and depth, and the copy's size.
+            let mut r = open(F, name);
+            let mut budget = 64 << 20;
+            let m = movie(&mut r, &mut budget, &GO).unwrap();
+            let cap = params.short_side_cap;
+            let (src, _, _) = source_checks(&mut r, &m, cap, budget, true, &GO).unwrap();
+            let vui = &src.vui;
+            let full = vui.video_full_range;
+            let (matrix, transfer) = (vui.matrix_coeffs, vui.transfer_characteristics);
+            let conv = Converter::new(matrix, transfer, full, src.depth, &limits).unwrap();
+            let (w, h) = (src.size.0 as usize, src.size.1 as usize);
+            let later = 12 * w * h + HIST_BYTES + conv.bytes();
+            let mut scorer = Ssimulacra2::new(w, h, &Limits::new(split.score)).unwrap();
+            let (mut a, mut b) = (vec![0u16; 3 * w * h], vec![0u16; 3 * w * h]);
+            let mut scores = Scores::new().unwrap();
+            let mut temporal = Temporal::new();
+            // The copy's samples, and its decoder with the copy decode part.
+            let dir = std::env::var_os(C).expect(C);
+            let data = std::fs::read(std::path::Path::new(&dir).join(copy)).unwrap();
+            let mut budget = 64 << 20;
+            let copy_movie = movie(&mut io::Cursor::new(&data), &mut budget, &GO).unwrap();
+            let video = copy_movie.tracks.iter().find(|t| is_video(t)).unwrap();
+            let iso = boxes::iso_limits(budget);
+            let walk = video.samples(io::Cursor::new(&data), &iso, &GO);
+            let mut units = walk.map(|s| s.unwrap().range);
+            let opts = ::av1::Options {
+                film_grain: false,
+                keep_metadata: false,
+                ..::av1::Options::default()
+            };
+            let al = ::av1::Limits {
+                max_alloc: split.copy,
+                max_threads: 1,
+                ..::av1::Limits::default()
+            };
+            let mut dec = ::av1::Decoder::new(opts, al);
+            let mut frames = 0u32;
+            let (mut converting, mut scoring) = (Duration::ZERO, Duration::ZERO);
+            let sink = |f: Frame<'_>| -> Result<(), Error> {
+                let e = units.next().expect("a copy sample for each kept frame");
+                let unit = &data[e.offset as usize..][..e.length as usize];
+                let out = dec
+                    .decode_temporal_unit(unit, ::av1::Format::Section5, &GO)
+                    .expect("copy decode");
+                let [decoded] = out.as_slice() else {
+                    panic!("{copy}: {} frames from one sample", out.len());
+                };
+                let [y, u, v] = decoded.planes.as_slice() else {
+                    panic!("{copy}: {} planes", decoded.planes.len());
+                };
+                let planes = [y, u, v].map(|p| match &p.data {
+                    ::av1::PlaneData::U8(d) => Samples::U8(d),
+                    ::av1::PlaneData::U16(d) => Samples::U16(d),
+                });
+                let copied = Frame {
+                    index: f.index,
+                    planes,
+                    width: decoded.width as usize,
+                    height: decoded.height as usize,
+                    depth: decoded.bit_depth,
+                };
+                let start = Instant::now();
+                conv.convert(&f, &mut a, &GO)?;
+                conv.convert(&copied, &mut b, &GO)?;
+                let converted = Instant::now();
+                let score = scorer.score(Image::Rgb16(&a), Image::Rgb16(&b), &GO)?;
+                converting += converted - start;
+                scoring += converted.elapsed();
+                scores.push(score)?;
+                let (fs, cs) = ((f.width, f.height), (copied.width, copied.height));
+                match (f.planes[0], copied.planes[0]) {
+                    (Samples::U8(p), Samples::U8(q)) => {
+                        temporal.push(&luma(p, fs, f.depth), &luma(q, cs, copied.depth), &GO)?
+                    }
+                    (Samples::U16(p), Samples::U16(q)) => {
+                        temporal.push(&luma(p, fs, f.depth), &luma(q, cs, copied.depth), &GO)?
+                    }
+                    _ => return Err(CHROMA),
+                }
+                frames += 1;
+                dec.recycle(out);
+                Ok(())
+            };
+            let hash = source(open(F, name), target, &params, &limits, later, &GO, sink).unwrap();
+            let s = scores.finish();
+            let t = temporal.finish();
+            let ([min, at], (p1, mean)) = (s.check.summary, (s.p1, s.mean));
+            let [step, step_at] = t.summary;
+            let (fmin, fp1, ft) = (FLOORS.min, FLOORS.p1, FLOORS.temporal);
+            let n = f64::from(frames.max(1));
+            let cm = converting.as_secs_f64() * 1000.0 / n;
+            let sm = scoring.as_secs_f64() * 1000.0 / n;
+            println!("{copy}: {frames} frames, hash {:?}", hash.summary);
+            println!("  SSIMULACRA2, hundredths: floors min {fmin}, p1 {fp1}");
+            println!("  min {min} (frame {at}), p1 {p1}, mean {mean}");
+            println!("  pass: {}", s.check.pass);
+            println!("  temporal max {step} (frame {step_at}), floor {ft}");
+            println!("  pass: {}", t.pass);
+            println!("  ms per frame: two conversions {cm:.1}, score {sm:.1}");
+            println!("  copy samples left: {}", units.count());
+        }
     }
 
     #[cfg(feature = "fixtures")]

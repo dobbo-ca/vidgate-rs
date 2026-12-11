@@ -42,6 +42,10 @@ pub(crate) const HELD: usize = 17;
 /// `payloadType` of the decoded picture hash (H.265 D.2.20).
 pub(crate) const HASH: u32 = 132;
 
+/// The type a payloadType 132 of a prefix SEI is held under with `hashes`: it takes its bytes of
+/// [`MAX_METADATA`] as in hevc-rs but is not given to the caller.
+const PREFIX_HASH: u32 = u32::MAX;
+
 /// One SEI message: `payloadType` and its `sei_payload` bytes, emulation prevention removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Message {
@@ -512,11 +516,14 @@ impl Scan {
     }
 
     /// The messages of the prefix SEI NAL unit `nal`, to wait for the next picture. With
-    /// `hashes`, a payloadType 132 there is left out: H.265 D.2.1 reserves it in a prefix SEI.
+    /// `hashes`, a payloadType 132 there is no hash (H.265 D.2.1 reserves it in a prefix SEI) and
+    /// is not given to the caller, but it still takes its bytes of [`MAX_METADATA`], as in hevc-rs.
     fn prefix(&mut self, nal: &[u8], cap: usize) -> Result<(), Error> {
         sei(nal, &mut self.pending, cap, false)?;
         if self.hashes {
-            self.pending.retain(|m| m.ty != HASH);
+            for m in self.pending.iter_mut().filter(|m| m.ty == HASH) {
+                m.ty = PREFIX_HASH;
+            }
         }
         Ok(())
     }
@@ -648,7 +655,11 @@ impl Scan {
                 _ => {}
             }
         }
-        Ok(pic.unwrap_or_default())
+        let mut pic = pic.unwrap_or_default();
+        if self.hashes {
+            pic.retain(|m| m.ty != PREFIX_HASH);
+        }
+        Ok(pic)
     }
 }
 
@@ -1167,10 +1178,10 @@ pub(crate) mod tests {
         assert_eq!(sei(&hash, &mut out, 8 << 20, true), Err(SEI));
     }
 
-    /// The messages of one sample of `nals` (1-byte lengths), PPS 0 and SPS 0 known.
+    /// The messages of one sample of `nals` (4-byte lengths), PPS 0 and SPS 0 known.
     fn scan(hashes: bool, nals: &[&[u8]]) -> Result<Vec<Message>, Error> {
         let mut s = Scan {
-            len: 1,
+            len: 4,
             first: First {
                 depth: 8,
                 size: (64, 64),
@@ -1186,7 +1197,7 @@ pub(crate) mod tests {
         s.pps[0] = Some(0);
         let mut data = Vec::new();
         for n in nals {
-            data.push(n.len() as u8);
+            data.extend((n.len() as u32).to_be_bytes());
             data.extend_from_slice(n);
         }
         let at = Extent {
@@ -1194,7 +1205,7 @@ pub(crate) mod tests {
             length: data.len() as u64,
         };
         let go = AtomicBool::new(false);
-        s.sample(&mut std::io::Cursor::new(data), at, 0, 1 << 20, &go)
+        s.sample(&mut std::io::Cursor::new(data), at, 0, 8 << 20, &go)
     }
 
     #[test]
@@ -1219,6 +1230,21 @@ pub(crate) mod tests {
         assert_eq!(scan(false, &[idr, eos, suffix]), Ok(Vec::new()));
         let both = Ok(vec![msg(HASH, &[7]), msg(HASH, &[7])]);
         assert_eq!(scan(false, &[idr, suffix, idr, suffix]), both);
+    }
+
+    #[test]
+    fn a_prefix_hash_takes_its_bytes() {
+        // A type 132 in a prefix SEI is no hash and is not given, but hevc-rs keeps it: with its
+        // bytes the picture holds MAX_METADATA, so the one-byte suffix hash is dropped by hevc-rs
+        // and refused here.
+        let idr: &[u8] = &[0x26, 0x01, 0xA0, 0x80];
+        let suffix: &[u8] = &[0x50, 0x01, 132, 1, 7, 0x80];
+        let len = MAX_METADATA - meta(&[]);
+        let mut size = vec![0xFF; len / 255];
+        size.push((len % 255) as u8);
+        let prefix = [vec![0x4E, 0x01, 132], size, vec![1; len], vec![0x80]].concat();
+        assert_eq!(scan(true, &[&prefix, idr, suffix]), Err(SEI));
+        assert_eq!(scan(true, &[&prefix, idr]), Ok(Vec::new()));
     }
 
     #[test]

@@ -138,6 +138,13 @@ RUN mkdir /hash && cd /hash \
     && $ff -f lavfi -i testsrc2=size=204x116:rate=60 -frames:v 12 -pix_fmt yuv420p10le \
          -c:v libx265 -preset fast $col -x265-params "$x:hash=3:bframes=3" $mux crop_sum.mov
 
+# The colour conversion fixtures (docs/testing.md, Colour conversion): raw 4:2:0 frames of 8 and
+# 10 bits, and ffmpeg zscale's conversion of each to 16-bit sRGB-encoded RGB for every case of
+# tests/oracle/colour.sh, whose comment says why its graph is the crate's conversion.
+FROM fixture-tools AS colour-fixtures
+COPY tests/oracle/colour.sh /work/colour.sh
+RUN sh /work/colour.sh /colour
+
 # H.265 conformance streams with a decoded picture hash SEI on every picture (tests/conformance.txt:
 # set, name, size and SHA-256, from hevc-rs's tests/parity/corpus.toml), unpacked to one directory
 # per stream. The server may refuse curl's default user agent and answers a burst of requests with
@@ -169,15 +176,18 @@ RUN ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) C
     && find /conformance -type f | sort
 
 # The sample census and the sample-entry walk over every fixture and every copy, the timing
-# checks of every copy against its source (tests/census.rs, tests/entry.rs, tests/copies.rs), and
+# checks of every copy against its source (tests/census.rs, tests/entry.rs, tests/copies.rs),
 # the source side of the reference path and MD5 over the fixtures, the hash fixtures and the
-# conformance streams (the `fixture_` unit tests of src/reference.rs and src/md5.rs).
+# conformance streams, the colour conversion against zscale, and the scores of two real copies
+# (the `fixture_` unit tests of src/reference.rs, src/md5.rs and src/colour.rs).
 FROM src AS fixture-tests
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies
 COPY --from=hash-fixtures /hash /hash
 COPY --from=conformance /conformance /conformance
-ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies VIDGATE_HASH=/hash VIDGATE_CONFORMANCE=/conformance
+COPY --from=colour-fixtures /colour /colour
+ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies VIDGATE_HASH=/hash VIDGATE_CONFORMANCE=/conformance \
+    VIDGATE_COLOUR=/colour
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + \
     && cargo test --locked --features fixtures --test census --test entry --test copies \

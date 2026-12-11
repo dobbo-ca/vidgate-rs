@@ -13,7 +13,9 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
   tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
-  and Copies, below), and the source side of the reference path (Reference source side, below).
+  and Copies, below), the source side of the reference path and a rehearsal of its scores
+  (Reference source side, below), and the colour conversion against ffmpeg `zscale` (Colour
+  conversion, below).
 
 The dependencies, isobmff-rs, av1-rs, hevc-rs and yuvscale-rs (which brings rayon), are fetched by `cargo fetch --locked` in their
 own image layer; every cargo step of the crate after it runs offline. The crate root denies
@@ -54,13 +56,25 @@ checks and the track and box checks have them in `src/timing.rs`, `src/tracks.rs
 `src/dolby.rs`, each with a copy written by isobmff-rs's `MovieWriter`, listed in
 `docs/timing.md` and `docs/tracks.md`. The AV1 bitstream checks have them in `src/av1.rs`, with
 copies of av1-rs encodes and hand-written AV1 headers, the AV1 Annex A vectors, and the SEI
-and metadata vectors (with `src/sei.rs`: MDCV, CLL, the type table, dropped frames and
-presentation order), listed with every check bit in `docs/av1.md`. The record has them in
+and metadata vectors (with `src/sei.rs`: MDCV, CLL, the type table, dropped frames,
+presentation order, and a prefix SEI 132 that counts toward the cap but is not a hash), listed
+with every check bit in `docs/av1.md`. The record has them in
 `src/record.rs` (`copy_readable`, the `ftyp` rule, the codecs strings, the pass rule and the
 JSON form), listed in `docs/record.md`. The reference path's source side has them in
 `src/reference.rs` (the split, ranks and pairing, crop offsets, the crop and scale and the
-uncropped hash of a synthetic picture, the buffers charged before the first push), `src/hash.rs`
-and `src/md5.rs`.
+uncropped hash of a synthetic picture, the buffers charged before the first push, and the
+budget table of level 5.1 with the conversion's tables), `src/hash.rs` and `src/md5.rs`.
+
+The conversion to the SSIMULACRA2 input has them in `src/colour.rs`: `pow` and `exp` known
+answers (evaluated with `bc`) and agreement with the platform library, the refused codes, every
+matrix and range, every transfer, exact black and white, the clamp of values outside the nominal
+range, odd sizes (each 2x2 block takes its chroma sample), wrong sizes, depth and cancel, the
+size and limit of the interpolation tables, and the tables against the direct formula. The
+scores have them in `src/score.rs`: the floors and histogram size, no frame does not pass, a
+non-finite score is an error and changes nothing, the min and p1 floor boundaries, p1 over
+`ceil(n / 100)` frames, the bin edges and clamps, the exact mean, the first frame of a tie, and
+the temporal figure (scaled to the depth, read by stride, refused on mismatch, its steps, floor
+and a quality step above `T`).
 
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
@@ -166,6 +180,44 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
   and chroma depths, and pictures of 1920x1080 and 8440x1056. Each also decodes inside the
   memory formula of `docs/reference.md` for its own SPS, and the log shows its `D` and `R`.
 - MD5 of 55, 56, 63, 64, 119 and 120 bytes against GNU coreutils `md5sum`, run by the same stage.
+- `fixture_copy_scores`, a rehearsal of step 4 over `m4a_full` and `m4_full` and their AV1
+  copies: the source side at the copy's size, the av1-rs decode of the copy (film grain and
+  metadata off, one thread), the conversion of both frames, SSIMULACRA2 and both accumulators
+  (`src/score.rs`). It prints the frame count, the floors, the minimum with its frame, p1, the
+  mean, the temporal maximum with its frame, pass or fail of each, and the wall time per frame
+  of the two conversions and of the score. It fails only when a step returns an error, not on a
+  floor. av1-rs is built with `opt-level = 3` in dev and test builds, like hevc-rs and
+  yuvscale-rs; the crate's own code is not, so the printed times are those of unoptimised
+  conversion and SSIMULACRA2 code, and the test says so.
+
+## Colour conversion (`src/colour.rs`, `tests/oracle/colour.sh`, job `fixtures`)
+
+The `colour-fixtures` stage (from `fixture-tools`, the Debian 12.0 snapshot with ffmpeg 5.1.3 and
+libzimg 3.0.4) runs `tests/oracle/colour.sh`. It writes one 192x108 frame of each source, in
+yuv420p and yuv420p10le: `smptehdbars` and `testsrc2` (saturated colours), a luma ramp from 0 to
+the largest code with neutral chroma (black to white, and beyond both in narrow range), and noise
+on every plane (R'G'B' far outside [0, 1]). Each case converts all four with zscale to 16-bit
+sRGB-encoded RGB:
+
+```
+zscale=f=point:cin=center:min=M:tin=T:rin=R:pin=2020:t=T:p=2020,format=gbrp16le,
+zscale=agamma=0:npl=1000:tin=T:pin=2020:t=iec61966-2-1:p=2020
+```
+
+Why each part is there, from the zimg 3.0.4 and ffmpeg 5.1 sources (the script's header has the
+detail): the centre siting makes zimg's point filter the crate's 2x2 replication; zimg's 709
+curve is the BT.1886 EOTF; `agamma=0` turns off the tables and the per-channel HLG gamma of
+ffmpeg's default, so HLG takes the OOTF with the luminance of primaries 9; equal input and output
+primaries add no gamut step; and zimg clips only when it writes integers, so the first step's
+16-bit R'G'B' is the clip to [0, 1] that the HLG OOTF needs before it mixes the channels.
+
+The cases, matrix, transfer, range and depth, cover every matrix (1, 2, 5, 6, 9), every transfer
+(1, 2, 6, 13, 14, 15, 16, 18), both ranges and both depths without their product: 13 cases, 52
+frames. Code 2 is passed as 709 for both matrix and transfer.
+
+`fixture_colour_against_zscale` (`VIDGATE_COLOUR`) converts each frame with the crate and
+requires at least **50 dB** PSNR per channel against zscale, with a peak of 65535. It prints the
+PSNR of R, G and B and the largest difference in codes of every case.
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 
@@ -177,7 +229,8 @@ snapshot (`ffmpeg` 7:5.1.3-1). It holds three things:
 - `examples/score.rs` in release, which reads two P6 PPM files and prints `%.8f` like the tool;
 - the script.
 
-The script makes every image with ffmpeg and downloads nothing.
+The script makes every image with ffmpeg and downloads nothing. The 16-bit pairs below come from
+the zscale graph of Colour conversion.
 
 **References.** One frame of each lavfi source, written as 8-bit P6 PPM:
 
@@ -195,7 +248,13 @@ The script makes every image with ffmpeg and downloads nothing.
 - a yuv420p round trip;
 - a 1-pixel shift right (black first column).
 
-That gives 272 pairs. Both scorers read the same files.
+**16-bit pairs.** One frame of `testsrc2`, `gradients` and noise at 32x18 and 640x360 in 10-bit
+narrow-range Y'CbCr, read as HLG (matrix 9, transfer 18), PQ (9, 16) and SDR (1, 1). The
+distortions are made in Y'CbCr (identical, Gaussian blur sigma 1.5, bicubic half and back, an
+8-bit round trip, a 2-pixel shift right), and the reference and each distortion go through the
+zscale graph to 16-bit P6 PPM (maxval 65535). That is 90 pairs.
+
+That gives 362 pairs. Both scorers read the same files, with the same tolerance.
 
 **Output.** The script prints a table (pair, libjxl, vidgate, |difference|), then the summary
 line:

@@ -15,7 +15,7 @@ yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b9
 
 [features]
 # The fixture tests (tests/census.rs, tests/entry.rs, tests/copies.rs and the `fixture_` unit tests)
-# need the files that the fixtures, copies, hash-fixtures and conformance stages of
+# need the files that the fixtures, copies, hash-fixtures, colour-fixtures and conformance stages of
 # .github/ci/Dockerfile make, so a plain `cargo test` skips them.
 fixtures = []
 
@@ -31,10 +31,14 @@ required-features = ["fixtures"]
 name = "copies"
 required-features = ["fixtures"]
 
-# The `fixture_` tests decode and scale whole HEVC streams: the decoder and the scaler are
-# optimised in dev and test builds too, so those tests run in time.
+# The `fixture_` tests decode and scale whole HEVC streams and decode AV1 copies: the decoders
+# and the scaler are optimised in dev and test builds too, so those tests run in time. The
+# crate's own code is not: the conversion and SSIMULACRA2 times they print are unoptimised.
 [profile.dev.package.hevc]
 opt-level = 3
 
 [profile.dev.package.yuvscale]
+opt-level = 3
+
+[profile.dev.package.av1]
 opt-level = 3
