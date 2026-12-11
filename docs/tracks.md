@@ -70,8 +70,8 @@ record's JSON as it is.
    scanned.
 7. Any edit list other than `[]`, `[edit]` or `[empty, edit]`: `Unsupported(EditList)`. An
    empty edit on a track that is not video in a movie whose `mvhd` timescale is 0:
-   `Unsupported(Timing)`, as `timing::check` reports it (its lead in the track timescale cannot
-   be worked out).
+   `Unsupported(Timing)`, as `timing::check` reports it (the copy keeps the empty edit, which has
+   no duration in a movie of timescale 0).
 8. An `mvhd`, `tkhd` or `mdhd` not of version 0 or 1 or too short for its fields, or an `stbl`
    `sbgp` whose runs do not fit it: `Malformed`, from the crate's own reader.
 9. In one walk of the top-level boxes, in file order: a `trak/mdia/minf/hdlr` whose component
@@ -95,19 +95,19 @@ cannot be read.
 | 4 | the copy video track has a sample table of the list in source check 5, an `sgpd` or an `sbgp` |
 
 **`samples`**: every source track that is not video, against the copy track of its id, walked
-side by side. `lead` is the source empty edit in the track timescale, rounded half up.
+side by side. The copy keeps a source empty edit and does not shift the media by it.
 
 | Bit | Fails when |
 |---|---|
 | 0 | the sample counts differ |
 | 1 | a sample's bytes differ |
 | 2 | a duration or composition offset differs |
-| 3 | a copy decode time is not the source's plus `lead` |
+| 3 | a copy decode time is not the source's |
 | 4 | the copy flags are not the source's fragment flags, or for a `moov` sample 0 (sync) or `sample_is_non_sync_sample` |
 | 5 | a sample description index differs |
 | 6 | the sample groups differ (below) |
 | 7 | the copy track has a sample table of the list in source check 5 |
-| 8 | a track that is neither video nor audio does not have one edit of rate 1 with the source's `media_time` and its `segment_duration` plus the source empty edit (0 stays 0), or no edits without source edits |
+| 8 | a track that is neither video nor audio does not have one edit of rate 1 with the source's `media_time` and `segment_duration` (0 stays 0), after an empty edit of rate 1 with the source's duration when the source has a lead (`E > 0`), or no edits without source edits |
 
 Sample groups: for each `sbgp` of the source `stbl`, its runs padded with index 0 to the sample
 count are compared with the copy's: each `traf` of the track in file order, its `sbgp` of the
@@ -228,7 +228,7 @@ or `udta` whose children cannot be read as above adds none. It is a fact, not a 
 | 2 | the reference count is not the `moof` count, a reference is of type 1, or the references do not tile the rest of the file as `moof` + `mdat` pairs |
 | 3 | a `subsegment_duration` is not the sum of the video sample durations in its bytes, less the media time before the copy's edit not yet taken off |
 | 4 | a reference holds no video sample, its first is not sync, or its SAP word is not `starts_with_SAP` 1, `SAP_type` 1, `SAP_delta_time` 0 |
-| 5 | `earliest_presentation_time` is not `max(0, min_cts - media_time)` of the first reference |
+| 5 | `earliest_presentation_time` of the first reference is more than 1 tick from `max(0, min_cts - media_time) + E'_v`, with `E'_v = (2 * E * ts_v + mvhd_ts) / (2 * mvhd_ts)` (half up) for the copy's empty edit `E` (0 without one); the 1 tick is for the EPT only |
 
 **`dolby`**: the copy's video entry type and children are counted as signals as in source check
 6, and each copy video sample of an `av01` entry is scanned for the Dolby T.35 metadata OBU. It
@@ -294,7 +294,9 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
 - The `sidx` of copies whose video edit has `media_time` 10, 30 and 50 with the first sample at
   decode time 20: EPT 10 and durations 20, 20; EPT 0 and 10, 20; EPT 0 and 0, 10, the 30 ticks
   before the edit carried from the first reference into the second. An EPT of 20 for the first
-  and a second duration of 20 for the last fail.
+  and a second duration of 20 for the last fail. An empty edit of 25 at `mvhd_ts` 1000 and
+  `ts` 600 (`E'_v` 15) before the edit at 10: EPT 25, and 24 or 26 pass; 23, 27 and 10 fail.
+  `E` = 26 (`E'_v` 16): EPT 26, and 25 or 27 pass; 24 and 28 fail.
 - Sources that pass: `udta` boxes of size 0 at the top level and at the end of `moov`, a
   `skip` in `moov`, an `avc1` entry (not scanned), a `dhlr` `minf` `hdlr`, an `iods` and a
   `pnot`. More source errors: an ICC `colr`, two entries, a `dvh1` entry, a `dvvC` child, Dolby

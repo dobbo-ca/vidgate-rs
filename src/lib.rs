@@ -176,11 +176,13 @@ pub enum Error {
 pub enum Feature {
     /// Timescale 0, a presentation time outside `i64`, a reorder deeper than 16 frames, an end
     /// of the source before the last presentation time (or at or before 0 with no edit list), or
-    /// an empty edit that shifts a video or audio track whose next edit starts past media time 0
-    /// (or with a movie timescale of 0); for [`tracks::check`], an empty edit on any track that
-    /// is not video in a movie of timescale 0; for the reference path, a source sample that gives
-    /// other than one decoded picture, or decoded pictures that come out in an order other than
-    /// presentation order (equal presentation times included).
+    /// an empty edit before a video or audio edit that starts past media time 0, or before a
+    /// video with a shift `S` above 0 (for an `av01` copy the source's `max(0, -p0)`), or with
+    /// a movie timescale of 0; for
+    /// [`tracks::check`], an empty edit on any track that is not video in a movie of timescale 0;
+    /// for the reference path, a source sample that gives other than one decoded picture, or
+    /// decoded pictures that come out in an order other than presentation order (equal
+    /// presentation times included).
     Timing,
     /// No video track, or no video samples.
     VideoTrackCount,

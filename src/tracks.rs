@@ -273,9 +273,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
             continue;
         };
         let at = id(st);
-        let (e, _) = shape(&st.edits)?;
-        let shift = lead(e, st.timescale, src.timescale)?;
-        let sum = pair(&io, (st, ct), shift, budget, &mut sm, at)?;
+        let sum = pair(&io, (st, ct), budget, &mut sm, at)?;
         if u128::from(ct.duration) != sum {
             hd.fail(4, at);
         }
@@ -487,8 +485,8 @@ fn source_checks<'m, S: Read + Seek, C>(
     }
     for t in &src.tracks {
         let (e, _) = shape(&t.edits)?;
-        // The empty edit of a track that is not video becomes a lead in the track timescale:
-        // `Timing` in a movie of timescale 0, as `timing::check` says.
+        // The copy keeps the empty edit of a track that is not video; in a movie of timescale 0
+        // it has no duration: `Timing`, as `timing::check` says.
         if t.id != video.id {
             lead(e, t.timescale, src.timescale)?;
         }
@@ -673,12 +671,10 @@ fn first_dts<S, C: Read + Seek>(
 }
 
 /// Walks the samples of the source track `st` and the copy track `ct` side by side (`samples`
-/// bits 0 to 5); returns the sum of the copy's durations. `lead` is the source empty edit in the
-/// track timescale.
+/// bits 0 to 5); returns the sum of the copy's durations.
 fn pair<S: Read + Seek, C: Read + Seek>(
     io: &Io<'_, S, C>,
     (st, ct): (&Track, &Track),
-    lead: i128,
     budget: usize,
     f: &mut Fails,
     at: Option<i64>,
@@ -709,7 +705,7 @@ fn pair<S: Read + Seek, C: Read + Seek>(
         if (x.duration, x.cto) != (y.duration, y.cto) {
             f.fail(2, at);
         }
-        if i128::from(x.dts).checked_add(lead) != Some(i128::from(y.dts)) {
+        if x.dts != y.dts {
             f.fail(3, at);
         }
         if y.flags != Some(x.flags.unwrap_or(if x.sync { 0 } else { NON_SYNC })) {
@@ -997,7 +993,7 @@ fn video_checks<S: Read + Seek, C: Read + Seek>(
     let colour = colour(&mut cr, walk.as_ref(), ccolr, scolr)?;
     let entry_check = entry_check(io, s, cv, walk.as_ref(), csize)?;
     let aperture = aperture(s, cv, dst, csize);
-    let [sidx, dolby] = index(io, cv, centry, walk.as_ref(), end, *budget)?;
+    let [sidx, dolby] = index(io, (cv, dst.timescale), centry, walk.as_ref(), end, *budget)?;
     Ok([colour, entry_check, aperture, sidx, dolby])
 }
 
@@ -1212,10 +1208,10 @@ fn aperture(s: &Source<'_>, cv: &Track, dst: &Movie, csize: (u16, u16)) -> Check
 }
 
 /// `sidx` and `dolby`: one walk of the copy video samples, in step with the `sidx` references
-/// and through the Dolby Vision scan.
+/// and through the Dolby Vision scan. `cv` is the copy video track and its movie timescale.
 fn index<S, C: Read + Seek>(
     io: &Io<'_, S, C>,
-    cv: &Track,
+    (cv, mvhd_ts): (&Track, u32),
     centry: Option<&SampleEntry>,
     walk: Option<&EntryCheck>,
     end: u64,
@@ -1252,6 +1248,14 @@ fn index<S, C: Read + Seek>(
         .iter()
         .find(|e| e.media_time >= 0)
         .map_or(0, |e| i128::from(e.media_time));
+    // The copy's own empty edit in the `sidx` timescale, half up. A movie timescale of 0 is a
+    // header failure, not a lead.
+    let ept_lead = cv
+        .edits
+        .first()
+        .filter(|e| e.media_time == -1)
+        .and_then(|e| lead(e.segment_duration, cv.timescale, mvhd_ts).ok())
+        .unwrap_or(0);
     let (mut refs, mut idx) = (0i64, None);
     if let Some(h) = found {
         let x = boxes::sidx(&mut r, &h)?;
@@ -1276,6 +1280,7 @@ fn index<S, C: Read + Seek>(
             first: true,
             rem: 0,
             mt,
+            ept_lead,
             ept: x.ept,
         });
     }
@@ -1370,6 +1375,8 @@ struct Index<'a, C> {
     rem: u128,
     /// The copy edit's `media_time` (0 without edits).
     mt: i128,
+    /// The copy's empty edit in the `sidx` timescale (0 without one).
+    ept_lead: i128,
     ept: u64,
 }
 
@@ -1410,7 +1417,8 @@ impl<C: Read + Seek> Index<'_, C> {
     }
 
     /// Checks the open reference against its samples. The first sets the clamp carry:
-    /// `EPT = max(0, min_cts - mt)`, and `max(0, mt - min_cts)` comes off the durations.
+    /// `EPT = max(0, min_cts - mt) + ept_lead` within 1 tick (players round differently), and
+    /// `max(0, mt - min_cts)` comes off the durations.
     fn close(&mut self, f: &mut Fails) {
         let Some(c) = self.cur.take() else {
             return;
@@ -1420,9 +1428,10 @@ impl<C: Read + Seek> Index<'_, C> {
         }
         if self.first {
             self.first = false;
-            // Two i64 values in i128: no overflow.
+            // Two i64 values and a lead below 2^97 in i128: no overflow.
             let m = c.min_cts.unwrap_or(0);
-            if i128::from(self.ept) != (m - self.mt).max(0) {
+            let want = (m - self.mt).max(0) + self.ept_lead;
+            if (i128::from(self.ept) - want).abs() > 1 {
                 f.fail(5, None);
             }
             self.rem = u128::try_from((self.mt - m).max(0)).unwrap_or(0);
@@ -3209,6 +3218,41 @@ mod tests {
         let p = find(&c, b"sidx", 0);
         c[p + 47] = 20;
         assert_eq!(go(&src, &c).unwrap().sidx, fails(2, 8));
+        // An empty edit of 25 movie ticks (mvhd 1000) is 15 at 600: EPT `10 + 15`. The gate
+        // allows 1 tick of difference for the EPT; 2 fails, and so does the EPT without the lead.
+        let edit = |segment_duration, media_time| isobmff::Edit {
+            segment_duration,
+            media_time,
+            rate_integer: 1,
+            rate_fraction: 0,
+        };
+        let e: &'static [isobmff::Edit] = Box::leak(Box::new([edit(25, -1), edit(67, 10)]));
+        let mut c = copy_with(&src, &[0x12, 0], move |v| {
+            v.header.edits = e;
+            v.header.start = 20;
+        });
+        assert_eq!(fields(&c), [25, 20, 20]);
+        assert_eq!(go(&src, &c).unwrap().sidx, ok(2, 0));
+        let p = find(&c, b"sidx", 0);
+        for (ept, pass) in [(24, true), (26, true), (23, false), (27, false), (10, false)] {
+            c[p + 19] = ept;
+            let sidx = go(&src, &c).unwrap().sidx;
+            assert_eq!(sidx, if pass { ok(2, 0) } else { fails(2, 32) }, "{ept}");
+        }
+        // The spec vector E = 26 (mvhd 1000, ts 600): E' = 15.6 rounded half up = 16, EPT 26.
+        let e: &'static [isobmff::Edit] = Box::leak(Box::new([edit(26, -1), edit(67, 10)]));
+        let mut c = copy_with(&src, &[0x12, 0], move |v| {
+            v.header.edits = e;
+            v.header.start = 20;
+        });
+        assert_eq!(fields(&c), [26, 20, 20]);
+        assert_eq!(go(&src, &c).unwrap().sidx, ok(2, 0));
+        let p = find(&c, b"sidx", 0);
+        for (ept, pass) in [(25, true), (27, true), (24, false), (28, false)] {
+            c[p + 19] = ept;
+            let sidx = go(&src, &c).unwrap().sidx;
+            assert_eq!(sidx, if pass { ok(2, 0) } else { fails(2, 32) }, "{ept}");
+        }
     }
 
     #[test]

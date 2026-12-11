@@ -89,11 +89,13 @@ presentation walk or edit-copy helpers.
 2. Any track with an edit whose media rate is not 1: `Unsupported(EditListRate)`. Any track
    whose edit list is not `[]`, `[edit]` or `[empty, edit]` (`media_time >= 0` on the edit,
    `-1` on the empty edit): `Unsupported(EditList)`.
-3. The video track and every `soun` track: with `E` the empty edit's duration (0 without one)
-   and `E' = (2 * E * ts_track + mvhd_ts) / (2 * mvhd_ts)` (half up), `E' > 0` and the edit's
-   `media_time > 0` is `Unsupported(Timing)` (rate design section 7.3: an empty edit with
-   `media_time`). An empty edit on any track with `mvhd_ts = 0` is `Unsupported(Timing)`; for a
-   track that is not video `tracks::check` gives the same error.
+3. The video track and every `soun` track: with `E` the empty edit's duration (0 without one),
+   `E > 0` and the edit's `media_time > 0` is `Unsupported(Timing)` (an empty edit with
+   `media_time`; rate design section 7.3). A video track with `E > 0` and a shift `S > 0` is the
+   same error (the copy would carry `[(E, -1), (seg, S)]`): for an `av01` copy `S` is the
+   expected `max(0, -p0)` of the source, for another codec the measured one. An empty edit on any
+   track with `mvhd_ts = 0` is `Unsupported(Timing)`; for a track that is not video
+   `tracks::check` gives the same error.
 4. Every track that is not video, with an edit whose `segment_duration` is above 0: the media ends
    at least one movie tick before the edit, `sum * mvhd_ts <= (segment_duration - 1) * ts_track`
    with `sum` the media from `media_time` to the end of the last sample: `Unsupported(EditList)`.
@@ -104,8 +106,9 @@ presentation walk or edit-copy helpers.
 ## Rules
 
 `q[0..K)` are the kept source `pts` in ascending order, `p0 = q[0]`, `p_end` the end of the
-source (`timing::end`, with `edit_list` true when the source video has edits), `E'` the video
-start shift above, and `S = min(cts_copy) - p0 - E'`.
+source (`timing::end`, with `edit_list` true when the source video has edits), `E` the source
+video's empty edit (0 without one), and `S = min(cts_copy) - p0`. The copy keeps an empty edit
+with `E > 0` and does not shift its media by it.
 
 **`frame_count`** passes when the copy has exactly K video samples.
 
@@ -114,7 +117,7 @@ start shift above, and `S = min(cts_copy) - p0 - E'`.
 | Bit | Fails when |
 |---|---|
 | 0 | the copy video `mdhd` timescale differs from `ts` |
-| 1 | `cts_copy[j] - q[j]`, in presentation rank `j`, is not one value `c0`, or `c0 < 0` (`c0 = S + E'`) |
+| 1 | `cts_copy[j] - q[j]`, in presentation rank `j`, is not one value `c0`, or `c0 < 0` (`c0 = S`); for an `av01` copy of a source with a lead, `S` other than `max(0, -p0)` |
 | 2 | a decode time is not above the one before it |
 | 3 | a sample has `cts < dts` |
 | 4 | an `av01` copy has a video `trun` with flag 0x800 (even with zero offsets) or a `ctts` |
@@ -126,41 +129,40 @@ start shift above, and `S = min(cts_copy) - p0 - E'`.
 
 | Bit | Fails when |
 |---|---|
-| 0 | any copy track has an empty edit |
+| 0 | a copy track has an empty edit (its first edit with `media_time` -1) when its source track has none or has `E = 0`, has none when its source has `E > 0`, or has a different duration (the same `E`) |
 | 1 | the copy `mvhd` timescale differs from the source's |
 | 2 | a copy video edit has a media rate other than 1 |
-| 3 | the copy video edit count is wrong: 1 when the source has edits; without, 0 for `S = 0` and 1 for `S > 0` |
-| 4 | `S < 0`, or, for one copy video edit, `media_time_copy - media_time_src != S` (`media_time_src = 0` without source edits) |
-| 5 | for one copy video edit, its `segment_duration` is not `segment_duration_src + E` (0 stays 0); without source edits, not `(p_end * mvhd_ts + ts - 1) / ts` |
+| 3 | the copy video edit count is wrong: 2 when the source has a lead (`E > 0`); else 1 when the source has edits; without, 0 for `S = 0` and 1 for `S > 0` |
+| 4 | `S < 0`, or, for the copy video rate-1 edit (the second after the empty edit, or the only one), `media_time_copy - media_time_src != S` (`media_time_src = 0` without source edits) |
+| 5 | for the copy video rate-1 edit, its `segment_duration` is not `segment_duration_src` (0 stays 0); without source edits, not `(p_end * mvhd_ts + ts - 1) / ts` |
 | 6 | the source has edits and the copy video `tkhd` duration differs from the source's |
-| 7 | a copied audio track's edits are not one edit of rate 1 with the source's `media_time` and `segment_duration_src + E` (0 stays 0), or `[]` for a source without edits |
+| 7 | a copied audio track's edits are not one edit of rate 1 with the source's `media_time` and `segment_duration` (0 stays 0), after an empty edit of rate 1 with the source's `E` when `E > 0`, or `[]` for a source without edits |
 
 **`av_offset`** (rate design section 7.3). For the video track and
 each source `soun` track with samples: `P` is the first presented time (video: `p0` and the
-copy's smallest `cts`; audio: the first sample's `pts` in decode order), `mt` the last edit's
-`media_time` (0 without edits), `E` the source empty edit (0 without one), and
-
-```text
-X = 2 * |(P_c - mt_c) * mvhd_ts - (E * ts_track + (P_s - mt_s) * mvhd_ts)|
-```
-
-The track passes when `X = 0` for `E = 0`, else when `X <= mvhd_ts` (half a tick of the track
-timescale, inclusive). A source audio track with no copy track fails. The products stay below
-2^99 and are checked.
+copy's smallest `cts`; audio: the first sample's `pts` in decode order) and `mt` the last edit's
+`media_time` (0 without edits). The track passes when `P_c - mt_c = P_s - mt_s`: the copy keeps
+the empty edit and does not shift the media, so no lead enters. A source audio track with no
+copy track fails.
 
 ## Choices
 
 - A source audio edit that ends before its media (an end trim) is accepted: the copy holds all of
   the media and the same edit length.
 - The first audio time is the first sample in decode order (AAC has no composition offsets).
-- An empty edit with `media_time` is `Timing`, as rate design section 7.3 says; the record
-  cannot tell it from the other `Timing` cases.
+- A lead (`E > 0`) before an edit with `media_time` above 0 is `Timing`, as rate design section
+  7.3 says: a player test of that shape (a lead before an AAC priming edit) did not agree across
+  players, so the shape is not copied. A video lead with `S > 0` is the same error. The record
+  cannot tell them from the other `Timing` cases.
 - For tracks other than video and `soun`, only the source edits are checked here: media rate, shape and
   length (source check 4); `tracks::check` compares the copy's (`samples` bit 8).
 - A source with equal `pts` under the opt-in keeps both frames; the copy's decode times cannot
   strictly increase, so `pts` bit 2 fails.
-- The gate does not require `S` to be the smallest shift: a larger `S` still presents every
-  frame at its time.
+- Without a lead the gate does not require `S` to be the smallest shift: a larger `S` still
+  presents every frame at its time. With a lead the copy keeps it as its own empty edit; a
+  video lead with `S` > 0 is a source refusal (`Unsupported(Timing)`: for an `av01` copy
+  `S` = `max(0, -p0)` is known from the source, for other codecs the measured `S`), and an
+  `av01` lead copy whose measured `S` is not that value fails `pts` bit 1.
 
 ## Tests
 
@@ -170,17 +172,23 @@ copy written by isobmff-rs's `MovieWriter`):
 - The rate design section 7.3 vector (`ts` = `mvhd_ts` = 600, `pts` 10 to 50, copy `dts` 0 to
   40, `cts` 20, 60, 40, 30, 50, edit `(60, 10)`): all pass; at `mvhd_ts` 1000 the edit is 100,
   and 99 or 101 fail; no edit fails bit 3.
-- The empty-edit vector (`[empty 26, (100, 0)]`, `mvhd_ts` 1000: `dts` + 16, edit `(126, 10)`,
-  both `tkhd` 126): all pass; `media_time` 11 or 9, `segment_duration` 125, 127 or 100, the
-  shift 15 or 17 (`X` = 1200 or 2800) and a copied empty edit each fail.
-- An empty edit with `media_time` (video and audio, `E'` 16 and 1248) is `Timing`; with `E = 0`
-  the edit is copied with `media_time` 15. `E = 25` gives a shift of exactly 15; `ts` 100 and
-  `E = 5` give 1, and a shift of 0 passes the A/V offset at `X = 1000` but fails bit 4.
+- The empty-edit vector (`[empty 26, (100, 0)]`, `mvhd_ts` 1000, `ts` 600, `S` 0, `cts` = `pts`:
+  copy `[(26, -1), (100, 0)]`, both `tkhd` 126): all pass. Each of these fails: no empty edit
+  (bits 0 and 3), `E` 25 or 27 (bit 0), `segment_duration` 126, the old `seg + E` (bit 5),
+  `media_time` 1 (bit 4 and the A/V offset), a media rate 2 on the empty edit (bit 2), an empty
+  edit in the copy of a source with none or with `E = 0` (bits 0 and 3). An `av01` copy with the
+  samples shifted by `E'` = 16 fails `pts` bit 1, and bit 4 when its edit is not shifted to match;
+  shifted by 1 at `ts` 100, it fails `pts` bit 1 and bit 4. A source with `p0 < 0` and a lead is
+  `Timing`.
+- A lead before `media_time` (video and audio) is `Timing`, and so is the same vector with `S` 10
+  (copy `[(26, -1), (100, 10)]`); with `E = 0` the edit is copied with `media_time` 15. `ts` 100
+  and `E = 5` keep the 5 and the media unshifted.
 - Audio edit lengths (`ts` 48000, 2048 ticks after the priming, 25.6 ticks at `mvhd_ts` 600): 20 and
   26 copied, another length fails bit 7, 27 is `EditList`; an edit of 50 after an empty edit of 26 is
-  76 in the copy.
+  `[(26, -1), (50, 0)]` in the copy, and 76 (the old `seg + E`), no empty edit or 25 fail bit 7.
 - Audio: the offset edit `[(0, 1024)]` copied as is, a different one failing bit 7, a 44.1 kHz
-  track behind an empty edit of 26 shifted by 1147 (1146 fails), a missing copy track.
+  track behind an empty edit of 26 kept with no shift (a shift of 1147 or no empty edit fails), a
+  missing copy track.
 - Decode times: a reorder delay with `cts < dts`, equal decode times, wrong durations, an
   `mdhd` duration off the sum, a copy timescale of 1200, `av01` with `trun` 0x800 or `ctts`,
   a reorder of 17 in source and copy, an `av01` copy with a damaged tail.
