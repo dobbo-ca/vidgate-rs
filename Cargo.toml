@@ -11,8 +11,8 @@ publish = false
 isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "4da7b292b6e3879706e98449e86b685f4edd97e8" }
 
 [features]
-# The fixture tests (tests/census.rs, tests/entry.rs) need the files that the fixtures stage of
-# .github/ci/Dockerfile makes, so a plain `cargo test` skips them.
+# The fixture tests (tests/census.rs, tests/entry.rs, tests/copies.rs) need the files that the
+# fixtures and copies stages of .github/ci/Dockerfile make, so a plain `cargo test` skips them.
 fixtures = []
 
 [[test]]
@@ -21,4 +21,8 @@ required-features = ["fixtures"]
 
 [[test]]
 name = "entry"
+required-features = ["fixtures"]
+
+[[test]]
+name = "copies"
 required-features = ["fixtures"]

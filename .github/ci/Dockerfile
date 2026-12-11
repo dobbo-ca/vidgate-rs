@@ -6,7 +6,7 @@ FROM rust:1.99.1-bookworm AS toolchain
 RUN rustup component add rustfmt clippy
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src tests && touch src/lib.rs tests/census.rs tests/entry.rs && cargo fetch --locked && rm -rf src tests
+RUN mkdir src tests && touch src/lib.rs tests/census.rs tests/entry.rs tests/copies.rs && cargo fetch --locked && rm -rf src tests
 ENV CARGO_NET_OFFLINE=true
 
 FROM toolchain AS src
@@ -88,7 +88,7 @@ FROM rust:1.99.1-bookworm AS fixture-recipe
 RUN mkdir /recipe \
     && for f in make.sh SHA256SUMS; do \
          curl -fsSL -o "/recipe/$f" \
-           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/771abc8e401e3f5933b58d4c6e5f529612bc3e4d/tests/fixtures/$f"; \
+           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/1b3366b403ad92b84d4cae414c555426ff47f69d/tests/fixtures/$f"; \
        done
 
 # The fixtures, made by that script with the tools of the fixture-tools stage and checked against
@@ -97,11 +97,27 @@ FROM fixture-tools AS fixtures
 COPY --from=fixture-recipe /recipe/ /work/
 RUN sh /work/make.sh /fixtures
 
-# The sample census and the sample-entry walk over every fixture (tests/census.rs,
-# tests/entry.rs).
+# Real copies: vidcopy-rs's pipeline tests at a pinned commit encode the fixtures to fragmented
+# AV1 MP4 copies and keep every checked copy in /copies. This stage only makes files; vidgate has
+# no Cargo dependency on vidcopy-rs.
+FROM rust:1.99.1-bookworm AS copies
+RUN git clone -q https://github.com/dobbo-ca/vidcopy-rs.git /vidcopy \
+    && git -C /vidcopy checkout -q 1b3366b403ad92b84d4cae414c555426ff47f69d \
+    && test "$(git -C /vidcopy rev-parse HEAD)" = 1b3366b403ad92b84d4cae414c555426ff47f69d
+WORKDIR /vidcopy
+RUN cargo fetch --locked
+COPY --from=fixtures /fixtures /fixtures
+ENV VIDCOPY_FIXTURES=/fixtures VIDCOPY_OUT=/copies
+RUN --mount=type=cache,id=vidgate-copies-target,sharing=locked,target=/vidcopy/target \
+    find src tests -type f -exec touch {} + \
+    && cargo test --release --locked --offline --features fixtures --test pipeline
+
+# The sample census and the sample-entry walk over every fixture and every copy (tests/census.rs,
+# tests/entry.rs, tests/copies.rs).
 FROM src AS fixture-tests
 COPY --from=fixtures /fixtures /fixtures
-ENV VIDGATE_FIXTURES=/fixtures
+COPY --from=copies /copies /copies
+ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + \
-    && cargo test --locked --features fixtures --test census --test entry
+    && cargo test --locked --features fixtures --test census --test entry --test copies
