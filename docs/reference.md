@@ -127,21 +127,30 @@ source sample that gives other than one picture (P2: `Unsupported(Timing)`), a m
 
 Both frames go through the same conversion. The CI oracle (libjxl `ssimulacra2`) reads the same
 RGB, written as 16-bit PPM, so the oracle checks the metric; a separate CI check holds the
-conversion against ffmpeg `zscale` (point chroma resampling, `npl=1000` for HLG, the source
+conversion against ffmpeg `zscale` (point chroma resampling, `npl=1000` for HLG and PQ, the source
 matrix, range and transfer; PSNR per channel at least 50 dB).
 
 1. Chroma to 4:4:4 by replication: each chroma sample covers its 2x2 luma block (the same for
    both frames, so the siting does not matter here).
 2. Y'CbCr to R'G'B' with the source VUI matrix and range (the copy carries the same values; the
-   colour checks hold it): matrix 1 BT.709 (KR 0.2126, KB 0.0722), matrix 9 BT.2020
-   non-constant luminance (KR 0.2627, KB 0.0593). Then clamp each of R', G', B' to `[0, 1]`.
+   colour checks hold it): matrix 1 and 2 BT.709 (KR 0.2126, KB 0.0722), matrix 5 and 6
+   BT.601 (KR 0.299, KB 0.114), matrix 9 BT.2020 non-constant luminance (KR 0.2627,
+   KB 0.0593). Then clamp each of R', G', B' to `[0, 1]`, for every transfer.
 3. R'G'B' to linear:
-   - transfer 1, 14, 15 (SDR): BT.1886, `L = E'^2.4` (Lw = 1, Lb = 0);
+   - transfer 1, 2, 6, 14, 15 (SDR): BT.1886, `L = E'^2.4` (Lw = 1, Lb = 0);
    - transfer 13: the sRGB EOTF;
    - transfer 18 (HLG): BT.2100 HLG inverse OETF, then the OOTF for a 1000 cd/m2 display
      (system gamma 1.2, luminance `Ys` with the BT.2020 coefficients 0.2627, 0.6780, 0.0593,
-     whatever the signalled primaries) with Lw = 1000, Lb = 0, and `L = Fd / 1000`.
-4. No gamut mapping: BT.2020 primaries are scored as they are, in both frames and the oracle.
+     whatever the signalled primaries) with Lw = 1000, Lb = 0, and `L = Fd / 1000`;
+   - transfer 16 (PQ, a proposal under S2): the SMPTE ST 2084 / BT.2100 PQ EOTF per R, G and
+     B (no OOTF: PQ is display-referred), `m1 = 2610/16384`, `m2 = 2523/4096 * 128`,
+     `c1 = 3424/4096`, `c2 = 2413/4096 * 32`, `c3 = 2392/4096 * 32`, peak 10 000 cd/m2, to
+     absolute display light `Fd`; then `L = min(Fd, 1000) / 1000`. Known limit: differences
+     above 1000 cd/m2 are not scored.
+   Code 2 (unspecified) is read as BT.709 and BT.1886 in the gate only; the copy signals 2
+   unchanged.
+4. No gamut mapping: the primaries (1, 2, 5, 6, 9) do not change the conversion; they are
+   scored as they are, in both frames and the oracle.
 5. Encode with the sRGB OETF to 16 bits: `round(65535 * oetf(clamp(L, 0, 1)))`, as
    `Image::Rgb16`.
 
@@ -150,12 +159,9 @@ Every power, exponent and logarithm of the conversion goes through a determinist
 `f64::powf`, so the conversion does not depend on the host's libm. The scorer itself keeps the
 libm calls `docs/ssimulacra2.md` lists; making those host-independent is a separate item.
 
-**PQ (agreed for the colour extension, not in this version).** Transfer 16: SMPTE ST 2084 /
-BT.2100 PQ EOTF per R, G and B (no OOTF: PQ is display-referred), `m1 = 2610/16384`,
-`m2 = 2523/4096 * 128`, `c1 = 3424/4096`, `c2 = 2413/4096 * 32`, `c3 = 2392/4096 * 32`, peak
-10 000 cd/m2, applied after the step 2 clamp; then `L = min(Fd, 1000) / 1000` in linear light,
-before the step 5 encode. PQ sources stay rejected until the colour extension adds PQ fixtures;
-the codes the extension adds (matrix 5 and 6, transfer 6, code 2) join this table with it.
+The codes 2, 5, 6 and PQ come from the colour allow-list extension; this conversion is its one
+implementation (the pipeline has none). The CI oracle cases cover each matrix and transfer of
+the table with the extension's fixtures.
 
 ## Temporal (`reference.temporal`)
 
@@ -213,6 +219,10 @@ x86_64 and arm64, 1 and 4 threads.
 - The conversion: own Y'CbCr to linear to 16-bit sRGB-encoded RGB, the same RGB to the oracle;
   HLG at 1000 cd/m2.
 - `Limits::max_threads`, finite default 1.
+- The SSIMULACRA2 figures in hundredths: `summary = [min, index of the min frame]`, `p1` and
+  `mean` as record figures; the JSON stays at `"v":1`, which is not fixed until these checks land.
+- The colour codes 2, 5, 6 and PQ (transfer 16) in the conversion as above, from the colour
+  allow-list extension.
 
 ## Plan
 
