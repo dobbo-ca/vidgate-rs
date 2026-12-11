@@ -128,10 +128,11 @@ largest frame size, the timescale, the smallest presentation-time gap and the mo
 1 s window. -1 for a timescale of 0 or presentation times that are not strictly increasing.
 
 **`limits`**: AV1 Annex A.3 at the declared level, Main tier; it does not run for a level outside
-the table. With `U = (W * H * 15) >> 3` of the unit's largest frame, `B` its frame header, tile
-group, frame and metadata OBU bytes minus 128, `n` the samples of its decoded frames, `gap` the
-decode-time gap to the next unit (the last unit takes the gap before it; a single unit has none,
-so bits 1 and 4 do not apply), and the 1 s windows `(t - ts, t]` over decode times:
+the table or a timescale of 0. With `U = (W * H * 15) >> 3` of the unit's largest frame, `B` its
+frame header, tile group, frame and metadata OBU bytes minus 128, `n` the samples of its decoded
+frames, `gap` the decode-time gap to the next unit (the last unit takes the gap before it; a
+single unit has none, so bits 1 and 4 do not apply), and the 1 s windows `(t - ts, t]` over
+decode times:
 
 | Bit | Fails when |
 |---|---|
@@ -141,8 +142,8 @@ so bits 1 and 4 do not apply), and the 1 s windows `(t - ts, t]` over decode tim
 | 4 | `U * MaxDisplayRate * gap < B * MainCR * n * ts` (an overflow of the right side fails) |
 | 5 | a frame's tiles above `MaxTiles`, or tile columns above `MaxTileCols` |
 | 6 | tiles in a window above `MaxTiles * 120` |
-| 7 | a frame under 16 x 16, a tile (cropped to the frame) under 8 x 8, a tile other than the rightmost under 64 wide (128 with superres), `TileWidth * SuperresDenom / 8` above 4096, or a tile above 4096 x 2304 |
-| 8 | the largest tile so far times the frame headers in a window above 588,251,136 |
+| 7 | a frame under 16 x 16, a tile (cropped to the frame) under 8 x 8, a tile other than the rightmost under 64 wide (128 with superres), `TileWidth * SuperresDenom / 8` above 4096, or a tile above 4096 x 2304 (`TileWidth` and `TileHeight` not cropped) |
+| 8 | the largest tile (not cropped) so far times the most frame headers in a window so far above 588,251,136 |
 | 9 | `8 * bytes` in a window above `MainMbps` (the byte-rate cap, rate design section 6) |
 | 10 | a window of more than 301 samples |
 
@@ -176,9 +177,14 @@ every OBU, and at every copy sample.
 - `B` counts frame header, tile group, frame and metadata OBUs; redundant frame headers are left
   out.
 - The window ring holds 301 samples; when full it drops the oldest and fails `limits` bit 10,
-  since a window that size fails the header rate at every level.
-- A range extension tool in the SPS is `ChromaOrDepth`; the multilayer, 3D and SCC extensions
-  are `Codec`. The hevc-rs size limits are `Size`.
+  since a window that size fails the header rate at every level. The `btrt` `maxBitrate` peak
+  then leaves out the dropped samples too, so `btrt` bit 2 can fail on a writer's correct value;
+  such a copy fails `limits` unless its level is outside the table.
+- A unit of key or intra-only frames is expected to depend on no sample, even when its only
+  frame is a `show_existing_frame` of a frame from an earlier sample; `frames` bit 3 fails
+  such a unit.
+- A range extension tool in the SPS or PPS is `ChromaOrDepth`; the multilayer, 3D and SCC
+  extensions are `Codec`. The hevc-rs size limits are `Size`.
 
 ## Tests
 

@@ -173,7 +173,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let mut cr = Shared(&cell);
     let mut cfg = Vec::new();
     read_into(&mut cr, av1c.config_obus, &mut cfg, quarter)?;
-    let room = quarter - cfg.len();
+    let room = quarter.saturating_sub(cfg.len());
     let mut w = Walk {
         exp: src.size,
         cfg: &cfg,
@@ -188,7 +188,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     match reader.read_unit(&cfg, ::av1::Format::Section5, cancel) {
         Ok(u) => {
             charge_facts(&u, room)?;
-            let one = u.sequence_headers.as_slice() == [0..cfg.len()];
+            let one = matches!(u.sequence_headers.as_slice(), [r] if *r == (0..cfg.len()));
             if !one || !u.frames.is_empty() || !u.metadata.is_empty() {
                 w.config.fail(1, None);
             }
@@ -204,7 +204,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let mut buf = Vec::new();
     let mut ahead = Lookahead::default();
     let (mut prev_pts, mut ordered) = (None, true);
-    let (mut largest, mut total, mut tile_area) = (0u64, 0u128, 0u64);
+    let (mut largest, mut total, mut tile_area, mut most) = (0u64, 0u128, 0u64, 0u64);
     let iso = boxes::iso_limits(quarter);
     for (i, s) in (0u64..).zip(cv.samples(Shared(&cell), &iso, cancel)) {
         let s = s.map_err(boxes::iso_err)?;
@@ -253,16 +253,17 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         };
         let (sums, full) = window.push(slot, tsi);
         tile_area = tile_area.max(unit.tile_area);
+        most = most.max(sums.headers);
         if w.broken {
             continue;
         }
         let due = ahead.push(slot.dts, unit, at);
         if let Some(r) = w.row() {
-            let bits = window_bits(r, &sums, tile_area) | (i64::from(full) << 10);
-            fail_mask(&mut w.limits, bits, at);
             if let Some(d) = due {
                 fail_mask(&mut w.limits, unit_bits(r, &d.unit, d.gap, tsi), d.at);
             }
+            let bits = window_bits(r, &sums, tile_area, most) | (i64::from(full) << 10);
+            fail_mask(&mut w.limits, bits, at);
         }
     }
     if let (Some(r), Some(d), false) = (w.row(), ahead.finish(), w.broken) {
@@ -328,7 +329,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let rates = (largest, window.peak, total);
     let bits = btrt_bits(btrt, rates, ts, cv.duration);
     let max = int(window.peak.saturating_mul(8));
-    let limits_check = if w.broken || w.row().is_none() {
+    let limits_check = if w.broken || ts == 0 || w.row().is_none() {
         SKIPPED
     } else {
         w.limits.check(-1)
@@ -371,7 +372,7 @@ fn source_checks<R: Read + Seek>(
     let mut bytes = Vec::new();
     read_into(r, hvcc, &mut bytes, budget)?;
     let hl = ::hevc::Limits {
-        max_alloc: budget - bytes.len(),
+        max_alloc: budget.saturating_sub(bytes.len()),
         max_threads: 1,
         ..::hevc::Limits::default()
     };
@@ -420,7 +421,12 @@ fn hevc_err(e: ::hevc::Error) -> Error {
     use ::hevc::Error as E;
     match e {
         E::Unsupported(
-            "chroma format" | "chroma_format_idc 2 or 3" | "sps range extension tool",
+            "chroma format"
+            | "chroma_format_idc 2 or 3"
+            | "sps range extension tool"
+            | "log2_max_transform_skip_block_size_minus2"
+            | "cross_component_prediction"
+            | "chroma_qp_offset_list",
         ) => CHROMA,
         E::Unsupported(what) if what.starts_with("bit depth") => CHROMA,
         E::InvalidData(_) => Error::Malformed,
@@ -823,28 +829,28 @@ fn unit_of(u: &UnitFacts, bytes: u64) -> Unit {
 struct Tiles {
     count: u32,
     cols: u32,
-    /// The largest tile, cropped to the frame, in luma samples.
+    /// The largest tile (not cropped) in luma samples.
     area: u64,
     /// The AV1 Annex A.3 tile geometry holds.
     ok: bool,
 }
 
 /// The tiles of a frame of `FrameWidth` `fw`, `FrameHeight` `fh` and `SuperresDenom` `denom`
-/// with `MiColStarts` `cols` and `MiRowStarts` `rows` (AV1 5.9.15, 4 luma samples a unit), each
-/// tile cropped to the frame. The geometry rules: `FrameWidth` and `FrameHeight` at least 16,
-/// every tile at least 8 x 8, every tile but the rightmost at least 64 wide (128 with superres),
+/// with `MiColStarts` `cols` and `MiRowStarts` `rows` (AV1 5.9.15, 4 luma samples a unit). The
+/// geometry rules: `FrameWidth` and `FrameHeight` at least 16, every tile cropped to the frame at
+/// least 8 x 8, every tile but the rightmost at least 64 wide (128 with superres),
 /// `TileWidth * SuperresDenom / 8` at most 4096 and `TileWidth * TileHeight` at most
-/// 4096 x 2304.
+/// 4096 x 2304, with `TileWidth` and `TileHeight` not cropped (Annex A.3).
 fn tiles(fw: u32, fh: u32, denom: u8, cols: &[u32], rows: &[u32]) -> Tiles {
     let min_w = if denom == 8 { 64 } else { 128 };
     let mut ok = fw >= 16 && fh >= 16;
     let (mut mw, mut mh) = (0u64, 0u64);
-    for (w, last) in spans(cols, fw) {
-        ok &= w >= 8 && (last || w >= min_w) && w * u64::from(denom) / 8 <= 4096;
+    for (c, w, last) in spans(cols, fw) {
+        ok &= c >= 8 && (last || w >= min_w) && w * u64::from(denom) / 8 <= 4096;
         mw = mw.max(w);
     }
-    for (h, _) in spans(rows, fh) {
-        ok &= h >= 8;
+    for (c, h, _) in spans(rows, fh) {
+        ok &= c >= 8;
         mh = mh.max(h);
     }
     let area = mw * mh;
@@ -858,16 +864,17 @@ fn tiles(fw: u32, fh: u32, denom: u8, cols: &[u32], rows: &[u32]) -> Tiles {
     }
 }
 
-/// The tile sizes in luma samples from the starts `s` in 4-sample units, cropped to `size`, and
-/// whether each is the last.
-fn spans(s: &[u32], size: u32) -> impl Iterator<Item = (u64, bool)> + '_ {
+/// The tile sizes in luma samples from the starts `s` in 4-sample units: cropped to `size`, not
+/// cropped, and whether each is the last.
+fn spans(s: &[u32], size: u32) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
     let n = s.len().saturating_sub(1);
     s.windows(2).enumerate().map(move |(i, w)| match w {
         [a, b] => {
-            let end = (u64::from(*b) * 4).min(u64::from(size));
-            (end.saturating_sub(u64::from(*a) * 4), i + 1 == n)
+            let (a, b) = (u64::from(*a) * 4, u64::from(*b) * 4);
+            let c = b.min(u64::from(size)).saturating_sub(a);
+            (c, b.saturating_sub(a), i + 1 == n)
         }
-        _ => (0, true),
+        _ => (0, 0, true),
     })
 }
 
@@ -914,11 +921,11 @@ fn unit_bits(r: &Av1Level, u: &Unit, gap: Option<i128>, ts: i128) -> i64 {
 }
 
 /// `limits` bits 2, 6, 8 and 9 of the window `w` at level `r`, with `tile_area` the largest tile
-/// so far: headers above `MaxHeaderRate`; tiles above `MaxTiles * 120`;
-/// `MaxTileSizeInLumaSamples * NumFrameHeadersSec` above 588,251,136 (`TemporalParallelNum` and
-/// `TemporalParallelDen` taken as 1); `8 * bytes` above `MainMbps` (the byte-rate cap, rate
-/// design section 6).
-fn window_bits(r: &Av1Level, w: &Slot, tile_area: u64) -> i64 {
+/// and `most` the most frame headers in a window so far: headers above `MaxHeaderRate`; tiles
+/// above `MaxTiles * 120`; `MaxTileSizeInLumaSamples * NumFrameHeadersSec` above 588,251,136
+/// (`TemporalParallelNum` and `TemporalParallelDen` taken as 1); `8 * bytes` above `MainMbps`
+/// (the byte-rate cap, rate design section 6).
+fn window_bits(r: &Av1Level, w: &Slot, tile_area: u64, most: u64) -> i64 {
     let mut bits = 0;
     if w.headers > u64::from(r.max_header_rate) {
         bits |= 1 << 2;
@@ -926,7 +933,7 @@ fn window_bits(r: &Av1Level, w: &Slot, tile_area: u64) -> i64 {
     if w.tiles > u64::from(r.max_tiles) * 120 {
         bits |= 1 << 6;
     }
-    if u128::from(tile_area) * u128::from(w.headers) > 588_251_136 {
+    if u128::from(tile_area) * u128::from(most) > 588_251_136 {
         bits |= 1 << 8;
     }
     if u128::from(w.bytes) * 8 > u128::from(r.main_kbps) * 1000 {
@@ -1650,7 +1657,11 @@ mod tests {
         let mut no_av1c = f.clone();
         let p = find(&f, b"av1C", 0);
         no_av1c[p + 3] = b'D';
-        for x in [other, no_av1c] {
+        // No video track: the handler is not `vide`.
+        let mut no_video = f.clone();
+        let p = find(&f, b"vide", find(&f, b"hdlr", 0));
+        no_video[p..p + 4].copy_from_slice(b"abcd");
+        for x in [other, no_av1c, no_video] {
             let a = go(&src, &x).unwrap();
             assert_eq!(a.config, fails(1, -1));
             for (name, c) in named(&a).into_iter().skip(1) {
@@ -1962,20 +1973,22 @@ mod tests {
             tiles: headers,
         };
         // The byte-rate cap at 2.1 (MainMbps 3.0): 375,000 bytes in a second pass.
-        assert_eq!(window_bits(row(1), &w(375_000, 30), 1024), 0);
-        assert_eq!(window_bits(row(1), &w(375_001, 30), 1024), 1 << 9);
+        assert_eq!(window_bits(row(1), &w(375_000, 30), 1024, 30), 0);
+        assert_eq!(window_bits(row(1), &w(375_001, 30), 1024, 30), 1 << 9);
         // 151 frame headers in a second at 2.0 (MaxHeaderRate 150).
-        assert_eq!(window_bits(row(0), &w(1000, 150), 1024), 0);
-        assert_eq!(window_bits(row(0), &w(1000, 151), 1024), 1 << 2);
+        assert_eq!(window_bits(row(0), &w(1000, 150), 1024, 150), 0);
+        assert_eq!(window_bits(row(0), &w(1000, 151), 1024, 151), 1 << 2);
         // Tiles above MaxTiles * 120 = 960 at 2.0.
         let tiles = Slot {
             tiles: 961,
             ..w(1000, 30)
         };
-        assert_eq!(window_bits(row(0), &tiles, 1024), 1 << 6);
+        assert_eq!(window_bits(row(0), &tiles, 1024, 30), 1 << 6);
         // MaxTileSizeInLumaSamples * NumFrameHeadersSec against 588,251,136.
-        assert_eq!(window_bits(row(0), &w(1000, 150), 3_921_674), 0);
-        assert_eq!(window_bits(row(0), &w(1000, 150), 3_921_675), 1 << 8);
+        assert_eq!(window_bits(row(0), &w(1000, 150), 3_921_674, 150), 0);
+        assert_eq!(window_bits(row(0), &w(1000, 150), 3_921_675, 150), 1 << 8);
+        // The most headers of an earlier window count against a later, larger tile.
+        assert_eq!(window_bits(row(0), &w(1000, 1), 3_921_675, 150), 1 << 8);
         // The window (t - ts, t]: a sample exactly ts back is out.
         let mut budget = 1 << 20;
         let mut win = Window::new(&mut budget).unwrap();
@@ -2023,6 +2036,9 @@ mod tests {
         assert!(!ok(8, 64, 8, &[0, 2], &[0, 16]));
         assert!(!ok(4100, 64, 8, &[0, 1025], &[0, 16]));
         assert!(ok(4096, 64, 8, &[0, 1024], &[0, 16]));
+        // The width rule takes the tile not cropped: 3648 * 9 / 8 = 4104, though the frame is
+        // 3641 wide.
+        assert!(!ok(3641, 64, 9, &[0, 912], &[0, 16]));
         assert!(!ok(4096, 2305, 8, &[0, 1024], &[0, 577]));
         assert!(ok(4096, 2304, 8, &[0, 1024], &[0, 576]));
     }

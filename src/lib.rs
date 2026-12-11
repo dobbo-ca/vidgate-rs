@@ -99,7 +99,8 @@ pub enum Feature {
     Timing,
     /// No video track, or no video samples.
     VideoTrackCount,
-    /// A short side outside 16..=2160, or a short-side cap outside 16..=1080.
+    /// A short side outside 16..=2160, or a short-side cap outside 16..=1080; for `av1::check`,
+    /// also the hevc-rs size limits of the `hvcC` probe.
     Size,
     /// Colour metadata outside the allow-list: a chroma sample location type above 5; for
     /// [`av1::check`], also no VUI, VUI code points outside the allow-list, or a `colr` that
