@@ -209,13 +209,19 @@ pub(crate) fn tkhd_duration<R: Read + Seek>(
 }
 
 /// Whether a `trun` of track `id` in a top-level `moof` sets flag 0x800
-/// (sample_composition_time_offsets_present), with zero offsets or not.
+/// (sample_composition_time_offsets_present), with zero offsets or not. The top-level walk
+/// stops at `end`, the start of the damaged tail isobmff-rs reports (`None` for no tail).
 pub(crate) fn trun_cto<R: Read + Seek>(
     r: &mut R,
     id: u32,
+    end: Option<u64>,
     cancel: &AtomicBool,
 ) -> Result<bool, Error> {
-    let mut top = Children::file(len(r)?);
+    let end = match end {
+        Some(e) => e,
+        None => len(r)?,
+    };
+    let mut top = Children::file(end);
     while let Some(moof) = top.next(r, cancel)? {
         if moof.kind != *b"moof" {
             continue;

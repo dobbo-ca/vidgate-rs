@@ -30,7 +30,8 @@ vidgate::timing::check(source: impl Read + Seek, copy: impl Read + Seek, opt_in:
 
 `opt_in` is the full-frame-rate opt-in. A problem in the source is an `Err`; a problem in the
 copy is a failed `Check`, never an `Err` (except a copy that cannot be read at all:
-`Container`, `Malformed`, `Io`). A copy without a video track fails `frame_count` with
+`Container`, `Malformed`, `Io`, or that passes the limits or is cancelled: `LimitExceeded`,
+`Cancelled`). A copy without a video track fails `frame_count` with
 `summary = [K, 0]`, and the other three checks do not run (`ran: false`).
 
 | Check | `summary[0]` | `summary[1]` |
@@ -158,9 +159,9 @@ timescale, inclusive). A source audio track with no copy track fails. The produc
 Unit tests in `src/timing.rs`, on files built by the byte builders of `src/boxes.rs` (and one
 copy written by isobmff-rs's `MovieWriter`):
 
-- The P10 vector (`ts` = `mvhd_ts` = 600, `pts` 10 to 50, copy `dts` 0 to 40, `cts` 20, 60, 40,
-  30, 50, edit `(60, 10)`): all pass; at `mvhd_ts` 1000 the edit is 100, and 99 or 101 fail;
-  no edit fails bit 3.
+- The rate design section 7.3 vector (`ts` = `mvhd_ts` = 600, `pts` 10 to 50, copy `dts` 0 to
+  40, `cts` 20, 60, 40, 30, 50, edit `(60, 10)`): all pass; at `mvhd_ts` 1000 the edit is 100,
+  and 99 or 101 fail; no edit fails bit 3.
 - The empty-edit vector (`[empty 26, (100, 0)]`, `mvhd_ts` 1000: `dts` + 16, edit `(126, 10)`,
   both `tkhd` 126): all pass; `media_time` 11 or 9, `segment_duration` 125, 127 or 100, the
   shift 15 or 17 (`X` = 1200 or 2800) and a copied empty edit each fail.
@@ -171,7 +172,7 @@ copy written by isobmff-rs's `MovieWriter`):
   track behind an empty edit of 26 shifted by 1147 (1146 fails), a missing copy track.
 - Decode times: a reorder delay with `cts < dts`, equal decode times, wrong durations, an
   `mdhd` duration off the sum, a copy timescale of 1200, `av01` with `trun` 0x800 or `ctts`,
-  a reorder of 17 in source and copy.
+  a reorder of 17 in source and copy, an `av01` copy with a damaged tail.
 - E1 (decimated, kept 0, 3001, 6003), E10 (`short_gap` 3), E8 (the streamed `Stats` equal
   `rate::plan`), E13 (an `av01` copy from `MovieWriter`); the edit errors, the limits and the
   cancel flag.

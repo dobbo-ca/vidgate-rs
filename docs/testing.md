@@ -90,7 +90,12 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
 - the census of every copy passes, and the video track (the first track) has the kept frame
   count (60, 60, 30, 120 and 60) with a non-zero byte total;
 - every copy has one video sample entry, `av01` with an `av1C`, and it passes the sample-entry
-  walk.
+  walk;
+- `timing::check` of each copy against its source fixture (`m4.mov`, `m4a.mov`, `hdr.mov`,
+  `m4_full.mp4`, `m4a_full.mp4`) without the full-frame-rate opt-in, as vidcopy-rs made them:
+  `frame_count`, `pts`, `edit_list` and `av_offset` all run and pass, `frame_count` is
+  `[K, K]` with K the kept frame count above, and `av_offset` compares the video track plus the
+  AAC track of the two `_full` fixtures.
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

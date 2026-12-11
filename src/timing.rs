@@ -235,6 +235,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let mut pts = Fails::default();
     let mut ranks = Ranks::default();
     let mut ordered = true;
+    // No overflow in i128 below: a `cts` or `q` is a u64 `dts` plus an i32 offset (below 2^65
+    // in size), `sum` adds at most 2^64 u32 durations (below 2^96) and `p_end` is below 2^97.
     let (mut count, mut sum) = (0u64, 0i128);
     let (mut prev, mut min_cts): (Option<i128>, Option<i128>) = (None, None);
     for (i, s) in (0u64..).zip(cv.samples(&mut copy, &iso, cancel)) {
@@ -290,7 +292,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let av1 = cv.entries.iter().any(|e| e.kind.0 == *b"av01");
     if av1
         && (cv.tables.iter().any(|(k, _)| k.0 == *b"ctts")
-            || boxes::trun_cto(&mut copy, cv.id, cancel)?)
+            || boxes::trun_cto(&mut copy, cv.id, dst.tail.map(|t| t.offset), cancel)?)
     {
         pts.fail(4, None);
     }
@@ -317,7 +319,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     if !cv.edits.iter().all(rate_one) {
         ed.fail(2, vid);
     }
-    // The shift S: the copy presents the kept frames at `pts_src + S + E'`.
+    // The shift S: the copy presents the kept frames at `pts_src + S + E'`. In i128 with `m`
+    // and `p0` below 2^65 and `E'` below 2^97 in size: no overflow.
     let shift = min_cts.map(|m| m - p0 - e_lead);
     let want = usize::from(src_edit.is_some() || shift.is_some_and(|s| s > 0));
     if cv.edits.len() != want {
@@ -328,6 +331,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     }
     if let ([e], Some(s)) = (cv.edits.as_slice(), shift) {
         let mt_src = src_edit.map_or(0, |e| i128::from(e.media_time));
+        // Two i64 values in i128: no overflow.
         if i128::from(e.media_time) - mt_src != s {
             ed.fail(4, vid);
         }
@@ -533,6 +537,7 @@ impl<I: Iterator<Item = Result<Sample, isobmff::Error>>> Kept<I> {
             let decided = match self.samples.next() {
                 Some(s) => {
                     let s = s.map_err(boxes::iso_err)?;
+                    // A u64 plus an i32 in i128: no overflow.
                     let pts = i128::from(s.dts) + i128::from(s.cto);
                     self.order.push(pts)?.and_then(|p| self.keep.push(p))
                 }
@@ -610,6 +615,7 @@ impl Ranks {
         at: Option<i64>,
     ) -> Result<(), Error> {
         if let Some(q) = kept.at(self.rank)? {
+            // Each a u64 plus an i32 in i128: no overflow.
             let d = c - q;
             let c0 = *self.c0.get_or_insert(d);
             if d != c0 || c0 < 0 {
@@ -668,8 +674,8 @@ mod tests {
         assert_eq!(end([(big, 0, 0)], 600, true), Ok(big));
     }
 
-    // The timing checks: the P10 vectors of rate design section 7.3 and the section 2.6 rows
-    // E1, E8, E10 and E13 as files.
+    // The timing checks: the vectors of rate design section 7.3 and the section 2.6 rows E1,
+    // E8, E10 and E13 as files.
 
     use crate::boxes::build::{
         RATE1 as R1, Timed, be, bx, entry, fbx, frag, head, mp4a, mvex, mvhd, trak_timed,
@@ -764,7 +770,8 @@ mod tests {
         [head(256), bx(b"moov", &moov.concat()), frags.concat()].concat()
     }
 
-    /// The P10 source: `ts` 600, `stts` and `ctts` 10 (`pts` 10 to 50, `p_end` 60).
+    /// The source of the rate design section 7.3 vector: `ts` 600, `stts` and `ctts` 10 (`pts`
+    /// 10 to 50, `p_end` 60).
     fn v_source(mvhd_ts: u32, edits: Edits, tkhd: u32) -> Vec<u8> {
         let mut t = video(600, &[10; 5], Some(&[10; 5][..]));
         t.edits = edits.to_vec();
@@ -772,10 +779,11 @@ mod tests {
         file(mvhd_ts, &[&t], &[])
     }
 
-    /// The P10 copy's composition offsets: `dts` 0, 10, 20, 30, 40 and `cts` 20, 60, 40, 30, 50.
+    /// The composition offsets of the section 7.3 vector copy: `dts` 0, 10, 20, 30, 40 and `cts`
+    /// 20, 60, 40, 30, 50.
     const CTOS: [i32; 5] = [20, 50, 20, 0, 10];
 
-    /// The P10 copy track: `hvc1` at `ts` 600, fragmented, `mdhd` 50.
+    /// The section 7.3 vector copy track: `hvc1` at `ts` 600, fragmented, `mdhd` 50.
     fn v_track(edits: Edits, tkhd: u32) -> Timed {
         let mut t = frag_track(video(600, &[], None), 50);
         t.edits = edits.to_vec();
@@ -788,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn p10_vector() {
+    fn section_7_3_vector() {
         let src = v_source(600, &[], 0);
         let copy = v_copy(600, &v_track(&[(60, 10, R1)], 0), 0, &[10; 5], &CTOS);
         let t = go(&src, &copy, true).unwrap();
@@ -880,13 +888,14 @@ mod tests {
         assert_eq!(t.edit_list.summary, [1 << 4, 1]);
     }
 
-    /// A source with the P10 video and the audio track `a`.
+    /// A source with the section 7.3 vector video and the audio track `a`.
     fn av_source(mvhd_ts: u32, a: &Timed) -> Vec<u8> {
         let v = video(600, &[10; 5], Some(&[10; 5][..]));
         file(mvhd_ts, &[&v, a], &[])
     }
 
-    /// A copy with the P10 video (edit `(sd, 10)`) and the audio track `a` from `start`.
+    /// A copy with the section 7.3 vector video (edit `(sd, 10)`) and the audio track `a` from
+    /// `start`.
     fn with_audio(mvhd_ts: u32, sd: u32, a: &Timed, start: u64) -> Vec<u8> {
         let v = v_track(&[(sd, 10, R1)], 0);
         let a = frag_track(a.clone(), 3072);
@@ -1000,6 +1009,19 @@ mod tests {
         m.entry = entry(b"av01", &[]);
         let copy = file(600, &[&m], &[]);
         assert_eq!(go(&src, &copy, true).unwrap().pts.summary, [1 << 4, -1]);
+    }
+
+    #[test]
+    fn av01_copy_with_a_damaged_tail() {
+        // A box size past the end after the last fragment: isobmff-rs reports a tail, and the
+        // `trun` walk stops there.
+        let src = file(600, &[&video(600, &[10; 5], None)], &[]);
+        let mut t = v_track(&[], 0);
+        t.entry = entry(b"av01", &[]);
+        let mut copy = file(600, &[&t], &[run(1, 0, &[10; 5], None)]);
+        copy.extend([0xFF; 12]);
+        let r = go(&src, &copy, true).unwrap();
+        assert!(all_pass(&r), "{r:?}");
     }
 
     #[test]
