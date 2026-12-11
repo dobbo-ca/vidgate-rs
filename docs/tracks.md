@@ -283,8 +283,10 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
   identity and an audio matrix; each `colr` bit; each `entry` bit, including a `dvvC` that also
   fails `dolby`, no `av1C`, and a `clap` of 3832/3 that passes at 1916/3; each `aperture` bit;
   the metadata paths of a changed `udta`, an added `moov` `uuid`, the audio entry and `sgpd`, a
-  source `tref`, a source `stbl` box that is not a table, an audio `vmhd`, an `smhd` with another balance, a short one and a second one, and a `minf` `hdlr`, an `iods` and a `pnot` in the copy (padding inside a track, an `smhd` of the same balance and the last three in the
-  source pass); each `sidx` bit, and a wrong timescale, `first_offset` 4, a reference count of
+  source `tref`, a source `stbl` box that is not a table, an audio `vmhd`, an `smhd` with another
+  balance, a short one and a second one, and a `minf` `hdlr`, an `iods` and a `pnot` in the copy
+  (in the source these last three pass, as do padding inside a track and an `smhd` of the same
+  balance); each `sidx` bit, and a wrong timescale, `first_offset` 4, a reference count of
   1 for 2 `moof` boxes, the first `referenced_size` 1 more or 1 less, a second `sidx` at the end
   of the file, the one `sidx` after the `moof` boxes and a first video sample that is not sync.
 - `scale` rounds half up: a `clef` width of 1916.0 from 1920 to 1280 is `0x04FD5555`
