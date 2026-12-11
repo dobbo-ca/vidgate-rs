@@ -140,7 +140,11 @@ fn rows<'a>(
     cancel: &AtomicBool,
     mut f: impl FnMut(usize, Row<'a>),
 ) -> Result<(), Error> {
-    let max_depth = if matches!(p.samples, Samples::U8(_)) { 8 } else { 16 };
+    let max_depth = if matches!(p.samples, Samples::U8(_)) {
+        8
+    } else {
+        16
+    };
     if !(8..=max_depth).contains(&p.depth) || p.stride < p.width {
         return Err(Error::SizeMismatch);
     }
