@@ -49,7 +49,13 @@ mod boxes;
 pub mod census;
 mod dolby;
 pub mod entry;
+// The source picture hash of the reference path (`docs/reference.md`); its caller comes with
+// the reference source path (step 2 of that plan).
+#[allow(dead_code)]
+mod hash;
 pub mod level;
+#[allow(dead_code)]
+mod md5;
 pub mod rate;
 pub mod record;
 pub mod scale;
