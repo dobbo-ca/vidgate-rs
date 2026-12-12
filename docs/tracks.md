@@ -329,7 +329,7 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
   no description, and of version 1 are `Malformed`; an entry with no `chan` passes; versions 1
   and 2, and an `esds` in a `wave`; the `AudioSpecificConfig` escapes `[0xF9, 0x46, 0x40]` and
   `[0x17, 0x80, 0x5D, 0xC0, 0x10]` both read configuration 2. `tracks::check` of a source with
-  the 0x3F bitmap returns `Unsupported(Codec)` before the copy is read.
+  the 0x3F bitmap returns `Unsupported(AudioCodec)` before the copy is read.
 - The HEVC NAL and AV1 OBU scans; `BoxPath` printing (types with a NUL, `"`, `\`, `/`, `#` or
   `@` in hex); `max_alloc` 0, the budget one byte below what the check needs, and the cancel
   flag.

@@ -177,7 +177,10 @@ pub(crate) struct Source {
 /// `Unsupported(SampleEntryBox)` for an entry size other than the SPS's cropped size;
 /// `Unsupported(Size)` for [`scale::size`]; `Unsupported(SampleEntryBox)` for an entry that the
 /// sample-entry walk fails (`entry::Fail`); the `hvcC` arrays: a record or a parameter set id
-/// that does not parse `Malformed`. These run before the copy is read. Then the source walks:
+/// that does not parse `Malformed`; last, `Unsupported(AudioCodec)` for an audio `mp4a` entry
+/// whose `chan` order differs from its `esds` (`docs/tracks.md`, source check 10), `Malformed`
+/// for a `chan` that is not version 0 or not 24 + 20n bytes. These run before the copy is read.
+/// Then the source walks:
 /// the [`timing::check`] source errors of its first walk (`Unsupported(Timing)`,
 /// `Unsupported(EditList)`); and in the SEI scan of each sample, `Malformed` for a NAL unit
 /// length, header or parameter set id that does not parse or a slice whose PPS or SPS is
