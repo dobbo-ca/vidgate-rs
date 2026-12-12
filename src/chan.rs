@@ -12,7 +12,7 @@ use crate::boxes;
 use crate::timing::is_audio;
 use crate::{Error, Feature};
 
-const CODEC: Error = Error::Unsupported(Feature::Codec);
+const AUDIO: Error = Error::Unsupported(Feature::AudioCodec);
 
 /// Applies the rule to every `mp4a` entry of every audio track of `src`. An entry larger than
 /// `budget` is [`Error::LimitExceeded`].
@@ -49,7 +49,7 @@ fn entry(b: &[u8]) -> Result<(), Error> {
     let chan = match (chans.next(), chans.next()) {
         (None, _) => return Ok(()),
         (Some((_, c)), None) => c,
-        _ => return Err(CODEC),
+        _ => return Err(AUDIO),
     };
     let n = u32_at(chan, 20)
         .and_then(|n| usize::try_from(n).ok())
@@ -78,11 +78,11 @@ fn entry(b: &[u8]) -> Result<(), Error> {
         .and_then(asc)
         .and_then(channel_config)
         .and_then(config_order)
-        .ok_or(CODEC)?;
+        .ok_or(AUDIO)?;
     if agrees(chan, order) {
         Ok(())
     } else {
-        Err(CODEC)
+        Err(AUDIO)
     }
 }
 
@@ -253,31 +253,31 @@ mod tests {
     #[test]
     fn order_of_the_configuration() {
         // The ffmpeg 5.1 MOV: configuration 6 and the bitmap 0x3F, labels 1 to 6.
-        assert_eq!(v0(6, &chan(0x0001_0000, 0x3F, &[])), Err(CODEC));
+        assert_eq!(v0(6, &chan(0x0001_0000, 0x3F, &[])), Err(AUDIO));
         assert_eq!(v0(6, &chan(0x007C_0006, 0, &[])), Ok(()));
         assert_eq!(v0(2, &chan(0x0065_0002, 0, &[])), Ok(()));
         assert_eq!(v0(2, &chan(0x0001_0000, 3, &[])), Ok(()));
-        assert_eq!(v0(2, &chan(0x0001_0000, 0x4_0003, &[])), Err(CODEC));
+        assert_eq!(v0(2, &chan(0x0001_0000, 0x4_0003, &[])), Err(AUDIO));
         assert_eq!(v0(6, &chan(0, 0, &[3, 1, 2, 5, 6, 4])), Ok(()));
-        assert_eq!(v0(6, &chan(0, 0, &[1, 2, 3, 4, 5, 6])), Err(CODEC));
-        assert_eq!(v0(6, &chan(0x007F_0008, 0, &[])), Err(CODEC));
-        assert_eq!(v0(6, &chan(0x1234_5678, 0, &[])), Err(CODEC));
+        assert_eq!(v0(6, &chan(0, 0, &[1, 2, 3, 4, 5, 6])), Err(AUDIO));
+        assert_eq!(v0(6, &chan(0x007F_0008, 0, &[])), Err(AUDIO));
+        assert_eq!(v0(6, &chan(0x1234_5678, 0, &[])), Err(AUDIO));
         assert_eq!(v0(1, &chan(0, 0, &[42])), Ok(()));
-        assert_eq!(v0(2, &chan(0, 0, &[42, 1])), Err(CODEC));
+        assert_eq!(v0(2, &chan(0, 0, &[42, 1])), Err(AUDIO));
     }
 
     #[test]
     fn refused_without_a_configuration() {
         let stereo = chan(0x0065_0002, 0, &[]);
-        assert_eq!(v0(0, &stereo), Err(CODEC));
-        assert_eq!(v0(8, &stereo), Err(CODEC));
+        assert_eq!(v0(0, &stereo), Err(AUDIO));
+        assert_eq!(v0(8, &stereo), Err(AUDIO));
         let no_esds = mp4a_with(0, from_ref(&stereo));
-        assert_eq!(entry(&no_esds), Err(CODEC));
+        assert_eq!(entry(&no_esds), Err(AUDIO));
         let two = [esds_asc(&lc(2)), esds_asc(&lc(2)), stereo.clone()];
-        assert_eq!(entry(&mp4a_with(0, &two)), Err(CODEC));
+        assert_eq!(entry(&mp4a_with(0, &two)), Err(AUDIO));
         let twin = [esds_asc(&lc(2)), stereo.clone(), stereo];
-        assert_eq!(entry(&mp4a_with(0, &twin)), Err(CODEC));
-        assert_eq!(v0(2, &chan(0, 0, &[])), Err(CODEC));
+        assert_eq!(entry(&mp4a_with(0, &twin)), Err(AUDIO));
+        assert_eq!(v0(2, &chan(0, 0, &[])), Err(AUDIO));
     }
 
     #[test]
@@ -309,9 +309,9 @@ mod tests {
         let bad = chan(0x0001_0000, 0x3F, &[]);
         let good = chan(0x007C_0006, 0, &[]);
         let v1 = [wave.clone(), bad.clone()];
-        assert_eq!(entry(&mp4a_with(1, &v1)), Err(CODEC));
+        assert_eq!(entry(&mp4a_with(1, &v1)), Err(AUDIO));
         let v2 = [es.clone(), bad];
-        assert_eq!(entry(&mp4a_with(2, &v2)), Err(CODEC));
+        assert_eq!(entry(&mp4a_with(2, &v2)), Err(AUDIO));
         let v1 = [wave, good.clone()];
         assert_eq!(entry(&mp4a_with(1, &v1)), Ok(()));
         let v2 = [es, good];

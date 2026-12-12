@@ -211,7 +211,7 @@ struct Source<'m> {
 /// `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read; then, in one walk of the top-level
 /// boxes, `Unsupported(SampleTable)` for a `minf` `hdlr` that is not a QuickTime data handler
 /// (`dhlr`) and [`Error::Malformed`] for one too short to say or a damaged tail; last,
-/// `Unsupported(Codec)` for an audio `mp4a` entry whose `chan` order differs from its `esds`
+/// `Unsupported(AudioCodec)` for an audio `mp4a` entry whose `chan` order differs from its `esds`
 /// channel order (`docs/tracks.md`, source check 10; [`Error::Malformed`] for a `chan` that is
 /// not version 0 or not 24 + 20n bytes). These run before the copy is read. For
 /// either file: [`Error::Container`], [`Error::Malformed`] (the own reader),
@@ -2266,7 +2266,10 @@ mod tests {
         };
         // Configuration 6 with the bitmap 0x3F, as an ffmpeg 5.1 MOV has: refused, before the
         // copy is read. With the 5.1 tag the source passes the rule.
-        assert_eq!(go(&with(0x0001_0000, 0x3F), &good), Err(CODEC));
+        assert_eq!(
+            go(&with(0x0001_0000, 0x3F), &good),
+            Err(Error::Unsupported(Feature::AudioCodec))
+        );
         assert!(go(&with(0x007C_0006, 0), &good).is_ok());
     }
 

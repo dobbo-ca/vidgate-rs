@@ -593,7 +593,7 @@ pub(crate) fn source_checks<R: Read + Seek>(
         cropped: size,
         position,
     };
-    chan::check(r, src, budget, cancel)?;
+    chan::check(r, src, cap.saturating_sub(scan.held()), cancel)?;
     Ok((s, scan, bytes))
 }
 

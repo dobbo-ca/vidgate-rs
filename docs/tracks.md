@@ -80,15 +80,16 @@ record's JSON as it is.
    tile the file (a damaged tail): `Malformed`.
 10. An audio `mp4a` entry (version 0, 1 or 2) with a direct `chan` child whose channel order
     differs from the default order of the `channelConfiguration` in its `esds`:
-    `Unsupported(Codec)`. A `chan` that agrees is copied unchanged, and an entry with no `chan`
+    `Unsupported(AudioCodec)`. A `chan` that agrees is copied unchanged, and an entry with no `chan`
     is not checked. Two direct `chan` children, a configuration of 0 or 8 and above, or an
     `esds` (a direct child or in a `wave`; not exactly one) that does not read to a
-    configuration, with a `chan` present, are also `Unsupported(Codec)`; a `chan` that is not
+    configuration, with a `chan` present, are also `Unsupported(AudioCodec)`; a `chan` that is not
     version 0 or not 24 + 20n bytes is `Malformed`. AVFoundation reads a `chan` in a QuickTime
     source and ignores it in the ISO copy, so the copy would play on other speakers. The order
     is that of the labels: tag 0 descriptions (label 42 is C for configuration 1), the bitmap
     layout 0x00010000 (bits 0 to 17 ascending are labels 1 to 18, a higher bit disagrees), or
-    one of the layout tags 0x00640001 to 0x007C0006, 0x008E0007 and 0x007F0008 (any other tag
+    one of the layout tags 0x00640001, 0x00650002, 0x00720003, 0x00740004, 0x00780005,
+    0x007C0006, 0x008E0007 and 0x007F0008 (any other tag
     disagrees), against 1: C; 2: L R; 3: C L R; 4: C L R Cs; 5: C L R Ls Rs; 6: C L R Ls Rs LFE;
     7: C Lc Rc L R Ls Rs LFE (CoreAudio labels). `av1::check` runs the same rule, as the last of
     its source checks before the copy is read.

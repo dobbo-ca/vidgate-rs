@@ -92,7 +92,7 @@ error in a late sample is always an `Err`.
     picture, as below.
 
 Last of these, the `chan` rule of `docs/tracks.md` (source check 10) for each audio `mp4a`
-entry of the source: `Unsupported(Codec)`, or `Malformed` for a `chan` the own reader cannot
+entry of the source: `Unsupported(AudioCodec)`, or `Malformed` for a `chan` the own reader cannot
 read.
 
 All of them run before the copy is read. The expected `chroma_sample_position` is 2
