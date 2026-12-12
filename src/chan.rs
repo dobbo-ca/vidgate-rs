@@ -211,8 +211,7 @@ fn descriptor(b: &[u8], tag: u8) -> Option<&[u8]> {
 /// The boxes of `b` with a 32-bit size, as `(type, whole box)`, up to the first bytes that are
 /// not one.
 fn kids(b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
-    std::iter::successors(split(b), |&(_, _, rest)| split(rest))
-        .map(|(k, whole, _)| (k, whole))
+    std::iter::successors(split(b), |&(_, _, rest)| split(rest)).map(|(k, whole, _)| (k, whole))
 }
 
 /// The first box of `b` with a 32-bit size: its type, the whole box and the bytes after it.
