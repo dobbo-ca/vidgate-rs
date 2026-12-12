@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use isobmff::{Clap, Colr, Extent, FourCc, Movie, Sample, SampleEntry, Tapt, Track};
 
 use crate::boxes::{self, Children, Header, Shared};
+use crate::chan;
 use crate::dolby::Scan;
 use crate::entry::{self, Child, EntryCheck, Fail};
 use crate::timing::{Fails, SKIPPED, edit_kept, int, is_audio, lead, movie, shape};
@@ -209,8 +210,10 @@ struct Source<'m> {
 /// on a track that is not video in a movie of timescale 0; [`Error::Malformed`] for an `mvhd`,
 /// `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read; then, in one walk of the top-level
 /// boxes, `Unsupported(SampleTable)` for a `minf` `hdlr` that is not a QuickTime data handler
-/// (`dhlr`) and [`Error::Malformed`] for one too short to say or a damaged tail. These run
-/// before the copy is read. For
+/// (`dhlr`) and [`Error::Malformed`] for one too short to say or a damaged tail; last,
+/// `Unsupported(Codec)` for an audio `mp4a` entry whose `chan` order differs from its `esds`
+/// channel order (`docs/tracks.md`, source check 10; [`Error::Malformed`] for a `chan` that is
+/// not version 0 or not 24 + 20n bytes). These run before the copy is read. For
 /// either file: [`Error::Container`], [`Error::Malformed`] (the own reader),
 /// [`Error::LimitExceeded`], [`Error::Cancelled`], [`Error::Io`].
 pub fn check<S: Read + Seek, C: Read + Seek>(
@@ -514,6 +517,7 @@ fn source_checks<'m, S: Read + Seek, C>(
             return Err(SAMPLE_TABLE);
         }
     }
+    chan::check(&mut r, src, *budget, io.cancel)?;
     Ok(Source { video, walk, size })
 }
 
@@ -1933,8 +1937,9 @@ fn list<R: Read + Seek>(
 mod tests {
     use super::*;
     use crate::boxes::build::{
-        Dim, Extra, RATE1, Timed, be, bx, cat, entry as visual, fbx, frag, head_bytes, hvcc, moov,
-        mp4a, mvex, nclc, nclx, sbgp_box, sgpd, t35, tapt, trak_extra, udta_meta,
+        Dim, Extra, RATE1, Timed, be, bx, cat, chan, entry as visual, esds_asc, fbx, frag,
+        head_bytes, hvcc, moov, mp4a, mp4a_with, mvex, nclc, nclx, sbgp_box, sgpd, t35, tapt,
+        trak_extra, udta_meta,
     };
     use std::io::Cursor;
     use std::slice::from_ref;
@@ -2243,6 +2248,26 @@ mod tests {
             item_count: 0,
         };
         assert_eq!(go(&src, &copy(&src)), Ok(want));
+    }
+
+    #[test]
+    fn source_chan() {
+        let good = copy(&source());
+        let with = |layout: u32, bitmap: u32| {
+            let children = [esds_asc(&[0x12, 0x30]), chan(layout, bitmap, &[])];
+            let audio = Timed {
+                entry: mp4a_with(0, &children),
+                ..audio()
+            };
+            file(&[
+                trak_extra(&video(&kids()), &video_extra()),
+                trak_extra(&audio, &audio_extra()),
+            ])
+        };
+        // Configuration 6 with the bitmap 0x3F, as an ffmpeg 5.1 MOV has: refused, before the
+        // copy is read. With the 5.1 tag the source passes the rule.
+        assert_eq!(go(&with(0x0001_0000, 0x3F), &good), Err(CODEC));
+        assert!(go(&with(0x007C_0006, 0), &good).is_ok());
     }
 
     #[test]

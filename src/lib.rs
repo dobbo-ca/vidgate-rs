@@ -48,6 +48,7 @@
 pub mod av1;
 mod boxes;
 pub mod census;
+mod chan;
 // The conversion to the SSIMULACRA2 input (`docs/reference.md`, step 3). Its caller, the scoring
 // of `reference::check` inside `check_av1`, comes with step 4 of that plan.
 #[allow(dead_code)]
@@ -217,7 +218,9 @@ pub enum Feature {
     DolbyVision,
     /// A video sample entry other than HEVC, AVC or AV1, or an HEVC entry without a readable
     /// `hvcC`; for [`av1::check`], any source entry other than HEVC, or an HEVC extension hevc-rs
-    /// does not read.
+    /// does not read; for a source `mp4a` entry with a `chan` box whose channel order differs
+    /// from the default order of the `esds` channel configuration, or that cannot be compared
+    /// with it (`docs/tracks.md`, source check 10).
     Codec,
     /// An HEVC source that is not 4:2:0 at 8 or 10 bits with equal luma and chroma depths, uses a
     /// range extension tool, or is not Main, Main 10, Main Intra or Main 10 Intra; for

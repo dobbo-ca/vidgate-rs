@@ -15,6 +15,7 @@ use ::av1::{FrameFacts, HeaderReader, SequenceFacts, UnitFacts};
 use isobmff::{Av1c, Btrt, Colr, Extent, Movie, PropValue, SampleEntry, Track};
 
 use crate::boxes::{self, Shared};
+use crate::chan;
 use crate::level::{self, Av1Level, Codec};
 use crate::rate::{self, Gaps, Keep, Order};
 use crate::timing::{self, Fails, SKIPPED, int, movie};
@@ -592,6 +593,7 @@ pub(crate) fn source_checks<R: Read + Seek>(
         cropped: size,
         position,
     };
+    chan::check(r, src, budget, cancel)?;
     Ok((s, scan, bytes))
 }
 

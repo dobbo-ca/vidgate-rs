@@ -91,6 +91,10 @@ error in a late sample is always an `Err`.
     pictures that use them (below); the messages of each prefix SEI NAL unit wait for the first
     picture, as below.
 
+Last of these, the `chan` rule of `docs/tracks.md` (source check 10) for each audio `mp4a`
+entry of the source: `Unsupported(Codec)`, or `Malformed` for a `chan` the own reader cannot
+read.
+
 All of them run before the copy is read. The expected `chroma_sample_position` is 2
 for a chroma sample location type of 2 and 1 otherwise (`scale::siting`). Then, as the source is
 walked:
