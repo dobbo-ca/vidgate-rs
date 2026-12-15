@@ -14,6 +14,7 @@ use crate::boxes::{self, Children, Header, Shared};
 use crate::chan;
 use crate::dolby::Scan;
 use crate::entry::{self, Child, EntryCheck, Fail};
+use crate::other;
 use crate::timing::{Fails, SKIPPED, edit_kept, int, is_audio, lead, movie, shape};
 use crate::{Check, Error, Feature, Limits};
 
@@ -52,7 +53,9 @@ const NON_SYNC: u32 = 0x0001_0000;
 pub struct Tracks {
     /// The tracks. Bits: 0 the track count; 1 a track id of one file missing from the other;
     /// 2 a handler; 3 not exactly one copy video track with the source video id; 4 a sample
-    /// table or sample group box on the copy video track.
+    /// table or sample group box on the copy video track; 5 the copy's track ids in file order
+    /// are not the video id, then the ids of the source tracks that are not video in the
+    /// source's order.
     pub tracks: Check,
     /// The samples of each track that is not video. Bits: 0 the count; 1 the bytes; 2 a duration
     /// or composition offset; 3 a decode time; 4 the sample flags; 5 the sample entry index;
@@ -210,10 +213,14 @@ struct Source<'m> {
 /// on a track that is not video in a movie of timescale 0; [`Error::Malformed`] for an `mvhd`,
 /// `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read; then, in one walk of the top-level
 /// boxes, `Unsupported(SampleTable)` for a `minf` `hdlr` that is not a QuickTime data handler
-/// (`dhlr`) and [`Error::Malformed`] for one too short to say or a damaged tail; last,
+/// (`dhlr`) and [`Error::Malformed`] for one too short to say or a damaged tail;
 /// `Unsupported(AudioCodec)` for an audio `mp4a` entry whose `chan` order differs from its `esds`
 /// channel order (`docs/tracks.md`, source check 10; [`Error::Malformed`] for a `chan` that is
-/// not version 0 or not 24 + 20n bytes). These run before the copy is read. For
+/// not version 0 or not 24 + 20n bytes); last, `Unsupported(TrackType)`,
+/// `Unsupported(SampleEntryBox)`, `Unsupported(Container)` or `Unsupported(Timing)` for a track
+/// that is not video and that the copy cannot carry as audio, `meta` or `tmcd`, and
+/// `Unsupported(Container)` or [`Error::Malformed`] for a `tref` (`docs/tracks.md`, source check
+/// 11). These run before the copy is read. For
 /// either file: [`Error::Container`], [`Error::Malformed`] (the own reader),
 /// [`Error::LimitExceeded`], [`Error::Cancelled`], [`Error::Io`].
 pub fn check<S: Read + Seek, C: Read + Seek>(
@@ -266,6 +273,12 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         && (listed(&c.other_boxes, &TABLES) || listed(&c.other_boxes, &GROUPS))
     {
         tr.fail(4, id(c));
+    }
+    // The copy writes the video track, then the others in the source's order.
+    let ids = dst.tracks.iter().map(|t| t.id);
+    let others = src.tracks.iter().map(|t| t.id).filter(|&i| i != video.id);
+    if !ids.eq(std::iter::once(video.id).chain(others)) {
+        tr.fail(5, None);
     }
 
     // Samples of the tracks that are not video, and their `mdhd` durations.
@@ -518,6 +531,7 @@ fn source_checks<'m, S: Read + Seek, C>(
         }
     }
     chan::check(&mut r, src, *budget, io.cancel)?;
+    other::check(&mut r, src, *budget, io.cancel)?;
     Ok(Source { video, walk, size })
 }
 
@@ -2047,6 +2061,23 @@ mod tests {
         }
     }
 
+    /// A time code track: the samples of [`audio`] with one `tmcd` entry.
+    fn tmcd() -> Timed {
+        Timed {
+            handler: *b"tmcd",
+            entry: bx(b"tmcd", &[0, 0, 0, 0, 0, 0, 0, 1]),
+            ..audio()
+        }
+    }
+
+    /// The `gmhd` media header of [`tmcd`].
+    fn tmcd_extra() -> Extra {
+        Extra {
+            minf: vec![bx(b"gmhd", &fbx(b"gmin", 0, &[0; 12]))],
+            ..Extra::default()
+        }
+    }
+
     /// A file of `traks` whose samples are four HEVC samples of one IDR NAL unit (both tracks
     /// read the same bytes), with a `moov` `udta`, then a top-level `uuid` and `free`.
     fn file(traks: &[Vec<u8>]) -> Vec<u8> {
@@ -2421,7 +2452,7 @@ mod tests {
         let src = source();
         let c = file(&[trak_extra(&audio(), &audio_extra())]);
         let t = go(&src, &c).unwrap();
-        assert_eq!(t.tracks, fails(0b1011, 1));
+        assert_eq!(t.tracks, fails(0b10_1011, 1));
         for x in [t.colour, t.entry, t.aperture, t.sidx, t.dolby] {
             assert_eq!(x, SKIPPED);
         }
@@ -2533,15 +2564,60 @@ mod tests {
         let k = kids();
         let alone = file(&[trak_extra(&video(&k), &video_extra())]);
         // A copy track the source has not, and a source track the copy has not.
-        assert_eq!(go(&alone, &copy(&src)).unwrap().tracks, fails(0b11, 2));
-        assert_eq!(go(&src, &copy(&alone)).unwrap().tracks, fails(0b11, 2));
+        assert_eq!(go(&alone, &copy(&src)).unwrap().tracks, fails(0b10_0011, 2));
+        assert_eq!(go(&src, &copy(&alone)).unwrap().tracks, fails(0b10_0011, 2));
         // The copy video track under another id.
         let three = Timed { id: 3, ..video(&k) };
         let three = src_of(&three, &video_extra(), &audio(), &audio_extra());
-        assert_eq!(go(&src, &copy(&three)).unwrap().tracks, fails(0b1010, 1));
+        assert_eq!(go(&src, &copy(&three)).unwrap().tracks, fails(0b10_1010, 1));
         // An `sbgp` in a video `traf`: the first fragment's video `tfdt` renamed.
         let c = renamed(&copy(&src), b"tfdt", 0, b"sbgp");
         assert_eq!(go(&src, &c).unwrap().tracks, fails(16, 1));
+    }
+
+    /// A source with a time code track 2 and a `tref` of type `tmcd` to it in the video track.
+    fn with_time_code() -> Vec<u8> {
+        let tref = bx(b"tref", &bx(b"tmcd", &be(&[2])));
+        let x = Extra {
+            trak: vec![tapt(&DIMS), tref],
+            ..video_extra()
+        };
+        src_of(&video(&kids()), &x, &tmcd(), &tmcd_extra())
+    }
+
+    /// `f` with its first two `trak` boxes in the other order.
+    fn swapped(f: &[u8]) -> Vec<u8> {
+        let size = |p: usize| u32::from_be_bytes(f[p..p + 4].try_into().unwrap()) as usize;
+        let (a, b) = (find(f, b"trak", 0) - 4, find(f, b"trak", 1) - 4);
+        let (ea, eb) = (a + size(a), b + size(b));
+        [&f[..a], &f[b..eb], &f[ea..b], &f[a..ea], &f[eb..]].concat()
+    }
+
+    #[test]
+    fn time_code_track_and_tref() {
+        let src = with_time_code();
+        let good = copy(&src);
+        let t = go(&src, &good).unwrap();
+        assert_eq!(t.tracks, ok(0, 0));
+        assert_eq!(t.samples, ok(0, 0));
+        assert_eq!(t.headers, ok(0, 0));
+        assert_eq!(t.rotation, ok(2, 0));
+        assert!(t.metadata.pass && t.unequal.is_empty());
+        // The two tracks of the copy in the other order: only the order differs.
+        let t = go(&src, &swapped(&good)).unwrap();
+        assert_eq!(t.tracks, fails(32, 0));
+        assert_eq!(t.samples, ok(0, 0));
+        // A changed `gmhd` byte and a copy without the `tref` are one unequal path each.
+        let mut c = good.clone();
+        let p = find(&c, b"gmin", 0);
+        c[p + 8] ^= 1;
+        let t = go(&src, &c).unwrap();
+        assert!(!t.metadata.pass);
+        assert_eq!(paths(&t.unequal), ["moov/trak@2/mdia/minf/gmhd#0"]);
+        let plain = src_of(&video(&kids()), &video_extra(), &tmcd(), &tmcd_extra());
+        let t = go(&src, &copy(&plain)).unwrap();
+        assert!(!t.metadata.pass);
+        assert_eq!(paths(&t.unequal), ["moov/trak@1/tref#0"]);
     }
 
     #[test]
@@ -2573,24 +2649,23 @@ mod tests {
         };
         let five = src_of(&video(&kids()), &video_extra(), &five, &Extra::default());
         assert_eq!(go(&five, &copy(&five)).unwrap().samples, fails(1, 2));
-        // A track that is neither video nor audio, whose copy has an edit the source has not.
-        let text = |f: &[u8]| renamed(f, b"soun", 0, b"text");
+        // A time code track, which is not audio, whose copy has an edit the source has not.
+        let plain = src_of(&video(&kids()), &video_extra(), &tmcd(), &tmcd_extra());
         let edit = Timed {
             edits: vec![(10, 0, RATE1)],
-            ..audio()
+            ..tmcd()
         };
-        let edited = src_of(&video(&kids()), &video_extra(), &edit, &audio_extra());
-        assert_eq!(go(&text(&src), &text(&good)).unwrap().samples, ok(0, 0));
-        let t = go(&text(&src), &text(&copy(&edited))).unwrap();
+        let edited = src_of(&video(&kids()), &video_extra(), &edit, &tmcd_extra());
+        assert_eq!(go(&plain, &copy(&plain)).unwrap().samples, ok(0, 0));
+        let t = go(&plain, &copy(&edited)).unwrap();
         assert_eq!(t.samples, fails(256, 2));
         // Its edit keeps the source length of 10; 0 fails.
-        let source = text(&edited);
-        let mut c = text(&copy(&edited));
+        let mut c = copy(&edited);
         let p = find(&c, b"elst", 0);
         c[p + 15] = 10;
-        assert_eq!(go(&source, &c).unwrap().samples, ok(0, 0));
+        assert_eq!(go(&edited, &c).unwrap().samples, ok(0, 0));
         c[p + 15] = 0;
-        assert_eq!(go(&source, &c).unwrap().samples, fails(256, 2));
+        assert_eq!(go(&edited, &c).unwrap().samples, fails(256, 2));
     }
 
     /// `samples` bit 5 on a hand-built copy: an audio track of two `mp4a` entries whose three

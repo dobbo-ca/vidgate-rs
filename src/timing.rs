@@ -109,7 +109,8 @@ pub struct Timing {
     /// Edit lists. Bits: 0 the empty edit (a copy track has one exactly when its source has a
     /// lead, with the same duration); 1 movie timescale; 2 a video media rate not 1;
     /// 3 the video edit count; 4 the shift `S` or the video `media_time`; 5 the video
-    /// `segment_duration`; 6 the video `tkhd` duration; 7 an audio edit list.
+    /// `segment_duration`; 6 the video `tkhd` duration; 7 the edit list of an audio, timed
+    /// metadata or time code track.
     pub edit_list: Check,
     /// The first presented time of the video and of each source audio track.
     pub av_offset: Check,
@@ -138,10 +139,11 @@ const RING: usize = 18;
 /// fails and the other checks do not run.
 ///
 /// Errors, for the source: `Unsupported(Timing)` for a video timescale of 0, an empty edit
-/// before an edit at a `media_time` above 0 on the video or an audio track, a video empty edit
-/// with a shift `S` above 0 (the copy would carry `[(E, -1), (seg, S)]`; for an `av01` copy `S`
-/// is the source's `max(0, -p0)`), an empty edit on any track in a movie of timescale 0, and the
-/// [`end`] and [`rate::plan`] rules; `Unsupported(EditListRate)` for an edit of any track
+/// before an edit at a `media_time` above 0 on the video or an audio, timed metadata or time code
+/// track, a video empty edit with a shift `S` above 0 (the copy would carry
+/// `[(E, -1), (seg, S)]`; for an `av01` copy `S` is the source's `max(0, -p0)`), an empty edit
+/// on any track in a movie of timescale 0, an `mdhd` timescale of 0 on a track that is not video,
+/// and the [`end`] and [`rate::plan`] rules; `Unsupported(EditListRate)` for an edit of any track
 /// with a media rate other than 1; `Unsupported(EditList)` for an edit list other than one
 /// edit, or one empty edit and one edit, or for a track that is not video whose media ends at
 /// least one movie tick before its edit; `Unsupported(VideoTrackCount)` for no video track or
@@ -175,12 +177,16 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         let (e, last) = shape(&t.edits)?;
         // Only for its refusal of a movie timescale of 0.
         lead(e, t.timescale, src.timescale)?;
-        if (t.id == video.id || is_audio(t)) && last.is_some_and(|l| l.media_time > 0) && e > 0 {
+        if (t.id == video.id || is_copied(t)) && last.is_some_and(|l| l.media_time > 0) && e > 0 {
             return Err(TIMING);
         }
     }
     // An edit of any other track that its media does not fill, to a movie tick, is `EditList`.
     for t in src.tracks.iter().filter(|t| t.id != video.id) {
+        // `filled` would pass a timescale of 0.
+        if t.timescale == 0 {
+            return Err(TIMING);
+        }
         if !filled(t, src.timescale, &mut source, budget, cancel)? {
             return Err(Error::Unsupported(Feature::EditList));
         }
@@ -394,7 +400,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     {
         ed.fail(6, vid);
     }
-    for t in src.tracks.iter().filter(|t| is_audio(t)) {
+    for t in src.tracks.iter().filter(|t| is_copied(t)) {
         let Some(ct) = dst.track(t.id) else {
             continue;
         };
@@ -481,6 +487,12 @@ pub(crate) fn pass1<R: Read + Seek>(
 
 pub(crate) fn is_audio(t: &Track) -> bool {
     t.handler.0 == *b"soun"
+}
+
+/// A track the copy carries byte for byte after the video: audio, timed metadata (`meta`) or
+/// time code (`tmcd`).
+pub(crate) fn is_copied(t: &Track) -> bool {
+    matches!(&t.handler.0, b"soun" | b"meta" | b"tmcd")
 }
 
 fn rate_one(e: &Edit) -> bool {
@@ -1101,6 +1113,49 @@ mod tests {
         assert_eq!(t.edit_list.summary, [1 | (1 << 7), 2]);
         let t = go(&src, &copy(&[(25, -1, R1), (50, 0, R1)]), true).unwrap();
         assert_eq!(t.edit_list.summary, [1 | (1 << 7), 2]);
+    }
+
+    /// Track 2 of handler `handler` (`meta` or `tmcd`) with one entry: the samples and the
+    /// timescale `ts` of [`audio`].
+    fn copied(handler: &[u8; 4], ts: u32, edits: Edits) -> Timed {
+        let kind = if handler == b"meta" { b"mebx" } else { b"tmcd" };
+        Timed {
+            handler: *handler,
+            entry: bx(kind, &[0, 0, 0, 0, 0, 0, 0, 1]),
+            ..audio(ts, edits)
+        }
+    }
+
+    #[test]
+    fn timed_metadata_and_time_code_edits() {
+        for handler in [b"meta", b"tmcd"] {
+            let track = |edits: Edits| copied(handler, 48000, edits);
+            // An empty edit before an edit past media time 0 is refused, as for audio.
+            let led = av_source(1000, &track(&[(26, -1, R1), (0, 1024, R1)]));
+            assert_eq!(go(&led, &[0; 16], true), Err(TIMING));
+            // The copy keeps the edit of the source, and its length.
+            let src = av_source(600, &track(&[(20, 1024, R1)]));
+            let copy = |sd| with_audio(600, 60, &track(&[(sd, 1024, R1)]), 0);
+            let t = go(&src, &copy(20), true).unwrap();
+            assert!(all_pass(&t), "{t:?}");
+            for other in [0, 19, 21] {
+                let t = go(&src, &copy(other), true).unwrap();
+                assert_eq!(t.edit_list.summary, [1 << 7, 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn mdhd_timescale_of_0_on_a_track_that_is_not_video() {
+        let zero = |t: Timed| av_source(600, &Timed { ts: 0, ..t });
+        let tracks = [
+            audio(48000, &[]),
+            copied(b"meta", 48000, &[]),
+            copied(b"tmcd", 48000, &[]),
+        ];
+        for t in tracks {
+            assert_eq!(go(&zero(t), &[0; 16], true), Err(TIMING));
+        }
     }
 
     #[test]

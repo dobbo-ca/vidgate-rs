@@ -20,7 +20,7 @@ use crate::level::{self, Av1Level, Codec};
 use crate::rate::{self, Gaps, Keep, Order};
 use crate::timing::{self, Fails, SKIPPED, int, movie};
 use crate::tracks::is_video;
-use crate::{Check, Error, Feature, Limits, Params, entry, scale, sei};
+use crate::{Check, Error, Feature, Limits, Params, entry, other, scale, sei};
 
 const SAMPLE_ENTRY: Error = Error::Unsupported(Feature::SampleEntryBox);
 const CODEC: Error = Error::Unsupported(Feature::Codec);
@@ -177,9 +177,16 @@ pub(crate) struct Source {
 /// `Unsupported(SampleEntryBox)` for an entry size other than the SPS's cropped size;
 /// `Unsupported(Size)` for [`scale::size`]; `Unsupported(SampleEntryBox)` for an entry that the
 /// sample-entry walk fails (`entry::Fail`); the `hvcC` arrays: a record or a parameter set id
-/// that does not parse `Malformed`; last, `Unsupported(AudioCodec)` for an audio `mp4a` entry
+/// that does not parse `Malformed`; then `Unsupported(AudioCodec)` for an audio `mp4a` entry
 /// whose `chan` order differs from its `esds` (`docs/tracks.md`, source check 10), `Malformed`
-/// for a `chan` that is not version 0 or not 24 + 20n bytes. These run before the copy is read.
+/// for a `chan` that is not version 0 or not 24 + 20n bytes; last, source check 11 of
+/// `docs/tracks.md`: `Unsupported(TrackType)` for a track that is not video, audio, timed
+/// metadata (`meta` with a `mebx` entry) or time code (`tmcd` with a `tmcd` entry),
+/// `Unsupported(SampleEntryBox)` for a `meta` or `tmcd` track with other than one entry,
+/// `Unsupported(Timing)` for an `mdhd` timescale of 0 on a track that is not video,
+/// `Unsupported(Container)` for a box the copy does not carry in a `meta` or `tmcd` track, two
+/// `tref` boxes in a `trak` or a `tref` naming a track the source does not have, `Malformed` for
+/// a `tref` that does not read. These run before the copy is read.
 /// Then the source walks:
 /// the [`timing::check`] source errors of its first walk (`Unsupported(Timing)`,
 /// `Unsupported(EditList)`); and in the SEI scan of each sample, `Malformed` for a NAL unit
@@ -597,6 +604,7 @@ pub(crate) fn source_checks<R: Read + Seek>(
         position,
     };
     chan::check(r, src, cap.saturating_sub(scan.held()), cancel)?;
+    other::check(r, src, cap.saturating_sub(scan.held()), cancel)?;
     Ok((s, scan, bytes))
 }
 
