@@ -182,7 +182,7 @@ graph.
    - transfer 18 (HLG): BT.2100 HLG inverse OETF, then the OOTF for a 1000 cd/m2 display
      (system gamma 1.2, luminance `Ys` with the BT.2020 coefficients 0.2627, 0.6780, 0.0593,
      whatever the signalled primaries) with Lw = 1000, Lb = 0, and `L = Fd / 1000`;
-   - transfer 16 (PQ, a proposal under S2): the SMPTE ST 2084 / BT.2100 PQ EOTF per R, G and
+   - transfer 16 (PQ, a proposal): the SMPTE ST 2084 / BT.2100 PQ EOTF per R, G and
      B (no OOTF: PQ is display-referred), `m1 = 2610/16384`, `m2 = 2523/4096 * 128`,
      `c1 = 3424/4096`, `c2 = 2413/4096 * 32`, `c3 = 2392/4096 * 32`, peak 10 000 cd/m2, to
      absolute display light `Fd`; then `L = min(Fd, 1000) / 1000`. Known limit: differences
