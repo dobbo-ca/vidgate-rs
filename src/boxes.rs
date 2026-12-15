@@ -669,6 +669,39 @@ pub(crate) mod build {
         bx(b"mp4a", &body)
     }
 
+    /// A descriptor of `tag` around `body` (a size of one byte, so `body` is under 128 bytes).
+    fn descr(tag: u8, body: &[u8]) -> Vec<u8> {
+        let size = u8::try_from(body.len()).unwrap();
+        cat(&[&[tag, size][..], body])
+    }
+
+    /// An `esds` whose `AudioSpecificConfig` is `asc`.
+    pub(crate) fn esds_asc(asc: &[u8]) -> Vec<u8> {
+        let fixed = [0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let dsi = descr(5, asc);
+        let config = descr(4, &cat(&[&fixed[..], &dsi[..]]));
+        let es = descr(3, &cat(&[&[0, 1, 0][..], &config[..]]));
+        fbx(b"esds", 0, &es)
+    }
+
+    /// A `chan` of `tag` and `bitmap` with one description of each of `labels`.
+    pub(crate) fn chan(tag: u32, bitmap: u32, labels: &[u32]) -> Vec<u8> {
+        let n = u32::try_from(labels.len()).unwrap();
+        let mut body = be(&[tag, bitmap, n]);
+        for &l in labels {
+            body.extend(be(&[l, 0, 0, 0, 0]));
+        }
+        fbx(b"chan", 0, &body)
+    }
+
+    /// An `mp4a` entry of QuickTime sound description `version` (0, 1 or 2) with `children`.
+    pub(crate) fn mp4a_with(version: u8, children: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = vec![0u8; [28, 44, 64][usize::from(version)]];
+        body[7] = 1;
+        body[9] = version;
+        bx(b"mp4a", &[body, children.concat()].concat())
+    }
+
     /// A `trak` of track `id` with `handler`, one sample entry and the `stbl` tables.
     pub(crate) fn trak(id: u32, handler: &[u8; 4], entry: &[u8], tables: &[Vec<u8>]) -> Vec<u8> {
         let tkhd = fbx(

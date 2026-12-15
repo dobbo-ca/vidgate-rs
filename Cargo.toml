@@ -8,9 +8,9 @@ description = "A quality gate for video copies, in pure Rust: SSIMULACRA2 ported
 publish = false
 
 [dependencies]
-isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "058f9e3a6b8a96bc55dcf3d829bd1fad8acba93e" }
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "e385b5b94d984fb400438bbb1a7c3a301e702ce1" }
-hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "6b75585616d866bdf3fba89160142806df84f0fc" }
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "bfbd0fa1416e2c4a3de692be81c809fac7853b40" }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "efd4375ed880a39f16f0a37d7e88c6fbd7ffa246" }
+hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "a8d415ad0b6ec8e1cd68ab720524a484074ac720" }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b91c7b71d3557f8c15af8a565249d81" }
 
 [features]
