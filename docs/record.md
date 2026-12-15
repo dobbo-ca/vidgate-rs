@@ -101,10 +101,11 @@ A copy whose codecs strings cannot be read (Codecs, below) is a `copy_readable` 
 `[6, 1]`, like any other copy the crate's own reader cannot read: the strings name the copy, the
 pipeline's own output, so a copy that cannot be named is not one the pipeline should have made.
 A copy with no `av01` video track or no `av1C` therefore fails at step 6 even though `av1.config`
-would fail too; the record fails either way. The copy's audio entries are the source's bytes
-(`tracks.metadata` compares them), so step 6 first reads the audio strings of the source the
-same way and drops them: an audio entry of the source that cannot be read is an `Err`
-(`Malformed`), not a copy failure.
+would fail too; the record fails either way. The copy's audio entries are the source's bytes,
+or for an `mp4a` of version 1 or 2 its rewrite as version 0 (`tracks.metadata` compares them),
+so step 6 first reads the audio strings of the source the same way and drops them: an audio
+entry of the source that cannot be read is an `Err` (`Malformed`), not a copy failure. A copy
+entry of version 1 or 2 that the rewrite rule refuses is a copy failure.
 
 ## Pass rule
 
@@ -143,8 +144,9 @@ The RFC 6381 `codecs` strings of the copy, read with the crate's own box reader 
   is `08`, `10` (`high_bitdepth`) or `12` (`high_bitdepth` and `twelve_bit`, profile 2 only, as
   AV1 5.5.2). The `av1C` is the first `av1C` child after the 78 bytes of the visual sample entry
   fields, and is at least its 4 fixed bytes. Another video track is not read.
-- **Audio**, one string per audio track, in track order: an `mp4a` entry (version 0, the only
-  form the writer copies) whose `esds` is the first `esds` child after its 28 bytes of fields. The
+- **Audio**, one string per audio track, in track order: an `mp4a` entry (version 0, whose `esds` is
+  the first `esds` child after its 28 bytes of fields; an entry of version 1 or 2 is read from
+  its rewrite as version 0, `docs/tracks.md`, source check 10). The
   `esds` holds an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; its optional
   `dependsOn_ES_ID`, URL and `OCR_ES_Id` skipped), then a `DecoderConfigDescriptor` (tag 4,
   7.2.6.6) whose `objectTypeIndication` is the second element in two hex digits. For MPEG-4

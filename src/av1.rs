@@ -17,6 +17,7 @@ use isobmff::{Av1c, Btrt, Colr, Extent, Movie, PropValue, SampleEntry, Track};
 use crate::boxes::{self, Shared};
 use crate::chan;
 use crate::level::{self, Av1Level, Codec};
+use crate::mp4a;
 use crate::rate::{self, Gaps, Keep, Order};
 use crate::timing::{self, Fails, SKIPPED, int, movie};
 use crate::tracks::is_video;
@@ -177,8 +178,9 @@ pub(crate) struct Source {
 /// `Unsupported(SampleEntryBox)` for an entry size other than the SPS's cropped size;
 /// `Unsupported(Size)` for [`scale::size`]; `Unsupported(SampleEntryBox)` for an entry that the
 /// sample-entry walk fails (`entry::Fail`); the `hvcC` arrays: a record or a parameter set id
-/// that does not parse `Malformed`; then `Unsupported(AudioCodec)` for an audio `mp4a` entry
-/// whose `chan` order differs from its `esds` (`docs/tracks.md`, source check 10), `Malformed`
+/// that does not parse `Malformed`; then `Unsupported(AudioCodec)` for an audio `mp4a` entry of
+/// version 1 or 2 that cannot be written as an entry of version 0, or whose `chan` order
+/// differs from its `esds` (`docs/tracks.md`, source check 10), `Malformed`
 /// for a `chan` that is not version 0 or not 24 + 20n bytes; last, source check 11 of
 /// `docs/tracks.md`: `Unsupported(TrackType)` for a track that is not video, audio, timed
 /// metadata (`meta` with a `mebx` entry) or time code (`tmcd` with a `tmcd` entry),
@@ -603,6 +605,7 @@ pub(crate) fn source_checks<R: Read + Seek>(
         cropped: size,
         position,
     };
+    mp4a::check(r, src, cap.saturating_sub(scan.held()), cancel)?;
     chan::check(r, src, cap.saturating_sub(scan.held()), cancel)?;
     other::check(r, src, cap.saturating_sub(scan.held()), cancel)?;
     Ok((s, scan, bytes))
@@ -1359,7 +1362,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::boxes::build::{
         Bits, SPS, Sps, Timed, Vui, bx, entry as visual, escape, head_bytes, hvcc, hvcc_sps, moov,
-        nclc, nclx, trak_timed,
+        mp4a_with, nclc, nclx, trak_timed,
     };
     use crate::sei::tests::{bt2020, bt2020_av1, mdcv_bytes};
     use ::av1::{ColorInfo, EncodeOptions, Encoded, Image, Layout, VideoTiming};
@@ -1856,6 +1859,38 @@ pub(crate) mod tests {
             ..P24
         };
         assert!(check(Cursor::new(&src), Cursor::new(&copy), &edge, &L, &GO).is_ok());
+    }
+
+    /// An audio `mp4a` entry of version 1 that cannot be written as one of version 0 is refused
+    /// before the copy is read (`docs/plans/2026-12-14-quicktime-mp4a.md`).
+    #[test]
+    fn source_quicktime_mp4a() {
+        let copy = write(&source(), &spec(&enc()));
+        let audio = trak_timed(&Timed {
+            id: 2,
+            handler: *b"soun",
+            entry: mp4a_with(1, &[]),
+            ts: 48000,
+            edits: Vec::new(),
+            stts: vec![1024; 3],
+            ctts: None,
+            tkhd: 64,
+            mdhd: None,
+            size: 7,
+        });
+        let video = video_trak(1, visual(b"hvc1", &[hvcc_of(&SPS, &[])]));
+        let src = file(&[video, audio]);
+        let run = check(
+            Cursor::new(&src),
+            Cursor::new(copy.as_slice()),
+            &P24,
+            &L,
+            &GO,
+        );
+        assert_eq!(
+            run.map(|_| ()),
+            Err(Error::Unsupported(Feature::AudioCodec))
+        );
     }
 
     #[test]

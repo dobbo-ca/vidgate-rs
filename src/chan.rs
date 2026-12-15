@@ -143,7 +143,7 @@ fn config_order(config: u32) -> Option<&'static [u32]> {
 
 /// The `AudioSpecificConfig` in the `esds` box `b`, when its `DecoderConfigDescriptor` is of
 /// MPEG-4 audio (ISO/IEC 14496-1 7.2.6.5, 7.2.6.6).
-fn asc(b: &[u8]) -> Option<&[u8]> {
+pub(crate) fn asc(b: &[u8]) -> Option<&[u8]> {
     let es = descriptor(b.get(12..)?, 3)?;
     let flags = *es.get(2)?;
     let mut rest = es.get(3..)?;
@@ -178,7 +178,7 @@ fn channel_config(asc: &[u8]) -> Option<u32> {
 }
 
 /// The next `n` bits of `b` from bit `at`, most significant first.
-fn bits(b: &[u8], at: &mut usize, n: usize) -> Option<u32> {
+pub(crate) fn bits(b: &[u8], at: &mut usize, n: usize) -> Option<u32> {
     let mut v = 0u32;
     for _ in 0..n {
         let byte = *b.get(*at / 8)?;
@@ -210,7 +210,7 @@ fn descriptor(b: &[u8], tag: u8) -> Option<&[u8]> {
 
 /// The boxes of `b` with a 32-bit size, as `(type, whole box)`, up to the first bytes that are
 /// not one.
-fn kids(b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+pub(crate) fn kids(b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     std::iter::successors(split(b), |&(_, _, rest)| split(rest)).map(|(k, whole, _)| (k, whole))
 }
 
@@ -221,13 +221,13 @@ pub(crate) fn split(b: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
     Some((*whole.get(4..)?.first_chunk::<4>()?, whole, rest))
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+pub(crate) fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     b.get(at..)?
         .first_chunk::<2>()
         .map(|x| u16::from_be_bytes(*x))
 }
 
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     b.get(at..)?
         .first_chunk::<4>()
         .map(|x| u32::from_be_bytes(*x))
