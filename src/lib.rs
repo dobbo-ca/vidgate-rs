@@ -58,6 +58,7 @@ pub mod entry;
 mod hash;
 pub mod level;
 mod md5;
+mod other;
 pub mod rate;
 pub mod record;
 // The source side of the reference path (`docs/reference.md`, step 2). Its caller,
@@ -177,9 +178,10 @@ pub enum Error {
 pub enum Feature {
     /// Timescale 0, a presentation time outside `i64`, a reorder deeper than 16 frames, an end
     /// of the source before the last presentation time (or at or before 0 with no edit list), or
-    /// an empty edit (`E > 0`) before a video or audio edit that starts past media time 0, or
-    /// before a video with a shift `S` above 0 (for an `av01` copy the source's `max(0, -p0)`),
-    /// or with a movie timescale of 0; for
+    /// an empty edit (`E > 0`) before a video, audio, timed metadata or time code edit that
+    /// starts past media time 0, or before a video with a shift `S` above 0 (for an `av01` copy
+    /// the source's `max(0, -p0)`), or with a movie timescale of 0; an `mdhd` timescale of 0 on a
+    /// track that is not video; for
     /// [`tracks::check`], an empty edit on any track that is not video in a movie of timescale 0;
     /// for the reference path, a source sample that gives other than one decoded picture, or
     /// decoded pictures that come out in an order other than presentation order (equal
@@ -204,7 +206,8 @@ pub enum Feature {
     EditListRate,
     /// A video track with other than one sample entry, an entry the sample-entry walk fails, or
     /// a `clap` with a denominator of 0; for [`av1::check`], also `hvcC` profile, tier and level
-    /// bytes that differ from the SPS, or an entry size other than the SPS's cropped size.
+    /// bytes that differ from the SPS, or an entry size other than the SPS's cropped size; a
+    /// `meta` or `tmcd` track with other than one sample entry.
     SampleEntryBox,
     /// A `tapt` on a track that is not video, a second `tapt`, or one with children other than
     /// one each of `clef`, `prof` and `enof` of 20 bytes.
@@ -234,6 +237,14 @@ pub enum Feature {
     /// path, a decoded picture hash with a reserved `hash_type`, or one past the 1 MiB of SEI a
     /// picture may hold.
     Sei,
+    /// A track whose handler is not `vide`, `pict`, `soun`, `meta` or `tmcd`, a `meta` track whose
+    /// entry is not `mebx`, or a `tmcd` track whose entry is not `tmcd` (`docs/tracks.md`, source
+    /// check 11).
+    TrackType,
+    /// A `meta` or `tmcd` track with a box the copy does not carry or without exactly one media
+    /// header, more than one `tref` in a `trak`, or a `tref` that names a track the source does
+    /// not have (`docs/tracks.md`, source check 11).
+    Container,
 }
 
 /// One gate check. `summary` holds two numbers whose meaning each check documents

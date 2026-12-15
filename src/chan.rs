@@ -215,7 +215,7 @@ fn kids(b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
 }
 
 /// The first box of `b` with a 32-bit size: its type, the whole box and the bytes after it.
-fn split(b: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
+pub(crate) fn split(b: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
     let size = usize::try_from(u32_at(b, 0)?).ok().filter(|&s| s >= 8)?;
     let (whole, rest) = b.split_at_checked(size)?;
     Some((*whole.get(4..)?.first_chunk::<4>()?, whole, rest))

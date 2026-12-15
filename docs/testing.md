@@ -54,7 +54,8 @@ The box reader, the sample census and the sample-entry walk have byte-builder un
 `src/boxes.rs`, `src/census.rs` and `src/entry.rs`, listed in `docs/census.md`. The timing
 checks and the track and box checks have them in `src/timing.rs`, `src/tracks.rs` and
 `src/dolby.rs`, each with a copy written by isobmff-rs's `MovieWriter`, listed in
-`docs/timing.md` and `docs/tracks.md`. The AV1 bitstream checks have them in `src/av1.rs`, with
+`docs/timing.md` and `docs/tracks.md`; the source refusals of `src/other.rs` have source-only
+byte-builder tests, listed in `docs/tracks.md`. The AV1 bitstream checks have them in `src/av1.rs`, with
 copies of av1-rs encodes and hand-written AV1 headers, the AV1 Annex A vectors, and the SEI
 and metadata vectors (with `src/sei.rs`: MDCV, CLL, the type table, dropped frames,
 presentation order, and a prefix SEI 132 that counts toward the cap but is not a hash), listed

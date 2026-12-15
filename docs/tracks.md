@@ -91,8 +91,31 @@ record's JSON as it is.
     one of the layout tags 0x00640001, 0x00650002, 0x00720003, 0x00740004, 0x00780005,
     0x007C0006, 0x008E0007 and 0x007F0008 (any other tag
     disagrees), against 1: C; 2: L R; 3: C L R; 4: C L R Cs; 5: C L R Ls Rs; 6: C L R Ls Rs LFE;
-    7: C Lc Rc L R Ls Rs LFE (CoreAudio labels). `av1::check` runs the same rule, as the last of
-    its source checks before the copy is read.
+    7: C Lc Rc L R Ls Rs LFE (CoreAudio labels). `av1::check` runs the same rule after the
+    others of its source checks, before the copy is read.
+11. The tracks after the video. The copy carries audio, timed metadata (handler `meta`, one
+    `mebx` entry) and time code (handler `tmcd`, one `tmcd` entry) tracks byte for byte, after the
+    video track in the source's order, with the `tref` of every track. `av1::check` runs this
+    rule after source check 10. For each track that is not video, in this order:
+    1. A handler other than `soun`, `meta` and `tmcd`: `Unsupported(TrackType)`.
+    2. A `meta` or `tmcd` track with other than one sample entry: `Unsupported(SampleEntryBox)`.
+    3. A `meta` track whose entry is not `mebx` (`mett` and `urim` are refused), or a `tmcd`
+       track whose entry is not `tmcd` (`tc64` is refused): `Unsupported(TrackType)`.
+    4. An `mdhd` timescale of 0 (an audio, `meta` or `tmcd` track): `Unsupported(Timing)`.
+    5. A `meta` or `tmcd` track with a box the copy does not carry: each box isobmff-rs lists
+       for the track as an other box, with its parent, must be `free`, `skip` or `wide` (in any
+       parent); `gmhd`, `nmhd` or `sthd` in `minf`, exactly one of them; `dinf` or `hdlr` in
+       `minf`; `sgpd` or `sbgp` in `stbl`; or `udta`, `meta`, `uuid` or `tref` in `trak`. Any
+       other box, no media header, two media headers, or lists of boxes and parents of unequal
+       length: `Unsupported(Container)`.
+
+    Then, for every track, the video track included:
+
+    6. More than one `tref` in the `trak`: `Unsupported(Container)`.
+    7. A `tref` reference other than 0 to a track id the source does not have, of any reference
+       type: `Unsupported(Container)`. A `tref` that is not one whole box whose children are
+       whole boxes with 32-bit sizes and a whole number of 4-byte ids is `Malformed`. A
+       reference of 0 passes: the copy writes it as it is.
 
 All of them run before the copy is read, so a source error is reported even when the copy
 cannot be read.
@@ -108,9 +131,11 @@ cannot be read.
 | 2 | a copy track's handler differs from the source track of its id |
 | 3 | the copy does not have exactly one video track, with the source video track's id |
 | 4 | the copy video track has a sample table of the list in source check 5, an `sgpd` or an `sbgp` |
+| 5 | the copy's track ids in file order are not the video id, then the ids of the source tracks that are not video, in the source's order |
 
 **`samples`**: every source track that is not video, against the copy track of its id, walked
-side by side. The copy keeps a source empty edit and does not shift the media by it.
+side by side. The copy keeps a source empty edit and does not shift the media by it. Timed
+metadata and time code tracks are walked like audio ones.
 
 | Bit | Fails when |
 |---|---|
@@ -208,6 +233,10 @@ has no media header (`smhd`, `gmhd`, `nmhd`, `sthd`).
 
 So `udta`, `meta`, `uuid`, the `mdia` `hdlr`, the audio `stsd` and `sgpd` are compared. Any
 other box the walk does not list is compared too, so one in one file only is unequal.
+
+For a `meta` or `tmcd` track the same walk compares, byte for byte, the `hdlr`, the sample
+entry, the media header (`gmhd` with every child, `nmhd` or `sthd`) and the `tref`; the `tref` of
+every other track is compared the same way.
 
 **Items.** A `udta` or `meta` found unequal is also walked, to say which metadata items differ;
 `unequal` and the `metadata` summary still count the whole box, so the result of the check does
@@ -330,6 +359,24 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
   and 2, and an `esds` in a `wave`; the `AudioSpecificConfig` escapes `[0xF9, 0x46, 0x40]` and
   `[0x17, 0x80, 0x5D, 0xC0, 0x10]` both read configuration 2. `tracks::check` of a source with
   the 0x3F bitmap returns `Unsupported(AudioCodec)` before the copy is read.
+- Source check 11, in `src/other.rs` on tracks built from `src/boxes.rs`: a `tmcd` track with a
+  `gmhd`, a `meta` track with a `mebx` entry and an `nmhd`, and an audio track pass, as do the
+  boxes the copy writes (`udta`, `uuid`, `tref`, `dinf`, `sgpd`, `sbgp` and the padding boxes). A
+  `text` handler, a `meta` track with `mett` or `urim`, a `tmcd` track with `tc64` and a `tmcd`
+  track with a `mebx` entry are `TrackType`; a `tmcd` track with two entries, and a `meta` track
+  with none, `SampleEntryBox`; a `tmcd` track with a `load` box or a `vmhd`, with no media
+  header, with `gmhd` and `nmhd`, with a `tref` in `minf` or an `sgpd` in `trak`, `Container`; an
+  `mdhd` timescale of 0 on an audio, a `tmcd` and a `meta` track, `Timing`. Two `tref` boxes in
+  the video `trak`, a `tref` naming track 99 of any type, after other ids, in a later child or in
+  a `tmcd` track: `Container`; a `tref` with a reference of 0, one naming the `tmcd` track, one
+  naming the video track and an empty one pass; a child cut short, a payload of 5 bytes, a
+  child with a 64-bit size and a header of 3 bytes: `Malformed`. A budget of 0, a `tref` larger
+  than the budget and a set cancel flag.
+- A source with a `tmcd` track and a video `tref` of type `tmcd`, and its copy: every check
+  passes. The copy with its two tracks in the other order fails `tracks` bit 5 only; a changed
+  `gmhd` byte and a copy of a source without the `tref` are one unequal path each
+  (`moov/trak@2/mdia/minf/gmhd#0`, `moov/trak@1/tref#0`). The `samples` bit 8 case uses a
+  `tmcd` track.
 - The HEVC NAL and AV1 OBU scans; `BoxPath` printing (types with a NUL, `"`, `\`, `/`, `#` or
   `@` in hex); `max_alloc` 0, the budget one byte below what the check needs, and the cancel
   flag.
