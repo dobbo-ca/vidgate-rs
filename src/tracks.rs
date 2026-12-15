@@ -1714,7 +1714,8 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
     /// are charged to the budget.
     fn stsd_same(&mut self, n: &Node, m: &Node) -> Result<bool, Error> {
         let mut src = Vec::new();
-        // Half the budget: the other half holds the expected box, never longer than the source.
+        // At most half the budget; the expected box (never longer than the source) and the copy
+        // must fit in what is left, or the result is `LimitExceeded`.
         read_into(&mut self.src, n.whole(), &mut src, self.budget / 2)?;
         let Some(want) = quicktime_stsd(&src) else {
             return same_box(
