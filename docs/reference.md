@@ -216,8 +216,8 @@ the table with the extension's fixtures.
 
 ## Floors
 
-One table, `FLOORS` in `src/score.rs`. Every value is a **proposal** until the floors are fixed
-after the worst-frame crops (sign-off item S2):
+One table, `FLOORS` in `src/score.rs`. The values are fixed (2026-12-14). They can be raised
+later from results on real videos:
 
 | Floor | Value | Unit |
 |---|---|---|
@@ -343,8 +343,8 @@ x86_64 and arm64, 1 and 4 threads.
 
 - The source hash is this crate's own, over the uncropped picture from a new hevc-rs option,
   not hevc-rs `hash_ok`.
-- The temporal figure and floor as above, a proposal under S2; the first figures come from the
-  M4a run, with the per-frame values around a quality step.
+- The temporal figure and floor as above, fixed with the other floors (2026-12-14); the first
+  figures come from the M4a run, with the per-frame values around a quality step.
 - The conversion: own Y'CbCr to linear to 16-bit sRGB-encoded RGB, the same RGB to the oracle;
   HLG at 1000 cd/m2.
 - `Limits::max_threads`, finite default 1.

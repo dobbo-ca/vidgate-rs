@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 
 use crate::{Check, Error, Feature, boxes};
 
-/// The floors (`docs/reference.md`, Floors), all proposals until they are fixed after the
-/// worst-frame crops (sign-off item S2).
+/// The floors (`docs/reference.md`, Floors), fixed 2026-12-14. They can be raised later from
+/// results on real videos.
 pub(crate) struct Floors {
     /// SSIMULACRA2 `min`, in hundredths (60.00).
     pub(crate) min: i64,
