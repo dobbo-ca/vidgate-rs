@@ -322,8 +322,8 @@ mod tests {
         let (e, w) = (esds(), wave(&[esds()]));
         let rate = |c, r| want(c, r, &[&e[..]]);
         assert_eq!(rewrite(&v1(&[esds()])), rate(2, 44100));
-        assert_eq!(rewrite(&v1(&[w.clone()])), rate(2, 44100));
-        assert_eq!(rewrite(&v2(48000.0, 2, 0, &[w.clone()])), rate(2, 48000));
+        assert_eq!(rewrite(&v1(from_ref(&w))), rate(2, 44100));
+        assert_eq!(rewrite(&v2(48000.0, 2, 0, from_ref(&w))), rate(2, 48000));
         assert_eq!(rewrite(&v2(48000.0, 2, 2, &[esds()])), rate(2, 48000));
         // Any bytes at version 1 36-51 and version 2 68-71.
         let x = put(v1(&[esds()]), 36, &[0x5A; 16]);
@@ -333,7 +333,7 @@ mod tests {
         // Flags 42 against the escape: object type 32 + 10.
         let esc = esds_asc(&[0xF9, 0x46, 0x40]);
         assert_eq!(
-            rewrite(&v2(48000.0, 2, 42, &[esc.clone()])),
+            rewrite(&v2(48000.0, 2, 42, from_ref(&esc))),
             want(2, 48000, &[&esc[..]])
         );
         // Flags 0 need no object type.
