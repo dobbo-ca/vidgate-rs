@@ -182,7 +182,7 @@ graph.
    - transfer 18 (HLG): BT.2100 HLG inverse OETF, then the OOTF for a 1000 cd/m2 display
      (system gamma 1.2, luminance `Ys` with the BT.2020 coefficients 0.2627, 0.6780, 0.0593,
      whatever the signalled primaries) with Lw = 1000, Lb = 0, and `L = Fd / 1000`;
-   - transfer 16 (PQ, a proposal under S2): the SMPTE ST 2084 / BT.2100 PQ EOTF per R, G and
+   - transfer 16 (PQ, a proposal): the SMPTE ST 2084 / BT.2100 PQ EOTF per R, G and
      B (no OOTF: PQ is display-referred), `m1 = 2610/16384`, `m2 = 2523/4096 * 128`,
      `c1 = 3424/4096`, `c2 = 2413/4096 * 32`, `c3 = 2392/4096 * 32`, peak 10 000 cd/m2, to
      absolute display light `Fd`; then `L = min(Fd, 1000) / 1000`. Known limit: differences
@@ -216,8 +216,8 @@ the table with the extension's fixtures.
 
 ## Floors
 
-One table, `FLOORS` in `src/score.rs`. Every value is a **proposal** until the floors are fixed
-after the worst-frame crops (sign-off item S2):
+One table, `FLOORS` in `src/score.rs`. The values are fixed (2026-12-14). They can be raised
+later from results on real videos:
 
 | Floor | Value | Unit |
 |---|---|---|
@@ -343,8 +343,8 @@ x86_64 and arm64, 1 and 4 threads.
 
 - The source hash is this crate's own, over the uncropped picture from a new hevc-rs option,
   not hevc-rs `hash_ok`.
-- The temporal figure and floor as above, a proposal under S2; the first figures come from the
-  M4a run, with the per-frame values around a quality step.
+- The temporal figure and floor as above, fixed with the other floors (2026-12-14); the first
+  figures come from the M4a run, with the per-frame values around a quality step.
 - The conversion: own Y'CbCr to linear to 16-bit sRGB-encoded RGB, the same RGB to the oracle;
   HLG at 1000 cd/m2.
 - `Limits::max_threads`, finite default 1.
