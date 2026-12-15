@@ -332,7 +332,10 @@ mod tests {
         assert_eq!(refs(&[bx(b"tmcd", &be(&[2]))]), Ok(()));
         assert_eq!(refs(&[bx(b"abcd", &be(&[1]))]), Ok(()));
         assert_eq!(refs(&[bx(b"tmcd", &be(&[2, 0, 1]))]), Ok(()));
-        assert_eq!(refs(&[bx(b"tmcd", &be(&[2])), bx(b"chap", &be(&[0]))]), Ok(()));
+        assert_eq!(
+            refs(&[bx(b"tmcd", &be(&[2])), bx(b"chap", &be(&[0]))]),
+            Ok(())
+        );
         assert_eq!(refs(&[]), Ok(()));
         // A track the source does not have, of any type, after ids it has, or in a later child.
         assert_eq!(refs(&[bx(b"tmcd", &be(&[99]))]), Err(CONTAINER));
