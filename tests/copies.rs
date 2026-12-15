@@ -320,6 +320,32 @@ fn check_av1_on_every_copy() {
     }
 }
 
+/// The copies of the QuickTime sources with an AAC `mp4a` entry of version 1 or 2 (`aac_v1.mov`,
+/// `aac_late.mov`): every track and box check passes with no unequal box, and the record's audio
+/// codecs string is `mp4a.40.2`.
+#[test]
+fn quicktime_aac_copies() {
+    let cancel = AtomicBool::new(false);
+    for (source, name) in [
+        ("aac_v1.mov", "aac_v1.av1.mp4"),
+        ("aac_late.mov", "aac_late.av1.mp4"),
+    ] {
+        let t = vidgate::tracks::check(fixture(source), open(name), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for c in [
+            t.tracks, t.samples, t.headers, t.rotation, t.colour, t.entry, t.aperture, t.metadata,
+            t.sidx, t.dolby,
+        ] {
+            assert!(c.ran && c.pass, "{name}: {t:?}");
+        }
+        assert!(t.unequal.is_empty(), "{name}: {t:?}");
+        let r = vidgate::check_av1(fixture(source), open(name), &params(360), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let codecs = r.codecs.as_ref().unwrap_or_else(|| panic!("{name}: {r:?}"));
+        assert_eq!(codecs.audio, ["mp4a.40.2"], "{name}");
+    }
+}
+
 /// A source whose MDCV or CLL SEI differs from its `mdcv` or `clli` box is refused as `Colour`,
 /// whatever the copy. The sources have no copy, so each is paired with the copy of the source
 /// whose SEI they share.

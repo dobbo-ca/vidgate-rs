@@ -78,8 +78,44 @@ record's JSON as it is.
    type (the 4 bytes after version and flags) is not `dhlr`, the QuickTime data handler:
    `Unsupported(SampleTable)`; one too short for that field, or top-level boxes that do not
    tile the file (a damaged tail): `Malformed`.
-10. An audio `mp4a` entry (version 0, 1 or 2) with a direct `chan` child whose channel order
-    differs from the default order of the `channelConfiguration` in its `esds`:
+10. An audio `mp4a` entry, first by the sound description rule
+    (`docs/plans/2026-12-14-quicktime-mp4a.md`, `src/mp4a.rs`), then by the `chan` rule. A
+    QuickTime writer stores AAC in a sound description of version 1 (16 more fixed bytes) or 2 (36
+    more) with the `esds` in a `wave` child; the copy holds such an entry as an ISO entry of
+    version 0 with the `esds` as a direct child. Offsets are from the start of the `mp4a` box,
+    which has a 32-bit size (a 64-bit size is refused). Every refusal is
+    `Unsupported(AudioCodec)`, and the first check that fails gives the error:
+    1. Version 0: at least 36 bytes and no `wave` child; the copy carries it byte for byte.
+       Version 1: at least 52 bytes, children at 52. Version 2: at least 72 bytes, children at 72.
+       Any other version is refused.
+    2. Fixed fields, both versions: reserved (8-13) 0; revision (18) 0; vendor (20) 0; sample
+       size (26) 16; compression ID (28) -2; packet size (30) 0. Version 2 also: channel count
+       (24) 3; sample rate (32) 0x00010000; `sizeOfStructOnly` (36) 72; `always7F000000` (52)
+       0x7F000000; `constBitsPerChannel` (56) 0; `constBytesPerAudioPacket` (64) 0. The version 1
+       fields at 36-51 and the version 2 `constLPCMFramesPerAudioPacket` (68) can hold any value.
+    3. Children: each is a whole box with a 32-bit size of at least 8, and they fill the entry.
+       Exactly one `esds` in total, a direct child or inside `wave`. At most one `wave`; a `wave`
+       without an `esds` is refused, also next to a direct `esds`. Inside `wave`, in any order:
+       `frma` (12 bytes, payload `mp4a`) and `mp4a` (12 bytes, payload 0), each at most once, and
+       the `esds`; then, last, an optional terminator (8 bytes, type 0). Anything else in `wave`
+       (a `chan` included), and a direct child of type 0, is refused.
+    4. Version 2 `formatSpecificFlags` (60): 0, or the first audio object type of the `esds`
+       (ISO/IEC 14496-3 1.6.2.1, with the escape 31: 32 plus the next 6 bits) of a
+       `DecoderConfigDescriptor` with object type 0x40. Flags other than 0 with an `esds` that
+       gives no object type are refused.
+    5. Channel count and rate. Version 1: the u16 at 24, at least 1; the 16.16 rate at 32, its
+       upper 16 bits at least 1 and its lower 16 bits 0. Version 2: `numAudioChannels` (u32 at
+       48) from 1 to 65535 and `audioSampleRate` (f64 at 40) a whole number from 1 to 65535.
+       Anything else (96 kHz included) is refused.
+
+    The entry the copy holds for a version 1 or 2 entry is: size and `mp4a`; 6 zero bytes; the
+    source's `data_reference_index`; 8 zero bytes; the channel count (u16); sample size 16; 4 zero
+    bytes; the rate shifted left by 16 (u32); then the source's children in order, each byte for
+    byte, with `wave` replaced by the `esds` it holds. `av1::check` runs the rule just before
+    the `chan` rule, so that rule sees only entries this one accepts.
+
+    The `chan` rule: an `mp4a` entry (version 0, 1 or 2) with a direct `chan` child whose channel
+    order differs from the default order of the `channelConfiguration` in its `esds`:
     `Unsupported(AudioCodec)`. A `chan` that agrees is copied unchanged, and an entry with no `chan`
     is not checked. Two direct `chan` children, a configuration of 0 or 8 and above, or an
     `esds` (a direct child or in a `wave`; not exactly one) that does not read to a
@@ -234,6 +270,12 @@ has no media header (`smhd`, `gmhd`, `nmhd`, `sthd`).
 So `udta`, `meta`, `uuid`, the `mdia` `hdlr`, the audio `stsd` and `sgpd` are compared. Any
 other box the walk does not list is compared too, so one in one file only is unequal.
 
+The `stsd` of a track that is not video is compared byte for byte when every source entry is an
+`mp4a` of version 0 or another entry. When the source `stsd` holds an `mp4a` entry of version 1 or
+2, the copy's `stsd` must be version 0, flags 0, one entry, and that entry the rewrite of the
+source entry (source check 10); a source `stsd` with more than one entry then never matches. A
+mismatch is the unequal path `.../stsd#0`, as for any other box.
+
 For a `meta` or `tmcd` track the same walk compares, byte for byte, the `hdlr`, the sample
 entry, the media header (`gmhd` with every child, `nmhd` or `sthd`) and the `tref`; the `tref` of
 every other track is compared the same way.
@@ -348,6 +390,23 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
   a 21-byte child, an `mhlr` `minf` `hdlr`, an audio `traf` with an `sbgp` or an `sgpd` (a copy
   as the source), and an empty edit in a movie of timescale 0 against a copy that cannot be
   read: `Timing`, and `timing::check` says `Timing` too, with the edit at media time 0 and 10.
+- The sound description rule (source check 10), in `src/mp4a.rs` on entries built there: a
+  version 1 and a version 2 entry (with a `wave` holding `frma`, `mp4a`, `esds` and a terminator,
+  a direct `btrt` and a `chan`) rewritten to the exact expected bytes; a direct `esds`; a `wave`
+  holding only the `esds`; any bytes at version 1 36-51 and version 2 68-71; version 2 flags 0,
+  2 (object type 2) and 42 (escape, object type 42). Refused: version 3, each short entry, each
+  fixed field of step 2, each version 2 field, every child case of step 3, flags 2 against
+  object type 42, flags 5 against object type 2, flags 2 with an `esds` that gives no object
+  type, channel count 0 and 65536, rates 0, 0xFFFF and 44100 << 16 + 1, and for version 2 0.0,
+  -48000.0, 44099.5, 65536.0, 96000.0, NaN and infinity, a version 0 entry with a `wave`, and a
+  64-bit size. In `src/tracks.rs`: a version 1 source against a hand-built version 0 copy
+  passes; the copy with one byte of its entry changed, the copy that keeps the version 1 entry
+  and a copy `stsd` of version 1 each give one unequal `stsd#0`; `quicktime_stsd` of an entry of
+  version 0 is `None`, of version 1 the `stsd` of its rewrite, and of two entries or a refused
+  entry never matches; a refused source gives `Unsupported(AudioCodec)` before the copy is read,
+  in `tracks::check` and in `av1::check`. In `src/record.rs`: the codecs string of a version 1
+  source with the `esds` in `wave`. In `tests/copies.rs`: `quicktime_aac_copies`
+  (`docs/testing.md`, Copies).
 - The `chan` rule (source check 10), in `src/chan.rs` on entries built from `src/boxes.rs`
   (`esds_asc`, `chan`, `mp4a_with`): configuration 6 with the bitmap 0x3F (an ffmpeg 5.1 MOV)
   is refused, and with the tag 0x007C0006 it passes; stereo (configuration 2) with the Stereo

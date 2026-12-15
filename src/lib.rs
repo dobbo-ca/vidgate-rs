@@ -58,6 +58,7 @@ pub mod entry;
 mod hash;
 pub mod level;
 mod md5;
+mod mp4a;
 mod other;
 pub mod rate;
 pub mod record;
@@ -223,9 +224,10 @@ pub enum Feature {
     /// `hvcC`; for [`av1::check`], any source entry other than HEVC, or an HEVC extension hevc-rs
     /// does not read.
     Codec,
-    /// A source `mp4a` entry with a `chan` box whose channel order differs from the default order
-    /// of the `esds` channel configuration, or that cannot be compared with it
-    /// (`docs/tracks.md`, source check 10).
+    /// A source `mp4a` entry of version 1 or 2 that cannot be written as an entry of version 0
+    /// (`docs/plans/2026-12-14-quicktime-mp4a.md`), or with a `chan` box whose channel order
+    /// differs from the default order of the `esds` channel configuration, or that cannot be
+    /// compared with it (`docs/tracks.md`, source check 10).
     AudioCodec,
     /// An HEVC source that is not 4:2:0 at 8 or 10 bits with equal luma and chroma depths, uses a
     /// range extension tool, or is not Main, Main 10, Main Intra or Main 10 Intra; for

@@ -85,7 +85,7 @@ reader (cancel and a failed read), and the kernel parity and dispatch tests list
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`7ac7c4d5b7961d173ab66855f91bd8b7613e6f1f` (a file fetch, not a Cargo dependency). The `fixtures`
+`e5b9c2ea3964788fa64d52b79d8ce26275a29b2b` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, the pins of vidcopy-rs's own fixture
 stage), and the script checks every file against `SHA256SUMS`, so a different file fails the job.
@@ -107,7 +107,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `7ac7c4d5b7961d173ab66855f91bd8b7613e6f1f` (the same commit as the fixture recipe) and
+commit `e5b9c2ea3964788fa64d52b79d8ce26275a29b2b` (the same commit as the fixture recipe) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
@@ -157,6 +157,11 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   writes AAC-LC), the others none. No metadata item path is kept, since the copy's metadata
   equals the source's, and the copy's item count is 0: the fixtures set no tag (the MOV ones drop
   all metadata, the MP4 ones are written bit-exact).
+- `quicktime_aac_copies`: `tracks::check` of the copies of `aac_v1.mov` and `aac_late.mov`
+  (`aac_v1.av1.mp4` and `aac_late.av1.mp4`, cap 360), whose AAC `mp4a` entry is of QuickTime
+  sound description version 1 or 2: every check runs and passes with no unequal box (the copy's
+  `stsd` is the rewrite of the source entry, `docs/tracks.md`, source check 10), and the codecs
+  audio of the `check_av1` record is `["mp4a.40.2"]`.
 - `colour_refusals`: `check_av1` of `pq_mdcv_differ.mov` and `pq_boxes_differ.mov`, each against
   the `pq_boxes` copy (these sources have no copy of their own), is
   `Err(Unsupported(Colour))`: their MDCV or CLL SEI differs from their `mdcv` or `clli` box.

@@ -91,10 +91,10 @@ error in a late sample is always an `Err`.
     pictures that use them (below); the messages of each prefix SEI NAL unit wait for the first
     picture, as below.
 
-Then the `chan` rule of `docs/tracks.md` (source check 10) for each audio `mp4a`
-entry of the source: `Unsupported(AudioCodec)`, or `Malformed` for a `chan` the own reader cannot
-read. Last of these, the rules of `docs/tracks.md` source check 11 for the tracks after the
-video and their `tref` boxes: `Unsupported(TrackType)`, `Unsupported(SampleEntryBox)`,
+Then the sound description rule and the `chan` rule of `docs/tracks.md` (source check 10) for
+each audio `mp4a` entry of the source: `Unsupported(AudioCodec)`, or `Malformed` for a `chan` the
+own reader cannot read. Last of these, the rules of `docs/tracks.md` source check 11 for the
+tracks after the video and their `tref` boxes: `Unsupported(TrackType)`, `Unsupported(SampleEntryBox)`,
 `Unsupported(Container)`, `Unsupported(Timing)`, or `Malformed` for a `tref` the own reader
 cannot read.
 

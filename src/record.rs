@@ -408,8 +408,9 @@ fn copy_steps<S: Read + Seek, C: Read + Seek>(
     rec.ftyp = ftyp(c, cancel)?;
     boxes::check(cancel)?;
     *step = 6;
-    // The copy's audio entries are the source's bytes (`tracks.metadata`), so the source's are
-    // read first, and a fault in them is the source's; their strings are dropped.
+    // The copy's audio entries are the source's bytes, or for an `mp4a` of version 1 or 2 its
+    // rewrite as version 0 (`tracks.metadata` compares them), so the source's are read first,
+    // and a fault in them is the source's; their strings are dropped.
     let (mut spare, mut budget) = (left.max_alloc, left.max_alloc);
     codecs(s, false, &mut spare, cancel)?;
     rec.codecs = Some(codecs(c, true, &mut budget, cancel)?);
@@ -476,10 +477,16 @@ fn codecs<R: Read + Seek>(
                         budget,
                     )?);
                 }
-                // The 28 bytes of an audio sample entry of version 0, then its children.
+                // The 28 bytes of an audio sample entry of version 0, then its children; an entry
+                // of version 1 or 2 is read as the entry of version 0 the copy holds.
                 (b"soun", b"mp4a") => {
-                    let esds = within(r, &skip(&e, 28), b"esds", cancel)?;
-                    let s = mp4a(r, &esds, budget)?;
+                    let version = boxes::bytes::<_, 2>(r, e.start.saturating_add(16), e.end)?;
+                    let s = if matches!(version, [0, 1 | 2]) {
+                        rewritten(r, &e, budget, cancel)?
+                    } else {
+                        let esds = within(r, &skip(&e, 28), b"esds", cancel)?;
+                        mp4a(r, &esds, budget)?
+                    };
                     boxes::push(&mut audio, s, budget)?;
                 }
                 _ => return Err(Error::Malformed),
@@ -492,6 +499,36 @@ fn codecs<R: Read + Seek>(
         None => return Err(Error::Malformed),
     };
     Ok(Codecs { video, audio })
+}
+
+/// The codecs string of the `mp4a` entry `e` of version 1 or 2, read from its rewrite as an entry
+/// of version 0 (`docs/plans/2026-12-14-quicktime-mp4a.md`), whose children start at 36.
+fn rewritten<R: Read + Seek>(
+    r: &mut R,
+    e: &Header,
+    budget: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<String, Error> {
+    let whole = isobmff::Extent {
+        offset: e.start,
+        length: e.end.saturating_sub(e.start),
+    };
+    let mut buf = Vec::new();
+    av1::read_into(r, whole, &mut buf, *budget / 2)?;
+    // A source entry the rule refuses was refused by the source checks; in the copy it is a fault.
+    let Ok(Some(v0)) = crate::mp4a::rewrite(&buf) else {
+        return Err(Error::Malformed);
+    };
+    let end = u64::try_from(v0.len()).map_err(|_| Error::Malformed)?;
+    let h = Header {
+        kind: *b"mp4a",
+        start: 0,
+        body: 8,
+        end,
+    };
+    let mut c = std::io::Cursor::new(v0);
+    let esds = within(&mut c, &skip(&h, 28), b"esds", cancel)?;
+    mp4a(&mut c, &esds, budget)
 }
 
 /// The first child of `h` of type `kind`; [`Error::Malformed`] when there is none.
@@ -913,6 +950,37 @@ mod tests {
         let one = [trak(1, b"vide", &ok_video, &[])];
         let r = codecs(&mut file(&one), true, &mut budget, &GO);
         assert_eq!(r, Err(Error::LimitExceeded));
+    }
+
+    /// The codecs string of a version 1 entry, whose `esds` is in a `wave` child, is read from
+    /// the rewritten entry.
+    #[test]
+    fn quicktime_codecs() {
+        let fixed: [u8; 28] = [
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 16, 0xFF, 0xFE, 0, 0, 0xAC,
+            0x44, 0, 0,
+        ];
+        let inner = [
+            bx(b"frma", b"mp4a"),
+            esds(0x40, &[0x11, 0x90], false),
+            bx(&[0; 4], &[]),
+        ]
+        .concat();
+        let body = [&fixed[..], &[0; 16], &bx(b"wave", &inner)[..]].concat();
+        let mut entry = bx(b"mp4a", &body);
+        let codecs_of_entry = |entry: &[u8]| {
+            let traks = [
+                trak(1, b"vide", &av01(&[0x81, 0, 0, 0]), &[]),
+                trak(2, b"soun", entry, &[]),
+            ];
+            let f = [bx(b"ftyp", b"iso6\0\0\0\0"), moov(&traks)].concat();
+            let mut budget = L.max_alloc;
+            codecs(&mut Cursor::new(f), true, &mut budget, &GO)
+        };
+        assert_eq!(codecs_of_entry(&entry).unwrap().audio, ["mp4a.40.2"]);
+        // A channel count of 0 is not an entry the rule accepts: in the copy, a fault.
+        entry[24..26].copy_from_slice(&[0, 0]);
+        assert_eq!(codecs_of_entry(&entry), Err(Error::Malformed));
     }
 
     #[test]

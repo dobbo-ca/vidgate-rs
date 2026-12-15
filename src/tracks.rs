@@ -10,10 +10,12 @@ use std::sync::atomic::AtomicBool;
 
 use isobmff::{Clap, Colr, Extent, FourCc, Movie, Sample, SampleEntry, Tapt, Track};
 
+use crate::av1::read_into;
 use crate::boxes::{self, Children, Header, Shared};
 use crate::chan;
 use crate::dolby::Scan;
 use crate::entry::{self, Child, EntryCheck, Fail};
+use crate::mp4a;
 use crate::other;
 use crate::timing::{Fails, SKIPPED, edit_kept, int, is_audio, lead, movie, shape};
 use crate::{Check, Error, Feature, Limits};
@@ -214,9 +216,10 @@ struct Source<'m> {
 /// `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read; then, in one walk of the top-level
 /// boxes, `Unsupported(SampleTable)` for a `minf` `hdlr` that is not a QuickTime data handler
 /// (`dhlr`) and [`Error::Malformed`] for one too short to say or a damaged tail;
-/// `Unsupported(AudioCodec)` for an audio `mp4a` entry whose `chan` order differs from its `esds`
-/// channel order (`docs/tracks.md`, source check 10; [`Error::Malformed`] for a `chan` that is
-/// not version 0 or not 24 + 20n bytes); last, `Unsupported(TrackType)`,
+/// `Unsupported(AudioCodec)` for an audio `mp4a` entry of version 1 or 2 that cannot be written
+/// as an entry of version 0, or whose `chan` order differs from its `esds` channel order
+/// (`docs/tracks.md`, source check 10; [`Error::Malformed`] for a `chan` that is not version 0 or
+/// not 24 + 20n bytes); last, `Unsupported(TrackType)`,
 /// `Unsupported(SampleEntryBox)`, `Unsupported(Container)` or `Unsupported(Timing)` for a track
 /// that is not video and that the copy cannot carry as audio, `meta` or `tmcd`, and
 /// `Unsupported(Container)` or [`Error::Malformed`] for a `tref` (`docs/tracks.md`, source check
@@ -530,6 +533,7 @@ fn source_checks<'m, S: Read + Seek, C>(
             return Err(SAMPLE_TABLE);
         }
     }
+    mp4a::check(&mut r, src, *budget, io.cancel)?;
     chan::check(&mut r, src, *budget, io.cancel)?;
     other::check(&mut r, src, *budget, io.cancel)?;
     Ok(Source { video, walk, size })
@@ -1662,6 +1666,8 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
                 let same = if lv == Level::Minf && !video && n.kind == *b"smhd" {
                     let b = balance(&mut self.src, n)?;
                     b.is_some() && b == balance(&mut self.copy, m)?
+                } else if lv == Level::Stbl && !video && n.kind == *b"stsd" {
+                    self.stsd_same(n, m)?
                 } else {
                     same_box(
                         &mut self.src,
@@ -1701,6 +1707,34 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
 
     fn note(&mut self, p: BoxPath) -> Result<(), Error> {
         boxes::push(&mut self.unequal, p, &mut self.budget)
+    }
+
+    /// Whether the `stsd` `m` of the copy is the one the source's `n` gives: byte for byte,
+    /// unless a source entry is an `mp4a` of version 1 or 2 ([`quicktime_stsd`]). The bytes read
+    /// are charged to the budget.
+    fn stsd_same(&mut self, n: &Node, m: &Node) -> Result<bool, Error> {
+        let mut src = Vec::new();
+        // Half the budget: the other half holds the expected box, never longer than the source.
+        read_into(&mut self.src, n.whole(), &mut src, self.budget / 2)?;
+        let Some(want) = quicktime_stsd(&src) else {
+            return same_box(
+                &mut self.src,
+                n.whole(),
+                &mut self.copy,
+                m.whole(),
+                self.cancel,
+            );
+        };
+        let left = self
+            .budget
+            .checked_sub(src.len().saturating_add(want.len()))
+            .ok_or(Error::LimitExceeded)?;
+        if usize::try_from(m.whole().length).ok() != Some(want.len()) {
+            return Ok(false);
+        }
+        let mut got = Vec::new();
+        read_into(&mut self.copy, m.whole(), &mut got, left)?;
+        Ok(got == want)
     }
 
     /// The item walk of `n` (source) and `m` (copy), unequal boxes at `path`
@@ -1889,6 +1923,33 @@ fn balance<R: Read + Seek>(r: &mut R, n: &Node) -> Result<Option<[u8; 2]>, Error
     }
     // After the version and the flags.
     boxes::bytes(r, n.body.saturating_add(4), n.end).map(Some)
+}
+
+/// The `stsd` the copy holds for the source `stsd` `s` (the whole box) when one of its entries is
+/// an `mp4a` of version 1 or 2: version 0, flags 0, one entry, the rewrite of the source entry
+/// (`docs/plans/2026-12-14-quicktime-mp4a.md`). Empty, which no box equals, for a source `stsd`
+/// no copy can match: more than one entry, or an entry the rule refuses. `None` when the copy
+/// carries `s` byte for byte.
+fn quicktime_stsd(s: &[u8]) -> Option<Vec<u8>> {
+    let entries = s.get(16..).unwrap_or_default();
+    let quicktime =
+        |(k, e): ([u8; 4], &[u8])| k == *b"mp4a" && matches!(chan::u16_at(e, 16), Some(1 | 2));
+    if !chan::kids(entries).any(quicktime) {
+        return None;
+    }
+    let mut kids = chan::kids(entries);
+    let (Some((_, e)), None) = (kids.next(), kids.next()) else {
+        return Some(Vec::new());
+    };
+    let one = chan::u32_at(s, 12) == Some(1) && e.len() == entries.len();
+    let (true, Ok(Some(entry))) = (one, mp4a::rewrite(e)) else {
+        return Some(Vec::new());
+    };
+    let Ok(size) = u32::try_from(entry.len().saturating_add(16)) else {
+        return Some(Vec::new());
+    };
+    let parts: [&[u8]; 5] = [&size.to_be_bytes(), b"stsd", &[0; 4], &[0, 0, 0, 1], &entry];
+    Some(parts.concat())
 }
 
 /// The size field of the box `e`, 0 read as its length.
@@ -2302,6 +2363,117 @@ mod tests {
             Err(Error::Unsupported(Feature::AudioCodec))
         );
         assert!(go(&with(0x007C_0006, 0), &good).is_ok());
+    }
+
+    /// An `mp4a` entry of version 1 (2 channels, 48000 Hz, the `esds` in a `wave`) and the
+    /// entry of version 0 a copy holds for it.
+    fn quicktime_entries() -> (Vec<u8>, Vec<u8>) {
+        let es = esds_asc(&[0x12, 0x10]);
+        let fixed = cat(&[
+            &[0; 6],
+            &[0, 1],
+            &[0, 1],
+            &[0; 2],
+            &[0; 4],
+            &[0, 2],
+            &[0, 16],
+            &[0xFF, 0xFE],
+            &[0, 0],
+            &[0xBB, 0x80, 0, 0],
+            &[0; 16],
+        ]);
+        let inner = [bx(b"frma", b"mp4a"), es.clone(), bx(&[0; 4], &[])].concat();
+        let v1 = bx(b"mp4a", &[fixed, bx(b"wave", &inner)].concat());
+        let v0 = bx(
+            b"mp4a",
+            &cat(&[
+                &[0; 6],
+                &[0, 1],
+                &[0; 8],
+                &[0, 2],
+                &[0, 16],
+                &[0; 4],
+                &[0xBB, 0x80, 0, 0],
+                &es,
+            ]),
+        );
+        (v1, v0)
+    }
+
+    #[test]
+    fn quicktime_stsd_rule() {
+        let (v1, v0) = quicktime_entries();
+        let stsd = |entries: &[&[u8]]| {
+            let n = u32::try_from(entries.len()).unwrap();
+            fbx(b"stsd", 0, &[be(&[n]), entries.concat()].concat())
+        };
+        assert_eq!(quicktime_stsd(&stsd(&[&v0])), None);
+        assert_eq!(quicktime_stsd(&stsd(&[&v1])), Some(stsd(&[&v0])));
+        // More than one entry never matches, nor does an entry the rule refuses.
+        assert_eq!(quicktime_stsd(&stsd(&[&v1, &v0])), Some(Vec::new()));
+        assert_eq!(quicktime_stsd(&stsd(&[&v0, &v1])), Some(Vec::new()));
+        let refused = mp4a_with(1, &[]);
+        assert_eq!(quicktime_stsd(&stsd(&[&refused])), Some(Vec::new()));
+    }
+
+    #[test]
+    fn source_quicktime_mp4a() {
+        let (v1, v0) = quicktime_entries();
+        let with = |entry: &[u8]| {
+            let a = Timed {
+                entry: entry.to_vec(),
+                ..audio()
+            };
+            src_of(&video(&kids()), &video_extra(), &a, &audio_extra())
+        };
+        let (src, plain) = (with(&v1), with(&v0));
+        let good = copy(&plain);
+        let unequal = |s: &[u8], c: &[u8]| {
+            let t = go(s, c).unwrap();
+            let paths: Vec<String> = t.unequal.iter().map(ToString::to_string).collect();
+            (t.metadata, paths)
+        };
+        // The copy of the entry of version 0 passes, as the plain source does.
+        let base = unequal(&plain, &good);
+        assert!(base.1.is_empty());
+        assert_eq!(unequal(&src, &good), base);
+        let path = "moov/trak@2/mdia/minf/stbl/stsd#0";
+        let differs = (fails(base.0.summary[0], 1), vec![path.to_string()]);
+        // One byte of the entry changed.
+        let mut c = good.clone();
+        let p = find(&c, b"mp4a", 0);
+        c[p + 24] ^= 1;
+        assert_eq!(unequal(&src, &c), differs);
+        // The copy keeps the entry of version 1.
+        let mut c = good.clone();
+        let p = find(&c, b"mp4a", 0) - 4;
+        let old = u32::from_be_bytes(c[p..p + 4].try_into().unwrap());
+        c.splice(p..p + old as usize, v1.iter().copied());
+        let delta = u32::try_from(v1.len()).unwrap() - old;
+        for (kind, n) in [
+            (b"moov", 0),
+            (b"trak", 1),
+            (b"mdia", 1),
+            (b"minf", 1),
+            (b"stbl", 1),
+            (b"stsd", 1),
+        ] {
+            let q = find(&c, kind, n);
+            let size = u32::from_be_bytes(c[q - 4..q].try_into().unwrap()) + delta;
+            c[q - 4..q].copy_from_slice(&size.to_be_bytes());
+        }
+        assert_eq!(unequal(&src, &c), differs);
+        // A copy `stsd` of version 1.
+        let mut c = good.clone();
+        let p = find(&c, b"stsd", 1);
+        c[p + 4] = 1;
+        assert_eq!(unequal(&src, &c), differs);
+        // A source the rule refuses, before the copy is read.
+        let bad = with(&mp4a_with(1, &[esds_asc(&[0x12, 0x10])]));
+        assert_eq!(
+            go(&bad, &good),
+            Err(Error::Unsupported(Feature::AudioCodec))
+        );
     }
 
     #[test]
