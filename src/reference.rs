@@ -1798,7 +1798,10 @@ mod tests {
         let iso = boxes::iso_limits(budget);
         let mut walk = video.samples(io::Cursor::new(&data[..]), &iso, &GO);
         let first = walk.next().unwrap().unwrap().range;
-        let (mut pos, end) = (first.offset as usize, (first.offset + first.length) as usize);
+        let (mut pos, end) = (
+            first.offset as usize,
+            (first.offset + first.length) as usize,
+        );
         let mut at = None;
         while pos < end && at.is_none() {
             let n = data[pos..pos + size]

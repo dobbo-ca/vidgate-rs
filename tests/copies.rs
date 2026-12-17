@@ -420,7 +420,10 @@ fn copies_match_dav1d() {
                         av1::PlaneData::U16(d) => d.iter().flat_map(|v| v.to_le_bytes()).collect(),
                     };
                     let next = at.checked_add(bytes.len()).expect(name);
-                    assert!(want.get(at..next) == Some(&bytes[..]), "{name}: frame {count}");
+                    assert!(
+                        want.get(at..next) == Some(&bytes[..]),
+                        "{name}: frame {count}"
+                    );
                     at = next;
                 }
                 count += 1;

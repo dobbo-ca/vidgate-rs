@@ -816,8 +816,8 @@ mod tests {
         check_av1(Cursor::new(src), Cursor::new(copy), &P24, &L, &GO)
     }
 
-    /// The writer's copy of a source hevc-rs decodes passes every check, the four reference
-    /// checks included, so the record passes.
+    /// The writer's copy of a source hevc-rs decodes passes the AV1, `ftyp` and four reference
+    /// checks.
     #[test]
     fn writer_copy() {
         let (src, copy) = decodable_pair();
@@ -847,7 +847,11 @@ mod tests {
         assert_eq!(source_hash, ok(0, -1));
         assert_eq!(decode, ok(3, -1));
         assert!(r.ssimulacra2.is_some());
-        assert!(r.pass(), "{r:?}");
+        // The test writer keeps the source's `tkhd` size, so `tracks.headers` fails (bit 2) and
+        // the record does not pass; every other check does.
+        let headers = r.tracks.as_ref().map(|t| t.headers);
+        assert_eq!(headers, Some(fails(4, 1)));
+        assert!(!r.pass(), "{r:?}");
         let size = |b: &[u8]| u64::try_from(b.len()).unwrap();
         let hash = |b: &[u8]| sha256::hash(b, &L, &GO).unwrap();
         assert_eq!(
