@@ -1313,13 +1313,7 @@ fn terms(a: f32, b: f32, m1: f32, m2: f32, v11: f32, v22: f32, v12: f32) -> [f64
 /// sum one pixel after the other. No sum is reassociated, so each adds the pixels in row-major
 /// order as `plane_norms` does.
 #[inline(always)]
-fn norms_row(
-    x1: &[f32],
-    x2: &[f32],
-    maps: &[Vec<f32>; 5],
-    acc: &mut [f64; 6],
-    simd: Option<Simd>,
-) {
+fn norms_row(x1: &[f32], x2: &[f32], maps: &[Vec<f32>; 5], acc: &mut [f64; 6], simd: Option<Simd>) {
     let n = maps
         .iter()
         .map(Vec::len)

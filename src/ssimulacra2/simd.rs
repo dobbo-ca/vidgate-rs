@@ -641,7 +641,10 @@ mod x86 {
         #[target_feature(enable = "avx2,fma")]
         #[inline]
         pub(super) fn narrow(lo: VD, hi: VD) -> V {
-            V(_mm256_set_m128(_mm256_cvtpd_ps(hi.0), _mm256_cvtpd_ps(lo.0)))
+            V(_mm256_set_m128(
+                _mm256_cvtpd_ps(hi.0),
+                _mm256_cvtpd_ps(lo.0),
+            ))
         }
 
         /// The values at even and at odd places of the 16 values of `c`, in order.
