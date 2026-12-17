@@ -210,7 +210,9 @@ ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies VIDGATE_HASH=/hash VIDGATE
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + \
     && cargo test --release --locked --features fixtures --test census --test entry --test copies -- --show-output \
-    && cargo test --release --locked --features fixtures --lib fixture_ -- --show-output
+    && cargo test --release --locked --features fixtures --lib fixture_ -- --show-output --skip fixture_ssimulacra2_cost \
+    && nproc && { lscpu | grep -E 'Model name|Thread|Core' || true; } \
+    && cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_cost --test-threads=1 --show-output
 
 # The fixtures and copies, for the arm64 cost report (job cost-arm64): the hosted arm64 runner
 # runs fixture_reference_cost on them natively.

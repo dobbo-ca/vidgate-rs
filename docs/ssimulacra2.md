@@ -85,17 +85,17 @@ A unit test asserts this.
 | vidgate (`src/ssimulacra2.rs`) | libjxl |
 |---|---|
 | `Ssimulacra2::score` | `tools/ssimulacra2.cc` `ComputeSSIMULACRA2`; `tools/ssimulacra2_main.cc` `main` (size checks) |
-| `to_linear`, `INV_255` | `lib/jxl/enc_external_image.cc` `ConvertFromExternalNoSizeCheck`, `lib/jxl/base/float.h` `LoadFloatRow` |
+| `to_linear`, `linear16`, `INV_255` | `lib/jxl/enc_external_image.cc` `ConvertFromExternalNoSizeCheck`, `lib/jxl/base/float.h` `LoadFloatRow` |
 | `srgb_to_linear` | `lib/jxl/cms/transfer_functions-inl.h` `TF_SRGB::DisplayFromEncoded`, `lib/jxl/base/rational_polynomial-inl.h` `EvalRationalPolynomial` (reached through `lib/jxl/cms/jxl_cms.cc` `BeforeTransform`, `ExtraTF::kSRGB`) |
 | `M00`..`M22`, `BIAS` | `lib/jxl/cms/opsin_params.h` |
-| `xyb_pixel`, `to_xyb` | `lib/jxl/enc_xyb.cc` `OpsinAbsorbance`, `LinearRGBToXYB`, `StoreXYB`, `ComputePremulAbsorb`; `tools/ssimulacra2.cc` `MakePositiveXYB` |
+| `xyb_pixel`, `xyb_px`, `to_xyb` | `lib/jxl/enc_xyb.cc` `OpsinAbsorbance`, `LinearRGBToXYB`, `StoreXYB`, `ComputePremulAbsorb`; `tools/ssimulacra2.cc` `MakePositiveXYB` |
 | `cube_root_and_add` | `lib/jxl/base/fast_math-inl.h` `CubeRootAndAdd` |
 | `downsample` | `tools/ssimulacra2.cc` `Downsample` |
 | `recursive_gaussian`, `inv3x3` | `tools/gauss_blur.cc` `CreateRecursiveGaussian`; `lib/jxl/base/matrix_ops.h` `Inv3x3Matrix`, `Mul3x3Vector` |
 | `blur_row`, `step1`, `step4` | `tools/gauss_blur.cc` `FastGaussian1D` |
 | `col_step`, `vstep` (`blur_cols` in the tests) | `tools/gauss_blur.cc` `FastGaussianVertical`, `VerticalStrip`, `VerticalBlock` |
 | `plane_task` (`blur_plane` in the tests) | `tools/gauss_blur.cc` `FastGaussian` |
-| `norms_row`, `finish` (`plane_norms` in the tests) | `tools/ssimulacra2.cc` `SSIMMap`, `EdgeDiffMap` |
+| `norms_row`, `terms`, `finish` (`plane_norms` in the tests) | `tools/ssimulacra2.cc` `SSIMMap`, `EdgeDiffMap` |
 | `final_score`, `WEIGHTS` | `tools/ssimulacra2.cc` `Msssim::Score` |
 
 ## Float choices
@@ -124,6 +124,14 @@ A unit test asserts this.
   for both scorers.
 - `std::max(d, 0.0)` is ported as `if d < 0.0 { d = 0.0 }`, which keeps a NaN. `f64::max` would
   not keep it.
+- Lanes are exact. The hot loops (the blur, XYB, the 16-bit transfer
+  function, the per-pixel norm terms) work on blocks of 8 (the blur: 4) pixels held
+  in plain arrays and slices, and the vertical pass runs one column at a time over whole runs,
+  with `std` only and no intrinsics, so the compiler may run the
+  lanes side by side. Each lane is the scalar operation sequence on its own pixel or column,
+  and rustc emits no fast-math flags, so no sum is reassociated and no multiply and add is
+  fused except `mul_add`. A reduction is never reordered: the norm sums add the terms of the
+  pixels of a block one after the other, in row-major pixel order.
 - Per-plane processing gives the same bits as libjxl's three-plane images, because the planes
   never mix after XYB. The vertical pass runs row by row with per-column state. Its columns are
   independent, so the result matches libjxl's column strips.
@@ -141,12 +149,16 @@ planes:
   image adds nothing (the sum is the row below itself, not `0.0 +` it, which would turn -0.0 into
   0.0); a row below the image adds 0.0. Slot `(s - 10) % 11` is never the slot `s % 11` just
   written.
+  The state of a map is six runs of `W` floats (`y1`, `y2` of each of the three filters), one
+  value across the columns per run, so a vertical step reads and writes whole runs.
 - Row `n` of the five blurred maps then goes to the six f64 sums, pixel by pixel, as
-  `plane_norms` adds them; the norms end as before.
+  `plane_norms` adds them; the norms end as before. `norms_row` computes the terms of 8
+  pixels side by side and then adds them to each sum one pixel after the other, in pixel
+  order.
 
 So every value gets the same float operations in the same order, and each sum adds the pixels
-of its plane in the same order. The old whole-plane functions (`blur_cols`, `blur_plane`,
-`plane_norms`) stay in the tests as the oracle of `plane_task_matches_old`.
+of its plane in the same order. The old whole-plane functions (`blur_row_old`, `blur_cols`,
+`blur_plane`, `plane_norms`) stay in the tests as the oracle of `plane_task_matches_old`.
 
 A score uses `t = min(max(max_threads, 1), 8)` threads, the calling thread included, with
 `std::thread::scope`. Per scale:

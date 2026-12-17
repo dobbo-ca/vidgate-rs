@@ -119,5 +119,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: cost-inputs, path: cost }
       - name: Cost per frame
-        run: cargo test --release --locked --features fixtures --lib -- fixture_reference_cost fixture_ssimulacra2_cost --show-output
+        run: nproc && { lscpu | grep -E 'Model name|Thread|Core' || true; } && cargo test --release --locked --features fixtures --lib -- fixture_reference_cost --show-output
+        env: { VIDGATE_FIXTURES: '${{ github.workspace }}/cost/fixtures', VIDGATE_COPIES: '${{ github.workspace }}/cost/copies' }
+      - name: SSIMULACRA2 cost, alone on the runner
+        run: cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_cost --test-threads=1 --show-output
         env: { VIDGATE_FIXTURES: '${{ github.workspace }}/cost/fixtures', VIDGATE_COPIES: '${{ github.workspace }}/cost/copies' }

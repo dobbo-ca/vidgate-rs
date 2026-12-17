@@ -20,6 +20,8 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `cost-arm64` (after `fixtures`) downloads those files and runs `fixture_reference_cost` in
   release natively on arm64, so the per-frame cost of the reference path is logged for aarch64
   as well as for the x86-64 run of `fixtures` (`docs/reference.md`, Cost).
+  It then runs `fixture_ssimulacra2_cost` alone with `--test-threads=1`; `fixtures` skips that
+  test and runs it again on its own after the other fixture tests.
 
 The dependencies, isobmff-rs, av1-rs, hevc-rs and yuvscale-rs (which brings rayon), are fetched by `cargo fetch --locked` in their
 own image layer; every cargo step of the crate after it runs offline. The crate root denies
@@ -41,7 +43,10 @@ In `src/ssimulacra2.rs`:
   byte under the buffer size and on size overflow, and `Cancelled`. The test also checks the
   memory formula `48·W·H + 364·W·k + 278 528·(t - 1)` for each thread count and that 1080p fits
   100 MiB. `plane_task_matches_old` checks the streamed plane task against the whole-plane blur
-  and norms, bit for bit.
+  and norms, bit for bit. `blur_row_matches_old`, `col_step_matches_blur_cols`,
+  `norms_row_matches_plane_norms`, `to_xyb_matches_xyb_pixel`, `to_linear16_matches` and
+  `downsample_matches_old` check each block loop against the scalar code it replaced, bit for
+  bit, at lengths around the block size.
 - **Blur coefficients.** `n2`, `d1`, `mul_in`, `mul_prev` and `mul_prev2` of all three filters
   are checked against the `CreateRecursiveGaussian` formula, evaluated in double precision
   outside the crate. The test also checks the shifted tables, and that `d1` of the third filter
