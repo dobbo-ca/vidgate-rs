@@ -2056,7 +2056,7 @@ mod tests {
     ];
 
     /// The thread counts every hash is checked with.
-    const THREADS: [usize; 5] = [1, 2, 3, 4, 7];
+    const THREADS: [usize; 6] = [1, 2, 3, 4, 7, 8];
 
     /// The scores of the pairs at every size of `HASH_SIZES`, hashed: a speed change must not
     /// move one bit of one score, on any architecture, kernel or thread count.
@@ -2072,13 +2072,13 @@ mod tests {
         }
     }
 
-    /// The hash of `scores_are_pinned`, from the plain code before any speed change (the same
-    /// on x86_64 and arm64).
+    /// The hash of `scores_are_pinned`, printed by CI on arm64 while that code was still the plain
+    /// code before any speed change; x86_64 gives the same.
     const PINNED: u64 = 0x2c8b_89b5_183f_e451;
 
     /// The time of one score at 640x360 and 1920x1080 (8 and 16-bit pairs) with each thread
     /// count, in release (the log gives ms per score), and the hash of those scores, pinned
-    /// from the plain code before any speed change (the same on x86_64 and arm64).
+    /// in the same way (arm64, plain code; x86_64 gives the same).
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_ssimulacra2_cost() {

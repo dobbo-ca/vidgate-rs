@@ -215,7 +215,7 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     && cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_cost --test-threads=1 --show-output
 
 # The fixtures and copies, for the arm64 cost report (job cost-arm64): the hosted arm64 runner
-# runs fixture_reference_cost on them natively.
+# runs fixture_reference_cost and fixture_ssimulacra2_cost on them natively.
 FROM scratch AS cost-inputs
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies

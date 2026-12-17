@@ -53,6 +53,11 @@ In `src/ssimulacra2.rs`:
   norms and the sentinels around the buffers of `col_step`. `simd_kernels_match_scalar` checks
   that the dispatch (`Simd::get`) gives the kernels exactly when the CPU has them and
   `VIDGATE_SIMD=scalar` is not set, and that whole scores through them match the plain code.
+- **Pinned scores.** `scores_are_pinned` hashes (FNV-1a over the f64 bits) the scores of 8 and
+  16-bit pairs at seven sizes from 8x8 to 321x181, at 1, 2, 3, 4, 7 and 8 threads, and compares
+  each hash with one value printed from the plain code. `fixture_ssimulacra2_cost` does the
+  same at 640x360 and 1920x1080, in the `fixtures` and `cost-arm64` jobs. `scores_are_pinned`
+  runs on every path CI tests: x86_64 and arm64, each with and without `VIDGATE_SIMD=scalar`.
 - **Blur coefficients.** `n2`, `d1`, `mul_in`, `mul_prev` and `mul_prev2` of all three filters
   are checked against the `CreateRecursiveGaussian` formula, evaluated in double precision
   outside the crate. The test also checks the shifted tables, and that `d1` of the third filter

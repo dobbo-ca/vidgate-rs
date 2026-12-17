@@ -248,7 +248,8 @@ later from results on real videos:
   part holds. The bytes are the most each part needs, read from the sources at the pinned commits
   and searched over the picture sizes of that level (at most 8 912 896 luma samples, no side above
   8444). One part is 1 MiB. Unit tests check that the parts marked `*` hold their worst case, and
-  that the copy decode part holds the largest figure of its rows.
+  that the copy decode part holds the largest figure of its rows. For the walks part that worst
+  case is a landscape copy (see its note below).
 
   | Part | Default | Worst source or copy | Bytes | Full | Worst source or copy | Bytes |
   |---|---|---|---|---|---|---|
@@ -276,15 +277,17 @@ later from results on real videos:
     leaves 49 120 bytes; at 1080 lines the widest copy that fits is 2696x1080 (1080x2730 in
     portrait). A 21:9 source fits (2592x1080, 139 149 440 bytes). A wider copy, for example
     3840x1080, is `LimitExceeded`. The copies that the AV1 level bound lets through (below) are
-    far smaller. The full-resolution 4K opt-in (3840x2160) needs its own score budget, to be set
-    when the pipeline adds that opt-in.
+    far smaller. A 3840x2160 copy needs 404 274 176 bytes: the 419 MiB full-resolution part
+    holds it, the 138 MiB default part does not. A caller that offers 4K at full resolution sets
+    the total budget for it when it adds that option.
   - *Walks and buffers*: the buffers listed below and a source sample of the whole CPB,
     22 000 000 bytes. The worst case leaves 7 576 024 bytes at the default caps and 18 221 080 at
     full resolution for the SEI scan and the sample tables of both files. That worst case is a
     2696x1080 copy: a portrait copy taller than 2696 lines, which the score part still holds up
     to 1080x2730, takes about 15 bytes more per added pixel (550 800 at 1080x2730), so the SEI
-    scan and the tables get less than the CPB and 7 MiB. A part too small is `LimitExceeded`,
-    never a check that passes.
+    scan and the tables get less than the CPB and 7 MiB. Today the AV1 level 4.1 bound
+    (below) refuses such a copy first (2 916 000 luma samples at 1080x2700, above
+    2 359 296). A part too small is `LimitExceeded`, never a check that passes.
   - The temporal check has no buffer of its own: it reads the luma of the scaled reference and of
     the copy's frame.
   - *Sample tables*: a plain file keeps only table offsets, so its length costs nothing. A
@@ -369,8 +372,9 @@ SEI scan, scale and hash). First figures, from the run that wired the path in:
 | `m4_full`, 1 | arm64 | 9.9 | 14.2 | 4.2 | 6.4 | 46.4 | 82.5 |
 | `m4_full`, 4 | arm64 | 10.8 | 10.0 | 3.0 | 6.4 | 46.5 | 78.3 |
 
-SSIMULACRA2 takes most of the time; on x86_64 it is about 6.5 times its arm64 time. These
-figures are from before the scorer took `max_threads` (`docs/ssimulacra2.md`, Threads).
+These figures are from before the scorer took `max_threads` and before its FMA and SIMD kernels
+(`docs/ssimulacra2.md`, Threads and SIMD); then SSIMULACRA2 took most of the time, and on x86_64
+about 6.5 times its arm64 time.
 
 ## Decisions (accepted in review, 2026-12-11)
 
