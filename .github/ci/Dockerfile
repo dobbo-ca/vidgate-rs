@@ -199,6 +199,10 @@ RUN ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) C
 # The tests run in release: the reference path scores every copy with SSIMULACRA2, which is
 # slow unoptimised.
 FROM src AS fixture-tests
+# Diagnostic, easy to remove: the float instruction counts of the SSIMULACRA2 code in the release
+# asm (.github/ci/asm-count.sh), built in a target dir of its own. It never fails the build.
+RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
+    find src -type f -exec touch {} + && { sh .github/ci/asm-count.sh /src/target/asm || true; }
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies
 COPY --from=hash-fixtures /hash /hash
@@ -210,9 +214,10 @@ ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies VIDGATE_HASH=/hash VIDGATE
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + \
     && cargo test --release --locked --features fixtures --test census --test entry --test copies -- --show-output \
-    && cargo test --release --locked --features fixtures --lib fixture_ -- --show-output --skip fixture_ssimulacra2_cost \
+    && cargo test --release --locked --features fixtures --lib fixture_ -- --show-output --skip fixture_ssimulacra2_cost --skip fixture_ssimulacra2_stages \
     && nproc && { lscpu | grep -E 'Model name|Thread|Core' || true; } \
-    && cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_cost --test-threads=1 --show-output
+    && cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_cost --test-threads=1 --show-output \
+    && cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_stages --test-threads=1 --show-output
 
 # The fixtures and copies, for the arm64 cost report (job cost-arm64): the hosted arm64 runner
 # runs fixture_reference_cost on them natively.
