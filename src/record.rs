@@ -1,6 +1,7 @@
 //! The record of one AV1 copy (`docs/record.md`): [`check_av1`] runs the census, timing, track
-//! and AV1 checks of a copy against its source, the `ftyp` brand check, and the size and
-//! SHA-256 of both files, and keeps them in a [`Record`] with a fixed pass rule and a JSON form.
+//! and AV1 checks of a copy against its source, the `ftyp` brand check, the size and SHA-256 of
+//! both files and the reference checks, and keeps them in a [`Record`] with a fixed pass rule and a
+//! JSON form.
 //! A problem in the source is an `Err`; a problem in the copy, an unreadable copy included, is a
 //! failed [`Check`].
 
@@ -16,7 +17,7 @@ use crate::rate::RateClass;
 use crate::sha256::{self, Kernel};
 use crate::timing::{self, SKIPPED, Timing};
 use crate::tracks::{self, BoxPath, Tracks};
-use crate::{Check, Error, Limits, Params};
+use crate::{Check, Error, Limits, Params, reference};
 
 /// The `ftyp` of a copy with no sample groups and every `trun` of version 0: major brand
 /// `iso5`, minor version 0, compatible brands `iso5`, `iso6`, `av01`.
@@ -61,6 +62,16 @@ pub struct Codecs {
     pub audio: Vec<String>,
 }
 
+/// The figures of `reference.ssimulacra2` that are not in its summary, in hundredths of a score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Figures {
+    /// The lower edge of the first histogram bin at which the cumulative count reaches
+    /// `ceil(N / 100)`.
+    pub p1: i64,
+    /// `floor(100 * mean)` of the scores.
+    pub mean: i64,
+}
+
 /// The checks of one AV1 copy against its source (`docs/record.md`). `None` for `timing`,
 /// `tracks` or `av1` means the check did not run (every one of its checks `ran: false`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,10 +102,13 @@ pub struct Record {
     /// `ftyp`, or there is more than one; 1 the box is not the expected one byte for byte.
     /// `summary = [bits, 5 or 6]`, the major brand (`iso5` or `iso6`) the copy's boxes allow.
     pub ftyp: Check,
-    /// The reference checks: SSIMULACRA2 against the crate's own decode and scale of the
-    /// source, the temporal check, the source picture hash and the copy decode. Not in this
-    /// version: all `ran: false`.
+    /// The reference checks (`docs/reference.md`): SSIMULACRA2 against the crate's own decode
+    /// and scale of the source, the temporal check, the source picture hash and the copy decode.
+    /// All `ran: false` when `copy_readable` fails or `timing` did not run; `ssimulacra2` and
+    /// `temporal` also when `decode` fails.
     pub reference: [Check; 4],
+    /// The SSIMULACRA2 `p1` and `mean`; `None` when `reference.ssimulacra2` did not run.
+    pub ssimulacra2: Option<Figures>,
     /// The codecs strings of the copy; `None` when `copy_readable` fails.
     pub codecs: Option<Codecs>,
     /// The SHA-256 kernel in use ([`sha256::kernel`]).
@@ -230,6 +244,11 @@ impl Record {
             )?,
             None => f.write_str("null")?,
         }
+        f.write_str(",\"ssimulacra2\":")?;
+        match self.ssimulacra2 {
+            Some(s) => write!(f, "{{\"p1\":{},\"mean\":{}}}", s.p1, s.mean)?,
+            None => f.write_str("null")?,
+        }
         f.write_str(",\"checks\":{")?;
         for (i, (key, c)) in self.checks().iter().enumerate() {
             let comma = if i == 0 { "" } else { "," };
@@ -286,9 +305,9 @@ fn or_null(f: &mut String, v: Option<impl fmt::Display>) -> fmt::Result {
 
 /// Checks one AV1 copy against its source and records the result (`docs/record.md`): the census
 /// of the source, then of the copy, [`timing::check`], [`tracks::check`], [`av1::check`] with
-/// `params`, the `ftyp` brand check, the codecs strings of the copy, and the size and SHA-256
-/// of each file. The reference checks are not in this version, so no record passes yet
-/// ([`Record::pass`]). Nothing is deleted.
+/// `params`, the `ftyp` brand check, the codecs strings of the copy, the size and SHA-256 of
+/// each file, and last the reference checks (`docs/reference.md`) when the copy was readable and
+/// `timing` ran. Nothing is deleted.
 ///
 /// Memory: one step at a time, each within `limits.max_alloc` less the `unequal` and `items`
 /// paths of [`tracks::check`] the record already holds; the codecs strings take 16 bytes each;
@@ -341,6 +360,7 @@ pub fn check_av1<S: Read + Seek, C: Read + Seek>(
         av1: None,
         ftyp: SKIPPED,
         reference: [SKIPPED; 4],
+        ssimulacra2: None,
         codecs: None,
         simd: sha256::kernel(limits),
     };
@@ -359,7 +379,44 @@ pub fn check_av1<S: Read + Seek, C: Read + Seek>(
     boxes::check(cancel)?;
     rec.source = hashed(&mut s, limits, cancel)?;
     rec.copy = hashed(&mut c, limits, cancel)?;
+    if let (true, Some(t), Some(k)) = (rec.copy_readable.pass, rec.timing, &rec.tracks) {
+        boxes::check(cancel)?;
+        let left = left(limits, k)?;
+        // The codecs strings the record holds, as `codecs` charged them.
+        let mut strings = 0;
+        if let Some(c) = &rec.codecs {
+            let names = c.audio.len().saturating_add(1).saturating_mul(CODEC);
+            let list = c.audio.capacity().saturating_mul(size_of::<String>());
+            strings = names.saturating_add(list);
+        }
+        let left = Limits {
+            max_alloc: left
+                .max_alloc
+                .checked_sub(strings)
+                .ok_or(Error::LimitExceeded)?,
+            ..left
+        };
+        let target = t.rate.target;
+        let (checks, figures) = reference::check(&mut s, &mut c, target, params, &left, cancel)?;
+        (rec.reference, rec.ssimulacra2) = (checks, figures);
+    }
     Ok(rec)
+}
+
+/// `limits` less the `unequal` and `items` paths of `t`, which the record holds.
+fn left(limits: &Limits, t: &Tracks) -> Result<Limits, Error> {
+    let held = t
+        .unequal
+        .capacity()
+        .saturating_add(t.items.capacity())
+        .saturating_mul(size_of::<BoxPath>());
+    Ok(Limits {
+        max_alloc: limits
+            .max_alloc
+            .checked_sub(held)
+            .ok_or(Error::LimitExceeded)?,
+        ..*limits
+    })
 }
 
 /// The steps that read the copy, in order; `step` is set to the one running.
@@ -387,18 +444,7 @@ fn copy_steps<S: Read + Seek, C: Read + Seek>(
     boxes::check(cancel)?;
     *step = 3;
     let t = tracks::check(&mut *s, &mut *c, limits, cancel)?;
-    let held = t
-        .unequal
-        .capacity()
-        .saturating_add(t.items.capacity())
-        .saturating_mul(size_of::<BoxPath>());
-    let left = Limits {
-        max_alloc: limits
-            .max_alloc
-            .checked_sub(held)
-            .ok_or(Error::LimitExceeded)?,
-        ..*limits
-    };
+    let left = left(limits, &t)?;
     rec.tracks = Some(t);
     boxes::check(cancel)?;
     *step = 4;
@@ -747,7 +793,7 @@ mod tests {
     use super::*;
     use crate::Feature;
     use crate::av1::QIdx;
-    use crate::av1::tests::pair;
+    use crate::av1::tests::{decodable_pair, pair};
     use crate::boxes::build::{bx, entry as visual, fbx, moov, trak};
     use crate::rate::Stats;
     use std::io::Cursor;
@@ -784,9 +830,11 @@ mod tests {
         check_av1(Cursor::new(src), Cursor::new(copy), &P24, &L, &GO)
     }
 
+    /// The writer's copy of a source hevc-rs decodes passes the AV1, `ftyp` and four reference
+    /// checks.
     #[test]
     fn writer_copy() {
-        let (src, copy) = pair();
+        let (src, copy) = decodable_pair();
         let r = run(&src, &copy).unwrap();
         assert_eq!(r.copy_readable, ok(0, -1));
         assert_eq!(r.census, [ok(1, -1); 2]);
@@ -805,8 +853,19 @@ mod tests {
         assert_eq!(a.q_idx, Some(q));
         // The writer's own copy: no groups, `trun` version 0.
         assert_eq!(r.ftyp, ok(0, 5));
-        assert_eq!(r.reference, [SKIPPED; 4]);
-        assert!(!r.pass());
+        // Three frames kept, no source hash SEI, every copy frame decoded.
+        assert_eq!(r.timing.map(|t| t.rate.kept), Some(3));
+        let [ssimulacra2, temporal, source_hash, decode] = r.reference;
+        assert!(ssimulacra2.ran && ssimulacra2.pass, "{:?}", r.reference);
+        assert!(temporal.ran && temporal.pass, "{:?}", r.reference);
+        assert_eq!(source_hash, ok(0, -1));
+        assert_eq!(decode, ok(3, -1));
+        assert!(r.ssimulacra2.is_some());
+        // The test writer keeps the source's `tkhd` size, so `tracks.headers` fails (bit 2) and
+        // the record does not pass; every other check does.
+        let headers = r.tracks.as_ref().map(|t| t.headers);
+        assert_eq!(headers, Some(fails(4, 1)));
+        assert!(!r.pass(), "{r:?}");
         let size = |b: &[u8]| u64::try_from(b.len()).unwrap();
         let hash = |b: &[u8]| sha256::hash(b, &L, &GO).unwrap();
         assert_eq!(
@@ -1243,6 +1302,7 @@ mod tests {
             }),
             ftyp: ok(0, 5),
             reference: [SKIPPED; 4],
+            ssimulacra2: None,
             codecs: Some(Codecs {
                 video: "av01.0.01M.08".to_string(),
                 audio: vec!["mp4a.40.2".to_string(), "mp4a.40.5".to_string()],
@@ -1340,7 +1400,7 @@ mod tests {
             "\"pass\":false,",
             "\"rate\":{\"class\":\"cfr\",\"sn\":30,\"sd\":1,\"target\":null,\"kept\":3,",
             "\"short_gap\":0,\"g_min\":20,\"s_max\":3},",
-            "\"q_idx\":{\"min\":45,\"max\":83,\"lowered\":2},",
+            "\"q_idx\":{\"min\":45,\"max\":83,\"lowered\":2},\"ssimulacra2\":null,",
             "\"checks\":{\"copy_readable\":[true,true,0,-1],",
             "\"census.source\":[true,true,1,-1],\"census.copy\":[true,true,1,-1],",
             "\"timing.frame_count\":[true,true,3,3],\"timing.pts\":[true,true,0,-1],",
@@ -1357,6 +1417,15 @@ mod tests {
         ];
         let want = parts.concat();
         assert_eq!(fixed().to_json(), want);
+        // The SSIMULACRA2 figures, right after `q_idx`.
+        let mut r = fixed();
+        r.ssimulacra2 = Some(Figures {
+            p1: 7012,
+            mean: 8576,
+        });
+        let json = r.to_json();
+        let figures = ",\"lowered\":2},\"ssimulacra2\":{\"p1\":7012,\"mean\":8576},\"checks\":{";
+        assert!(json.contains(figures), "{json}");
         // No audio track; no tracks or codecs (an unreadable copy).
         let mut r = fixed();
         if let Some(c) = r.codecs.as_mut() {

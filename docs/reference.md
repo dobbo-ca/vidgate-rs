@@ -2,11 +2,10 @@
 
 The four reference checks of a `Record` (`reference.ssimulacra2`, `reference.temporal`,
 `reference.source_hash`, `reference.decode`) compare the copy with a reference that this crate
-builds from the source bytes itself. Until they land they report `ran: false`, so no record
-passes (`docs/record.md`). This note is the design and the implementation plan. The source side
-(step 2 of the plan) is `src/reference.rs`. Step 3 is done: the conversion to the SSIMULACRA2
-input is `src/colour.rs`, and the SSIMULACRA2 histogram, the temporal figure and the floor table
-are `src/score.rs`. `check_av1` runs them from step 4 on.
+builds from the source bytes itself (`docs/record.md`). This note is the design and the
+implementation plan, which is done: the source side and the copy side are `src/reference.rs`,
+the conversion to the SSIMULACRA2 input is `src/colour.rs`, and the SSIMULACRA2 histogram, the
+temporal figure and the floor table are `src/score.rs`.
 
 ```text
 source samples, decode order        source timestamps        copy samples
@@ -37,10 +36,10 @@ shared-code risk the gate accepts and documents.
 
 ## Inputs
 
-`reference::check(src, copy, timing, params, limits, cancel)` runs inside `check_av1` as the
-last step, after the sizes and hashes. It needs the source class and target that
-`timing::check` found (`Timing.rate`), so it runs only when `timing` ran. When `copy_readable`
-fails or `timing` is `None`, the four reference checks stay `ran: false`.
+`reference::check(src, copy, target, params, limits, cancel)` runs inside `check_av1` as the
+last step, after the sizes and hashes, with the limits of the AV1 step. It needs the target rate
+that `timing::check` found (`Timing.rate.target`), so it runs only when `timing` ran. When
+`copy_readable` fails or `timing` is `None`, the four reference checks stay `ran: false`.
 
 Source problems are an `Err`, as in every other step: a source picture that does not decode, a
 source sample that gives other than one picture (P2: `Unsupported(Timing)`), a malformed SEI
@@ -137,10 +136,17 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
   `av1::Decoder::decode_temporal_unit` with film grain off and metadata not kept; frames are
   recycled. av1-rs decodes intra frames only until its inter decode lands (it returns
   `InterFrame`), which is enough for the all-intra copies of this milestone.
+- The sink of the source side decodes the copy's next sample for each kept frame, so the copy is
+  read in step with the source and no frame waits.
 - The check passes when every unit decodes, each gives one shown frame, the frame count equals
-  the kept count, and each frame has the expected size, 4:2:0 and the source bit depth.
-- `summary = [frames decoded, index of the first failing frame or -1]`. When it fails,
-  `reference.ssimulacra2` and `reference.temporal` do not run.
+  the kept count, and each frame has the expected size, 4:2:0 and the source bit depth, in the
+  room of the freed source picture (below). A missing sample fails at the kept frame that has
+  none, a sample left over at the index past the last kept frame, and a sample the container
+  reader cannot read fails like one that does not decode. Only the cancel flag, the limits and
+  I/O are errors.
+- `summary = [frames decoded, kept index of the first failing frame or -1]`. After the first
+  failing frame no sample is decoded, and `reference.ssimulacra2` and `reference.temporal` do
+  not run. The source walk goes on, for `reference.source_hash`.
 - In CI the copy is also decoded by dav1d and must be bit-exact with av1-rs (plan, Decode row).
 
 ## SSIMULACRA2 (`reference.ssimulacra2`)
@@ -153,7 +159,8 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
   f64 sum).
 - Figures as integers in hundredths: `floor(100 * score)`. `summary = [min, index of the min
   frame]` (the first kept frame with that score, counted from 0); `p1` and `mean` are figures
-  in the record JSON (`docs/record.md`). The check passes when `min` and `p1` meet their floors.
+  of the record (`Record.ssimulacra2`, JSON `"ssimulacra2":{"p1":N,"mean":N}`, `docs/record.md`).
+  The check passes when `min` and `p1` meet their floors.
 
 ### Conversion to the SSIMULACRA2 input
 
@@ -239,8 +246,8 @@ later from results on real videos:
 - **The parts.** The goal is every source within Level 5.1, High tier, whose copy the SSIMULACRA2
   part holds. The bytes are the most each part needs, read from the sources at the pinned commits
   and searched over the picture sizes of that level (at most 8 912 896 luma samples, no side above
-  8444). One part is 1 MiB. Unit tests check that the parts marked `*` hold their worst case; the
-  copy decode gets its test with step 4.
+  8444). One part is 1 MiB. Unit tests check that the parts marked `*` hold their worst case, and
+  that the copy decode part holds the largest figure of its rows.
 
   | Part | Default | Worst source or copy | Bytes | Full | Worst source or copy | Bytes |
   |---|---|---|---|---|---|---|
@@ -326,18 +333,35 @@ later from results on real videos:
   charged to its own part. At most one decoded source picture is held, and it is freed before the
   scaled frame goes on. Only the sample tables of a fragmented file grow with the video length.
   What is left after the buffers allocated up front is for the sample buffer and the SEI scan.
-- **The copy side** (step 4) adds a third sample walk and no large buffer: the decoded copy frame,
-  which av1-rs stops charging when it returns it, takes the room of the freed source picture (a
-  copy is never larger than its coded source), and the copy's samples go through the sample buffer
-  of the source, which is free after the `push`.
+- **The copy side** adds a third sample walk and no large buffer: the decoded copy frame, which
+  av1-rs stops charging when it returns it, takes the room of the freed source picture (a copy is
+  never larger than its coded source; a frame of more bytes fails `reference.decode`), and the
+  copy's samples go through the sample buffer of the source, which is free after the `push`. The
+  copy's movie, its sample walk, the RGB16 frames, the histogram and the conversion tables are
+  charged to the walks part with the source's buffers, before the first `push`.
 - **Before any decode** the crate allocates the scorer, the RGB16 frames, the pulled picture and
   the scaled reference; a `max_alloc` too small for them is `LimitExceeded` before the first
   `push`. The libraries and the sample buffer check their shares as they go.
 - The cancel flag is read once per frame here and inside every library call.
 
-Cost: the PR that wires the path in reports the time per frame of each stage (source decode,
-scale, conversion, SSIMULACRA2, copy decode) on the M4 fixtures on GitHub-hosted runners,
-x86_64 and arm64, 1 and 4 threads.
+Cost: `fixture_reference_cost` logs the time of each stage in milliseconds per kept frame, in
+release on GitHub-hosted runners: x86_64 in the `fixtures` job (in its container), arm64 in
+`cost-arm64` (native). The copies are 640x360; "rest" is the source side less the decode (read,
+SEI scan, scale and hash). First figures, from the run that wired the path in:
+
+| Copy, threads | Arch | Source decode | Rest | Copy decode | Conversion | SSIMULACRA2 | Whole |
+|---|---|---|---|---|---|---|---|
+| `m4a_full`, 1 | x86_64 | 22.0 | 16.4 | 3.0 | 7.6 | 306.8 | 334.5 |
+| `m4a_full`, 4 | x86_64 | 15.0 | 9.7 | 3.1 | 7.7 | 300.6 | 335.0 |
+| `m4_full`, 1 | x86_64 | 10.3 | 9.1 | 3.5 | 7.3 | 299.3 | 333.6 |
+| `m4_full`, 4 | x86_64 | 11.5 | 7.6 | 3.4 | 7.3 | 300.1 | 331.9 |
+| `m4a_full`, 1 | arm64 | 15.7 | 14.1 | 3.8 | 6.4 | 46.5 | 87.1 |
+| `m4a_full`, 4 | arm64 | 14.8 | 9.7 | 2.7 | 6.5 | 46.5 | 80.8 |
+| `m4_full`, 1 | arm64 | 9.9 | 14.2 | 4.2 | 6.4 | 46.4 | 82.5 |
+| `m4_full`, 4 | arm64 | 10.8 | 10.0 | 3.0 | 6.4 | 46.5 | 78.3 |
+
+SSIMULACRA2 runs on one thread and takes most of the time; on x86_64 it is about 6.5 times its
+arm64 time.
 
 ## Decisions (accepted in review, 2026-12-11)
 
@@ -368,7 +392,7 @@ Each step is one PR, with its tests, docs and CI in the same PR.
 | 1 | vidgate-rs | `src/md5.rs` (RFC 1321 A.5 vectors), `src/hash.rs` (D.3.20 MD5, CRC, checksum on planes; synthetic vectors for each `hash_type`, the CRC check value, payload-length and reserved-type cases) | about 400 lines |
 | 2 | vidgate-rs | `src/reference.rs` source side: decode walk, timestamp cursor, own SEI 132, pairing, kept set, crop, scale; `Limits::max_threads`; the split; pin hevc-rs (step H) and add yuvscale-rs; CI: the hevc-rs conformance streams with SEI 132 (cropped ones included) through the own hash | about 700 lines; the code is `src/reference.rs` |
 | 3 | vidgate-rs | `src/colour.rs` (conversion, fdlibm ports, `NOTICE`), histogram, temporal, floor table; CI: libjxl `ssimulacra2` on the PPM pairs, the conversion against `zscale` | about 600 lines; done: `src/colour.rs`, `src/score.rs` |
-| 4 | vidgate-rs | Copy decode, the four checks in `Record` and the JSON (`docs/record.md`), alloc and cancel tests, dav1d bit-exact in CI, the cost report | about 500 lines |
+| 4 | vidgate-rs | Copy decode, the four checks in `Record` and the JSON (`docs/record.md`), alloc and cancel tests, dav1d bit-exact in CI, the cost report | about 500 lines; done: `src/reference.rs`, `src/record.rs` |
 
 Tests that must exist when the path is wired in:
 

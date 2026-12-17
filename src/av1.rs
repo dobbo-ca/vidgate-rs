@@ -635,7 +635,7 @@ pub(crate) fn hevc_err(e: ::hevc::Error) -> Error {
 }
 
 /// The av1-rs errors that stop the check: the cancel flag and the limits.
-fn av1_fatal(e: ::av1::Error) -> Result<(), Error> {
+pub(crate) fn av1_fatal(e: ::av1::Error) -> Result<(), Error> {
     match e {
         ::av1::Error::Cancelled => Err(Error::Cancelled),
         ::av1::Error::AllocLimit | ::av1::Error::OutOfMemory | ::av1::Error::MetadataLimit => {
@@ -1396,6 +1396,11 @@ pub(crate) mod tests {
 
     /// A video `trak` of 3 samples of 20 ticks at 600 with the sample entry `entry`.
     fn video_trak(id: u32, entry: Vec<u8>) -> Vec<u8> {
+        video_trak_sized(id, entry, 7)
+    }
+
+    /// [`video_trak`] with samples of `size` bytes.
+    fn video_trak_sized(id: u32, entry: Vec<u8>, size: u32) -> Vec<u8> {
         trak_timed(&Timed {
             id,
             handler: *b"vide",
@@ -1406,7 +1411,7 @@ pub(crate) mod tests {
             ctts: None,
             tkhd: 60,
             mdhd: None,
-            size: 7,
+            size,
         })
     }
 
@@ -1471,6 +1476,60 @@ pub(crate) mod tests {
     /// A 64x48 source and its 32x24 copy at a cap of 24, as the writer makes it.
     pub(crate) fn pair() -> (Vec<u8>, Vec<u8>) {
         let src = source();
+        let copy = write(&src, &spec(&enc()));
+        (src, copy)
+    }
+
+    /// A source hevc-rs decodes, with the samples and timing of [`source`]: three flat mid-grey
+    /// 64x48 8-bit 4:2:0 pictures from hevc-rs's own encoder, BT.709 limited range with no chroma
+    /// location, its `hvcC` in a 64x48 `hvc1` entry.
+    pub(crate) fn decodable() -> Vec<u8> {
+        let color = ::hevc::ColorInfo {
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coeffs: 1,
+            full_range: false,
+            chroma_sample_loc: None,
+        };
+        let timing = ::hevc::VideoTiming {
+            timescale: 600,
+            min_gap: Some(20),
+            decode_delay: 0,
+        };
+        let (opts, limits) = (::hevc::EncodeOptions::default(), ::hevc::Limits::default());
+        let mut e = ::hevc::Encoder::new(64, 48, 8, &color, &timing, &opts, &limits).unwrap();
+        let (y, uv) = (vec![128u16; 64 * 48], vec![128u16; 32 * 24]);
+        let image = ::hevc::Image {
+            width: 64,
+            height: 48,
+            bit_depth: 8,
+            layout: ::hevc::Layout::Yuv420,
+            planes: [&y, &uv, &uv],
+            strides: [64, 32, 32],
+        };
+        let mut units = Vec::new();
+        for tag in [0, 20, 40] {
+            let frame = ::hevc::FrameIn {
+                image: &image,
+                tag,
+                force_idr: false,
+                sei: &[],
+                rpu: None,
+            };
+            e.push(&frame, &GO).unwrap();
+            units.push(e.pull().unwrap().data);
+        }
+        // Every picture is the same IDR, so one sample size fits all three.
+        assert!(units.iter().all(|u| *u == units[0]));
+        let size = u32::try_from(units[0].len()).unwrap();
+        let entry = visual(b"hvc1", &[bx(b"hvcC", e.hvcc())]);
+        let trak = video_trak_sized(1, entry, size);
+        [head_bytes(&units.concat()), moov(&[trak])].concat()
+    }
+
+    /// [`decodable`] and its 32x24 copy at a cap of 24, as the writer makes it.
+    pub(crate) fn decodable_pair() -> (Vec<u8>, Vec<u8>) {
+        let src = decodable();
         let copy = write(&src, &spec(&enc()));
         (src, copy)
     }
@@ -2761,6 +2820,46 @@ pub(crate) mod tests {
         let src = sei_source(hvcc_with(&[pre]), &[first, next.clone(), next], 20, None);
         let copy = md_copy(&src, &[hdr_frame0(), hdr(), hdr()]);
         (src, copy)
+    }
+
+    /// A source whose info SEI (5) is in the `hvcC` and again in band in picture 0, as x265
+    /// writes it with `repeat-headers`, and in band in picture 1. Picture 0 also has a 136 of
+    /// the same bytes and a 5 one byte apart. The expected lists of the three frames.
+    fn repeat_pair() -> (Vec<u8>, [Vec<Vec<u8>>; 3]) {
+        let (info, near) = (&b"x265 build"[..], &b"x265 builD"[..]);
+        let pre = sei_nal(39, &[(5, info)]);
+        let own = sei_nal(39, &[(5, info), (136, info), (5, near)]);
+        let again = sei_nal(39, &[(5, info)]);
+        let first = au(&[&own[..], &SLICE[..]]);
+        let second = au(&[&again[..], &SLICE[..]]);
+        let third = au(&[&SLICE[..]]);
+        let src = sei_source(hvcc_with(&[pre]), &[first, second, third], 20, None);
+        let f0 = vec![private(5, info), private(136, info), private(5, near)];
+        (src, [f0, vec![private(5, info)], vec![]])
+    }
+
+    /// An exact repeat of a 5 or 136 on one picture is expected once; a repeat on a later
+    /// picture is that picture's own; a message that is not an exact repeat must be there.
+    #[test]
+    fn metadata_exact_repeat() {
+        let (src, [f0, f1, f2]) = repeat_pair();
+        let run = |md: &[Vec<Vec<u8>>]| go(&src, &md_copy(&src, md)).unwrap();
+        let a = run(&[f0.clone(), f1.clone(), f2.clone()]);
+        pass_but(&a, &[]);
+        assert_eq!(a.metadata, ok(0, -1));
+        // The repeat carried twice on frame 0, the 136 or the near 5 dropped there.
+        let twice = [f0.clone(), vec![f0[0].clone()]].concat();
+        let no_136 = vec![f0[0].clone(), f0[2].clone()];
+        let no_near = f0[..2].to_vec();
+        for x in [twice, no_136, no_near] {
+            let a = run(&[x, f1.clone(), f2.clone()]);
+            assert_eq!(a.metadata, fails(1, 0));
+            pass_but(&a, &["metadata"]);
+        }
+        // The repeat on picture 1 dropped from frame 1.
+        let a = run(&[f0, vec![], f2]);
+        assert_eq!(a.metadata, fails(1, 1));
+        pass_but(&a, &["metadata"]);
     }
 
     #[test]

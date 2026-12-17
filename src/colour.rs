@@ -9,7 +9,7 @@
 //!
 //! Speed: a 1080p pair is 12 million channel values, so each function of one variable goes
 //! through a table of [`NODES`] + 1 `f32` nodes made once with the exact port, read with linear
-//! interpolation. The direct formulas stay ([`first`], [`last`], [`hlg_direct`]); a test holds
+//! interpolation. The direct formulas stay ([`first`], [`last`], `hlg_direct`); a test holds
 //! the tables to them. Computed with the node spacing and `f64` arithmetic (an `f32` table
 //! and position add at most 0.02), the largest distance between the interpolated and the direct
 //! value, in 16-bit codes: BT.1886 0.004, sRGB 0.002, PQ 0.001; HLG, the inverse OETF 0.0001 and
@@ -323,6 +323,7 @@ fn last(l: f64) -> f64 {
 
 /// The direct formula of HLG for R'G'B' in `[0, 1]`: the codes (not rounded) of the three
 /// channels after the inverse OETF, the OOTF `L = Ys^0.2 * Es` and the sRGB OETF.
+#[cfg(test)]
 fn hlg_direct(e: [f64; 3]) -> [f64; 3] {
     let s = e.map(hlg_inverse);
     let ys = f64::from(YS[0]) * s[0] + f64::from(YS[1]) * s[1] + f64::from(YS[2]) * s[2];

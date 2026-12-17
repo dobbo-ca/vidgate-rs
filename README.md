@@ -44,11 +44,10 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
 - `check_av1` runs every check above on one AV1 copy against its HEVC source, with the `ftyp`
   brand check, the copy's RFC 6381 codecs strings, the paths and count of its metadata items
   and the size and SHA-256 of both files, and returns a `Record` with a pass rule
-  and a JSON form (`docs/record.md`). The reference checks (SSIMULACRA2 against the crate's own
-  decode and scale of the source, the temporal check, the source picture hash and the copy
-  decode) are not in this version; they report `ran: false`, so no record passes yet. Their source
-  side (decode, picture hash, crop and scale, `docs/reference.md`) is in the crate but not run by
-  `check_av1` yet. A record covers one AV1 copy. Nothing in this crate deletes anything.
+  and a JSON form (`docs/record.md`). Last it runs the reference checks (`docs/reference.md`):
+  SSIMULACRA2 of the copy against the crate's own decode and scale of the source, the temporal
+  check, the source picture hash and the copy decode. A record covers one AV1 copy. Nothing in
+  this crate deletes anything.
 
 ## API
 

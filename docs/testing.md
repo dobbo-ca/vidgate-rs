@@ -1,8 +1,8 @@
 # Testing
 
-CI (`.github/workflows/ci.yml`) has four jobs. `test`, `oracle` and `fixtures` run on
+CI (`.github/workflows/ci.yml`) has five jobs. `test`, `oracle` and `fixtures` run on
 GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`; `arm64` runs on
-`ubuntu-24.04-arm` without Docker.
+`ubuntu-24.04-arm` without Docker; so does `cost-arm64`.
 
 - `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
   separately from the pipeline), then runs `cargo fmt --check`, `cargo clippy --all-targets
@@ -13,9 +13,13 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
   tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
-  and Copies, below), the source side of the reference path and a rehearsal of its scores
-  (Reference source side, below), and the colour conversion against ffmpeg `zscale` (Colour
-  conversion, below).
+  and Copies, below), the reference path (Reference path, below), and the colour conversion
+  against ffmpeg `zscale` (Colour conversion, below). It runs the fixture tests in release,
+  since the reference path scores every copy with SSIMULACRA2, and it uploads the fixtures and
+  copies for `cost-arm64`.
+- `cost-arm64` (after `fixtures`) downloads those files and runs `fixture_reference_cost` in
+  release natively on arm64, so the per-frame cost of the reference path is logged for aarch64
+  as well as for the x86-64 run of `fixtures` (`docs/reference.md`, Cost).
 
 The dependencies, isobmff-rs, av1-rs, hevc-rs and yuvscale-rs (which brings rayon), are fetched by `cargo fetch --locked` in their
 own image layer; every cargo step of the crate after it runs offline. The crate root denies
@@ -85,7 +89,7 @@ reader (cancel and a failed read), and the kernel parity and dispatch tests list
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`e5b9c2ea3964788fa64d52b79d8ce26275a29b2b` (a file fetch, not a Cargo dependency). The `fixtures`
+`12fdb3bf43b4afb662ad2bfcc9ce5e9ed0aa7fa8` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, the pins of vidcopy-rs's own fixture
 stage), and the script checks every file against `SHA256SUMS`, so a different file fails the job.
@@ -107,7 +111,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `e5b9c2ea3964788fa64d52b79d8ce26275a29b2b` (the same commit as the fixture recipe) and
+commit `12fdb3bf43b4afb662ad2bfcc9ce5e9ed0aa7fa8` (the same commit as the fixture recipe) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
@@ -115,7 +119,8 @@ copy is kept. The stage only makes files: vidgate has no Cargo dependency on vid
 The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and runs
 `tests/copies.rs` over the thirteen copies (`m4`, `m4a`, `hdr`, `m4_full`, `m4a_full`, `tapt`,
 `hdr_boxes`, `unspec`, `bt601_625`, `bt601_525`, `pq`, `pq_sei`, `pq_boxes`, each
-`<stem>.av1.mp4`; the `tapt` copy is scaled to a short side of 180):
+`<stem>.av1.mp4`; the `tapt` copy is scaled to a short side of 180). The tests of the stage run in
+release (`cargo test --release`) with `--show-output`, so the per-copy scores print:
 
 - the census of every copy passes, and the video track (the first track) has the kept frame
   count (60, 60, 30, 120, 60, then 3 for each of the other eight) with a non-zero byte total;
@@ -145,18 +150,28 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   9, 18, 9 for the HLG copies (`hdr`, `hdr_boxes`), 2, 2, 2 for `unspec`, 5, 6, 5 for
   `bt601_625`, 6, 6, 6 for `bt601_525` and 9, 16, 9 for the three PQ copies;
 - `check_av1` of each copy against its source fixture with the same parameters: an `Ok` record
-  whose every check runs and passes, `copy_readable` and `ftyp` included, while the reference
-  checks do not run, so `pass()` is false. `ftyp` is `iso5` (`[0, 5]`) for the video-only copies
-  and `iso6` (`[0, 6]`) for the two `_full` copies, whose AAC `roll` group the copy carries as an
-  `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality ladder of the
-  copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the 10-bit `hdr`,
-  `hdr_boxes`, `pq`, `pq_sei` and `pq_boxes`), `lowered` is at most the frame count, and the
-  sizes are the file lengths. The video codecs string is `av01.0.LLM.DD` with the copy's declared
-  level (`01`, `00` for `tapt` and the six colour copies) and depth (`08`, `10` for the five
-  10-bit copies); the two `_full` copies have one audio string, `mp4a.40.2` (ffmpeg's AAC encoder
-  writes AAC-LC), the others none. No metadata item path is kept, since the copy's metadata
-  equals the source's, and the copy's item count is 0: the fixtures set no tag (the MOV ones drop
-  all metadata, the MP4 ones are written bit-exact).
+  whose every check runs, the four reference checks included, with `source_hash` and `decode`
+  passing (`decode` is `[frames, -1]`); the log gives the SSIMULACRA2 and temporal summaries and
+  figures of each copy. Every check passes and so does `pass()`. (The `pq_sei` and `pq_boxes`
+  sources carry x265's info SEI in the `hvcC` and again in band on the first picture; the copy
+  carries it once, `docs/av1.md`, Metadata.) `ftyp` is `iso5` (`[0, 5]`) for the video-only
+  copies and `iso6` (`[0, 6]`) for the two `_full` copies, whose AAC `roll` group the copy
+  carries as an `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality
+  ladder of the copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the
+  10-bit `hdr`, `hdr_boxes`, `pq`, `pq_sei` and `pq_boxes`), `lowered` is at most the frame
+  count, and the sizes are the file lengths. The video codecs string is `av01.0.LLM.DD` with
+  the copy's declared level (`01`, `00` for `tapt` and the six colour copies) and depth (`08`,
+  `10` for the five 10-bit copies); the two `_full` copies have one audio string, `mp4a.40.2`
+  (ffmpeg's AAC encoder writes AAC-LC), the others none. No metadata item path is kept, since
+  the copy's metadata equals the source's, and the copy's item count is 0: the fixtures set no
+  tag (the MOV ones drop all metadata, the MP4 ones are written bit-exact).
+- `copies_match_dav1d`: the `dav1d` stage decodes every copy with ffmpeg 5.1.3 `-c:v libdav1d`
+  (film grain off, no edit list, every frame kept) to raw planar 4:2:0 in the stream's own pixel
+  format (`yuv420p`, or `yuv420p10le` for the five 10-bit copies), one `<copy>.yuv` each in
+  `/dav1d` (`VIDGATE_DAV1D`). The test walks the video samples of each copy, decodes each with
+  av1-rs (film grain and metadata off) and compares the Y, U and V samples of every frame (10-bit
+  samples as little-endian bytes) with the next bytes of that file: every byte and the total
+  length must match.
 - `quicktime_aac_copies`: `tracks::check` of the copies of `aac_v1.mov` and `aac_late.mov`
   (`aac_v1.av1.mp4` and `aac_late.av1.mp4`, cap 360), whose AAC `mp4a` entry is of QuickTime
   sound description version 1 or 2: every check runs and passes with no unequal box (the copy's
@@ -166,7 +181,7 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   the `pq_boxes` copy (these sources have no copy of their own), is
   `Err(Unsupported(Colour))`: their MDCV or CLL SEI differs from their `mdcv` or `clli` box.
 
-## Reference source side (`src/reference.rs`, `src/md5.rs`, job `fixtures`)
+## Reference path (`src/reference.rs`, `src/md5.rs`, job `fixtures`)
 
 The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `fixtures` feature:
 
@@ -186,15 +201,22 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
   and chroma depths, and pictures of 1920x1080 and 8440x1056. Each also decodes inside the
   memory formula of `docs/reference.md` for its own SPS, and the log shows its `D` and `R`.
 - MD5 of 55, 56, 63, 64, 119 and 120 bytes against GNU coreutils `md5sum`, run by the same stage.
-- `fixture_copy_scores`, a rehearsal of step 4 over `m4a_full` and `m4_full` and their AV1
-  copies: the source side at the copy's size, the av1-rs decode of the copy (film grain and
-  metadata off, one thread), the conversion of both frames, SSIMULACRA2 and both accumulators
-  (`src/score.rs`). It prints the frame count, the floors, the minimum with its frame, p1, the
-  mean, the temporal maximum with its frame, pass or fail of each, and the wall time per frame
-  of the two conversions and of the score. It fails only when a step returns an error, not on a
-  floor. av1-rs is built with `opt-level = 3` in dev and test builds, like hevc-rs and
-  yuvscale-rs; the crate's own code is not, so the printed times are those of unoptimised
-  conversion and SSIMULACRA2 code, and the test says so.
+- `fixture_changed_hash_fails`: one changed byte in the MD5 of the first picture's hash SEI of
+  `m4a.mov` fails `source_hash` at `[120, 0]`; the unchanged file is `[120, -1]`.
+- `fixture_copy_samples_changed`: `check_with` over `m4a_full` and its copy with the copy's
+  samples changed. The unchanged copy passes. With sample 10 dropped, the later samples shift
+  onto the wrong frames (every av1-rs sample is a shown key frame of the same size) and only the
+  last kept frame finds none: `decode` fails at `[kept - 1, kept - 1]` and `ssimulacra2` and
+  `temporal` do not run. With the first sample repeated at the end, `decode` fails at
+  `[kept, kept]`. With samples 20 and 40 swapped, `decode` passes and both scores are worse,
+  with the minimum at frame 20 or 40.
+- `fixture_reference_limits_and_cancel`: a `max_alloc` of 1 MiB is `LimitExceeded`, and a set
+  cancel flag is `Cancelled`.
+- `fixture_reference_cost`: `check` over `m4a_full` and `m4_full` and their copies with 1 and 4
+  threads. Every reference check passes, and the log gives the milliseconds per kept frame of
+  the source decode, the rest of the source side (read, SEI scan, scale and hash), the copy
+  decode, the conversion of both frames, SSIMULACRA2 and the whole path (`docs/reference.md`,
+  Cost).
 
 ## Colour conversion (`src/colour.rs`, `tests/oracle/colour.sh`, job `fixtures`)
 
