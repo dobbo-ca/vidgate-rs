@@ -344,9 +344,24 @@ later from results on real videos:
   `push`. The libraries and the sample buffer check their shares as they go.
 - The cancel flag is read once per frame here and inside every library call.
 
-Cost: the PR that wires the path in reports the time per frame of each stage (source decode,
-scale, conversion, SSIMULACRA2, copy decode) on the M4 fixtures on GitHub-hosted runners,
-x86_64 and arm64, 1 and 4 threads.
+Cost: `fixture_reference_cost` logs the time of each stage in milliseconds per kept frame, in
+release on GitHub-hosted runners: x86_64 in the `fixtures` job (in its container), arm64 in
+`cost-arm64` (native). The copies are 640x360; "rest" is the source side less the decode (read,
+SEI scan, scale and hash). First figures, from the run that wired the path in:
+
+| Copy, threads | Arch | Source decode | Rest | Copy decode | Conversion | SSIMULACRA2 | Whole |
+|---|---|---|---|---|---|---|---|
+| `m4a_full`, 1 | x86_64 | 22.0 | 16.4 | 3.0 | 7.6 | 306.8 | 334.5 |
+| `m4a_full`, 4 | x86_64 | 15.0 | 9.7 | 3.1 | 7.7 | 300.6 | 335.0 |
+| `m4_full`, 1 | x86_64 | 10.3 | 9.1 | 3.5 | 7.3 | 299.3 | 333.6 |
+| `m4_full`, 4 | x86_64 | 11.5 | 7.6 | 3.4 | 7.3 | 300.1 | 331.9 |
+| `m4a_full`, 1 | arm64 | 15.7 | 14.1 | 3.8 | 6.4 | 46.5 | 87.1 |
+| `m4a_full`, 4 | arm64 | 14.8 | 9.7 | 2.7 | 6.5 | 46.5 | 80.8 |
+| `m4_full`, 1 | arm64 | 9.9 | 14.2 | 4.2 | 6.4 | 46.4 | 82.5 |
+| `m4_full`, 4 | arm64 | 10.8 | 10.0 | 3.0 | 6.4 | 46.5 | 78.3 |
+
+SSIMULACRA2 runs on one thread and takes most of the time; on x86_64 it is about 6.5 times its
+arm64 time.
 
 ## Decisions (accepted in review, 2026-12-11)
 
