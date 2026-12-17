@@ -162,9 +162,9 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   count, and the sizes are the file lengths. The video codecs string is `av01.0.LLM.DD` with
   the copy's declared level (`01`, `00` for `tapt` and the six colour copies) and depth (`08`,
   `10` for the five 10-bit copies); the two `_full` copies have one audio string, `mp4a.40.2`
-  (ffmpeg's AAC encoder writes AAC-LC), the others none. No metadata item path is kept, since the copy's metadata
-  equals the source's, and the copy's item count is 0: the fixtures set no tag (the MOV ones drop
-  all metadata, the MP4 ones are written bit-exact).
+  (ffmpeg's AAC encoder writes AAC-LC), the others none. No metadata item path is kept, since
+  the copy's metadata equals the source's, and the copy's item count is 0: the fixtures set no
+  tag (the MOV ones drop all metadata, the MP4 ones are written bit-exact).
 - `copies_match_dav1d`: the `dav1d` stage decodes every copy with ffmpeg 5.1.3 `-c:v libdav1d`
   (film grain off, no edit list, every frame kept) to raw planar 4:2:0 in the stream's own pixel
   format (`yuv420p`, or `yuv420p10le` for the five 10-bit copies), one `<copy>.yuv` each in
