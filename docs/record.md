@@ -6,8 +6,7 @@ and returns a `Record` with a fixed pass rule and a JSON form. A record covers o
 Nothing in this crate deletes anything.
 
 The reference checks (SSIMULACRA2 against the crate's own decode and scale of the source, the
-temporal check, the source picture hash and the copy decode) are not in this version; they
-report `ran: false`, so no record passes yet.
+temporal check, the source picture hash and the copy decode) run last (`docs/reference.md`).
 
 ## API
 
@@ -31,9 +30,11 @@ pub struct Record {
     pub av1: Option<av1::Av1>,
     pub ftyp: Check,
     pub reference: [Check; 4],       // ssimulacra2, temporal, source_hash, decode
+    pub ssimulacra2: Option<Figures>, // None when reference.ssimulacra2 did not run
     pub codecs: Option<Codecs>,      // None when copy_readable fails
     pub simd: sha256::Kernel,
 }
+pub struct Figures { pub p1: i64, pub mean: i64 }               // vidgate::record::Figures
 pub struct Codecs { pub video: String, pub audio: Vec<String> } // vidgate::record::Codecs
 impl Record { pub fn pass(&self) -> bool; pub fn to_json(&self) -> String }
 
@@ -63,6 +64,9 @@ In this order; the first `Err` ends the call:
 8. The codecs strings of the audio tracks of the source, then those of the copy.
 9. The size (a seek to the end) and SHA-256 of the source, then of the copy, each read from its
    start.
+10. The reference checks (`docs/reference.md`), when `copy_readable` passed and `timing` ran,
+    with the limits of step 6. A copy problem there is a failed check (`reference.decode`
+    for a sample that cannot be read or decoded), never `copy_readable`.
 
 The census checks have `summary = [tracks of the own reader, index of the first tally that
 differs, or -1]`. Timing, tracks and AV1 are as in `docs/timing.md`, `docs/tracks.md` and
@@ -167,8 +171,8 @@ The strings hold only letters, digits and `.`. Each is charged 16 bytes.
 
 `to_json` writes one object on one line, with no whitespace, keys in a fixed order, integers,
 booleans, `null`, lowercase hex and ASCII strings. The first key is `"v":1`; adding or renaming
-a key changes `v`. Version 1 is not fixed until the reference checks land, which add their
-figures as integers.
+a key changes `v`. Version 1 is fixed with the reference checks; their figures are integers in
+hundredths of a score.
 
 ```text
 {"v":1,"rendition":"av1",
@@ -178,6 +182,7 @@ figures as integers.
  "rate":{"class":"at-most-30"|"cfr"|"vfr-above-30","sn":N|null,"sd":N|null,
          "target":[tn,td]|null,"kept":N,"short_gap":N,"g_min":N|null,"s_max":N}|null,
  "q_idx":{"min":N,"max":N,"lowered":N}|null,
+ "ssimulacra2":{"p1":N,"mean":N}|null,
  "checks":{"copy_readable":[ran,pass,s0,s1],"census.source":[...],"census.copy":[...],
            "timing.frame_count",...,"timing.av_offset",
            "tracks.tracks","tracks.samples","tracks.headers","tracks.rotation","tracks.colour",
@@ -195,7 +200,8 @@ figures as integers.
 
 (Shown on several lines here; every check is `[ran, pass, summary[0], summary[1]]`.) `rate` is
 `timing::Timing.rate`, `null` when timing did not run; `sn` and `sd` are the nominal rate of a
-`cfr` class. `metadata_unequal` holds the `tracks::Tracks.unequal` paths, `metadata_items` the
+`cfr` class. `ssimulacra2` is `Record.ssimulacra2`, `null` when `reference.ssimulacra2` did not
+run. `metadata_unequal` holds the `tracks::Tracks.unequal` paths, `metadata_items` the
 `tracks::Tracks.items` paths (empty when tracks did not run) and `metadata_item_count` the
 `tracks::Tracks.item_count` (`null` when tracks did not run), as in `docs/tracks.md`, Items:
 the children of each `ilst` in a `meta` of the copy's `moov`, of a `trak` in it, or of a `udta`
@@ -212,7 +218,9 @@ revisions, file names, titles, locations, key strings, metadata values or error 
 The steps run one at a time and free their memory on return. Each gets `limits.max_alloc`; the
 AV1 step and the steps after it get it less the `unequal` and `items` paths the record already
 holds. The codecs strings take 16 bytes each. The `ftyp` check and the hashes allocate nothing.
-The cancel flag is checked between the steps and inside every step.
+The reference checks take a fixed split of what is left (`docs/reference.md`, Memory): 840 MiB
+at the default caps and 1704 MiB with the full-resolution opt-in hold every source within
+Level 5.1. The cancel flag is checked between the steps and inside every step.
 
 ## Tests
 

@@ -1196,6 +1196,14 @@ mod tests {
         assert_eq!(count(6 * 4096), Err(Error::LimitExceeded));
     }
 
+    /// The copy decode part holds the largest figure of its rows in `docs/reference.md`, the inter
+    /// forecast: 150 236 779 bytes at the default caps and 390 148 189 at full resolution.
+    #[test]
+    fn copy_decode_part_holds_its_worst_case() {
+        assert!(Split::new(840 << 20, false).unwrap().copy >= 150_236_779);
+        assert!(Split::new(1704 << 20, true).unwrap().copy >= 390_148_189);
+    }
+
     /// The SSIMULACRA2 part holds the copy of a 3840x1600 source, landscape and portrait; the
     /// widest copy of 1080 lines it holds is 2696 (H.265 and the scale rule give even sides).
     #[test]
