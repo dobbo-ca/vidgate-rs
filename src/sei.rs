@@ -728,9 +728,10 @@ impl State {
     /// Takes the messages of the next picture in presentation order, kept or dropped, and
     /// returns the metadata OBU payloads of its AV1 frame: MDCV (type 2), CLL (type 1), the 147
     /// and 148 in effect, then the picture's own 5 and 136, in bitstream order, an exact repeat
-    /// (same type, same payload) on this picture once; 147, 148, 5 and 136 as the private type 6
-    /// with `[payloadType] ++ payload`. 0, 1, 3, 6, 129, 130 and 132 are dropped. Errors: an
-    /// MDCV other than 24 bytes or a CLL other than 4 bytes `Malformed`; a T.35 message with the Dolby Vision prefix `Unsupported(DolbyVision)`; any
+    /// (same type, same payload) on this picture once, at the place of the first; 147, 148, 5
+    /// and 136 as the private type 6 with `[payloadType] ++ payload`. 0, 1, 3, 6, 129, 130 and
+    /// 132 are dropped. Errors: an MDCV other than 24 bytes or a CLL other than 4 bytes
+    /// `Malformed`; a T.35 message with the Dolby Vision prefix `Unsupported(DolbyVision)`; any
     /// other type, or an MDCV value AV1 cannot hold, `Unsupported(Sei)`.
     pub(crate) fn update(&mut self, msgs: &[Message]) -> Result<Vec<Vec<u8>>, Error> {
         let mut next: [Option<Vec<u8>>; 4] = Default::default();
@@ -1068,7 +1069,7 @@ pub(crate) mod tests {
         let got = s
             .update(&[a.clone(), msg(136, b"x265 build"), a.clone(), b, a.clone()])
             .unwrap();
-        let mine = vec![
+        let mine = [
             [&[6, 5][..], b"x265 build", &[0x80]].concat(),
             [&[6, 136][..], b"x265 build", &[0x80]].concat(),
             [&[6, 5][..], b"x265 builD", &[0x80]].concat(),

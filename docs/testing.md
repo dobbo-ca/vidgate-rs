@@ -14,8 +14,9 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
   tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
   and Copies, below), the reference path (Reference path, below), and the colour conversion
-  against ffmpeg `zscale` (Colour conversion, below). It runs the fixture tests in release, since the reference path scores every
-  copy with SSIMULACRA2, and it uploads the fixtures and copies for `cost-arm64`.
+  against ffmpeg `zscale` (Colour conversion, below). It runs the fixture tests in release,
+  since the reference path scores every copy with SSIMULACRA2, and it uploads the fixtures and
+  copies for `cost-arm64`.
 - `cost-arm64` (after `fixtures`) downloads those files and runs `fixture_reference_cost` in
   release natively on arm64, so the per-frame cost of the reference path is logged for aarch64
   as well as for the x86-64 run of `fixtures` (`docs/reference.md`, Cost).
@@ -153,14 +154,15 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   passing (`decode` is `[frames, -1]`); the log gives the SSIMULACRA2 and temporal summaries and
   figures of each copy. Every check passes and so does `pass()`. (The `pq_sei` and `pq_boxes`
   sources carry x265's info SEI in the `hvcC` and again in band on the first picture; the copy
-  carries it once, `docs/av1.md`, Metadata.) `ftyp` is `iso5` (`[0, 5]`) for the video-only copies and `iso6` (`[0, 6]`) for the two
-  `_full` copies, whose AAC `roll` group the copy carries as an `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality ladder of the
-  copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the 10-bit `hdr`,
-  `hdr_boxes`, `pq`, `pq_sei` and `pq_boxes`), `lowered` is at most the frame count, and the
-  sizes are the file lengths. The video codecs string is `av01.0.LLM.DD` with the copy's declared
-  level (`01`, `00` for `tapt` and the six colour copies) and depth (`08`, `10` for the five
-  10-bit copies); the two `_full` copies have one audio string, `mp4a.40.2` (ffmpeg's AAC encoder
-  writes AAC-LC), the others none. No metadata item path is kept, since the copy's metadata
+  carries it once, `docs/av1.md`, Metadata.) `ftyp` is `iso5` (`[0, 5]`) for the video-only
+  copies and `iso6` (`[0, 6]`) for the two `_full` copies, whose AAC `roll` group the copy
+  carries as an `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality
+  ladder of the copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the
+  10-bit `hdr`, `hdr_boxes`, `pq`, `pq_sei` and `pq_boxes`), `lowered` is at most the frame
+  count, and the sizes are the file lengths. The video codecs string is `av01.0.LLM.DD` with
+  the copy's declared level (`01`, `00` for `tapt` and the six colour copies) and depth (`08`,
+  `10` for the five 10-bit copies); the two `_full` copies have one audio string, `mp4a.40.2`
+  (ffmpeg's AAC encoder writes AAC-LC), the others none. No metadata item path is kept, since the copy's metadata
   equals the source's, and the copy's item count is 0: the fixtures set no tag (the MOV ones drop
   all metadata, the MP4 ones are written bit-exact).
 - `copies_match_dav1d`: the `dav1d` stage decodes every copy with ffmpeg 5.1.3 `-c:v libdav1d`
