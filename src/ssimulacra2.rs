@@ -986,7 +986,7 @@ mod tests {
             for x in 0..w {
                 for c in 0..3 {
                     let i = (y * w + x) * 3 + c;
-                    let flat = (x * 4 / w + y * 4 / h) % 2 == 0;
+                    let flat = (x * 4 / w + y * 4 / h).is_multiple_of(2);
                     let ramp = (x * 255 / w + y * 128 / h + c * 40) % 256;
                     let n = usize::from(noise[i] >> 4);
                     a[i] = if flat {
@@ -1049,17 +1049,25 @@ mod tests {
             for size in HASH_SIZES {
                 all.extend(scores(size, &pairs(size), threads));
             }
-            println!("threads {threads}: score hash {:016x}", score_hash(&all));
-            println!("scores {all:?}");
+            let hash = score_hash(&all);
+            assert_eq!(hash, PINNED, "threads {threads}: score hash {hash:016x}");
         }
     }
 
+    /// The hash of `scores_are_pinned`, from the scalar code before any speed change.
+    const PINNED: u64 = 0;
+
     /// The time of one score at 640x360 and 1920x1080 with 1 and 4 threads, in release (the log
-    /// gives ms per frame), and the hash of those scores.
+    /// gives ms per frame), and the hash of those scores, pinned from the scalar code before any
+    /// speed change (the same on x86_64 and arm64).
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_ssimulacra2_cost() {
-        for size in [(640, 360), (1920, 1080)] {
+        let sizes = [
+            ((640, 360), 0xdc66_c66a_91f7_f203),
+            ((1920, 1080), 0x5b3e_2b61_660b_500e),
+        ];
+        for (size, want) in sizes {
             let pairs = pairs(size);
             for threads in [1, 4] {
                 let start = std::time::Instant::now();
@@ -1071,6 +1079,7 @@ mod tests {
                      {hash:016x}",
                     size.0, size.1
                 );
+                assert_eq!(hash, want, "{size:?}, {threads} thread(s)");
             }
         }
     }
