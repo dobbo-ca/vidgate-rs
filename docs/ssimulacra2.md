@@ -218,7 +218,7 @@ The total is **`48·W·H + 364·W·k + 278 528·(t - 1)` bytes**, with `t` and `
 a 1 KiB table inside the struct. A plane task needs a few KiB of stack: its rows are on the heap.
 The 16 KiB per thread is an allowance for pages of 4 or 16 KiB; a system with 64 KiB pages
 uses more for each guard page. With one job in a phase (one thread, or a stage that reads fewer
-than 4096 pixels) the score starts no thread and allocates nothing.
+than 4096 pixels) the phase starts no thread and opens no scope.
 
 | Size | 1 thread | 8 threads or more |
 |---|---|---|

@@ -151,10 +151,10 @@ impl Ssimulacra2 {
         self.score_body(simd, reference, distorted, cancel)
     }
 
-    /// The body of [`Ssimulacra2::score`]. Per scale: the downsample (whole planes, in up to
-    /// `t` tasks), then `to_linear` (first scale) and `to_xyb` in bands of pixels, then the XYB
-    /// planes in `min(t, 3)` tasks. Each task runs through [`run`], on the calling thread or a new
-    /// one.
+    /// The body of [`Ssimulacra2::score`]. Per scale: the downsample (whole planes), then
+    /// `to_linear` (first scale) and `to_xyb` in bands of pixels, then the XYB planes, each
+    /// phase split into tasks as `docs/ssimulacra2.md` (Streaming and threads) says. Each task
+    /// runs through [`run`], on the calling thread or a new one.
     #[inline(always)]
     fn score_body(
         &mut self,
