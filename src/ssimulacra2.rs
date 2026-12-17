@@ -37,13 +37,13 @@ impl<'a> Image<'a> {
         let n = n.saturating_mul(3);
         match self {
             Image::Rgb8(d) => {
-                let all: &'a [u8] = *d;
+                let all: &'a [u8] = std::mem::take(d);
                 let (front, back) = all.split_at(n.min(all.len()));
                 *d = back;
                 Image::Rgb8(front)
             }
             Image::Rgb16(d) => {
-                let all: &'a [u16] = *d;
+                let all: &'a [u16] = std::mem::take(d);
                 let (front, back) = all.split_at(n.min(all.len()));
                 *d = back;
                 Image::Rgb16(front)
