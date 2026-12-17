@@ -46,7 +46,8 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
   and the size and SHA-256 of both files, and returns a `Record` with a pass rule
   and a JSON form (`docs/record.md`). Last it runs the reference checks (`docs/reference.md`):
   SSIMULACRA2 of the copy against the crate's own decode and scale of the source, the temporal
-  check, the source picture hash and the copy decode. A record covers one AV1 copy. Nothing in this crate deletes anything.
+  check, the source picture hash and the copy decode. A record covers one AV1 copy. Nothing in
+  this crate deletes anything.
 
 ## API
 

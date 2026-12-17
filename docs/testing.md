@@ -13,8 +13,8 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
   tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
-  and Copies, below), the reference path (Reference path, below), and the colour conversion against ffmpeg `zscale` (Colour
-  conversion, below). It runs the fixture tests in release, since the reference path scores every
+  and Copies, below), the reference path (Reference path, below), and the colour conversion
+  against ffmpeg `zscale` (Colour conversion, below). It runs the fixture tests in release, since the reference path scores every
   copy with SSIMULACRA2, and it uploads the fixtures and copies for `cost-arm64`.
 - `cost-arm64` (after `fixtures`) downloads those files and runs `fixture_reference_cost` in
   release natively on arm64, so the per-frame cost of the reference path is logged for aarch64
@@ -154,9 +154,9 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   figures of each copy. Every check passes and so does `pass()`, except for the copies in
   `REFUSED` (`tests/copies.rs`): `pq_sei` and `pq_boxes`, whose first frame the encoder's byte-rate
   cap took down to `q_idx` 195, fail `ssimulacra2` (`[32, 0]`) and `temporal` (`[8076, 1]`), and
-  the test asserts exactly that list. `pq`, the same encode without HDR metadata, passes. `ftyp` is `iso5` (`[0, 5]`) for the video-only copies
-  and `iso6` (`[0, 6]`) for the two `_full` copies, whose AAC `roll` group the copy carries as an
-  `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality ladder of the
+  the test asserts exactly that list. `pq`, the same encode without HDR metadata, passes.
+  `ftyp` is `iso5` (`[0, 5]`) for the video-only copies and `iso6` (`[0, 6]`) for the two
+  `_full` copies, whose AAC `roll` group the copy carries as an `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality ladder of the
   copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the 10-bit `hdr`,
   `hdr_boxes`, `pq`, `pq_sei` and `pq_boxes`), `lowered` is at most the frame count, and the
   sizes are the file lengths. The video codecs string is `av01.0.LLM.DD` with the copy's declared

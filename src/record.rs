@@ -382,11 +382,17 @@ pub fn check_av1<S: Read + Seek, C: Read + Seek>(
     if let (true, Some(t), Some(k)) = (rec.copy_readable.pass, rec.timing, &rec.tracks) {
         boxes::check(cancel)?;
         let left = left(limits, k)?;
-        let strings = rec.codecs.as_ref().map_or(0, |c| c.audio.len().saturating_add(1));
+        // The codecs strings the record holds, as `codecs` charged them.
+        let mut strings = 0;
+        if let Some(c) = &rec.codecs {
+            let names = c.audio.len().saturating_add(1).saturating_mul(CODEC);
+            let list = c.audio.capacity().saturating_mul(size_of::<String>());
+            strings = names.saturating_add(list);
+        }
         let left = Limits {
             max_alloc: left
                 .max_alloc
-                .checked_sub(strings.saturating_mul(CODEC))
+                .checked_sub(strings)
                 .ok_or(Error::LimitExceeded)?,
             ..left
         };

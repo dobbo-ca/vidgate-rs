@@ -231,8 +231,9 @@ Unit tests in `src/record.rs`, on the 64x48 source and 32x24 copy of `src/av1.rs
   passes, `q_idx` `{45, 45, 0}`, `ftyp` `[0, 5]`, all four reference checks run and pass
   (`source_hash` `[0, -1]`, since the source has no hash SEI, and `decode` `[3, -1]`) with
   figures, and `tracks.headers` fails (`[4, 1]`, the test writer keeps the source's `tkhd` size),
-  so `pass()` is false; the sizes and hashes are those of the bytes, `simd` is `sha256::kernel`, and the codecs
-  string of the `enc_with` `av1C` is `av01.0.00M.08`, with no audio.
+  so `pass()` is false; the sizes and hashes are those of the bytes, `simd` is
+  `sha256::kernel`, and the codecs string of the `enc_with` `av1C` is `av01.0.00M.08`, with no
+  audio.
 - Codecs: `av01.2.13H.12`, `av01.0.08M.10`, `twelve_bit` without `high_bitdepth`
   (`av01.0.31M.08`) and outside profile 2 (`av01.1.13H.10`); `esds` boxes of AAC-LC with 1-byte
   and 4-byte descriptor sizes (`mp4a.40.2`), an escaped object type 31 (`mp4a.40.42`), object
