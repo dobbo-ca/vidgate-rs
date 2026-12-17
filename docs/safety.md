@@ -1,14 +1,15 @@
 # Safety
 
 The crate root (`src/lib.rs`) denies `unsafe_code`, `unsafe_op_in_unsafe_fn` and
-`clippy::undocumented_unsafe_blocks`. `unsafe` is allowed only on the items below, all in
-`src/sha256.rs`, and each block has a `// SAFETY:` comment. The kernels themselves
-(`compress_ni`, `compress_sha2`) are safe `#[target_feature]` functions with no `unsafe` inside:
-their arithmetic intrinsics are safe calls there, and they reach memory only through the
-helpers.
+`clippy::undocumented_unsafe_blocks`. `unsafe` is allowed only on the items below, in
+`src/sha256.rs` and `src/ssimulacra2.rs`, and each block has a `// SAFETY:` comment. The kernels
+themselves (`compress_ni`, `compress_sha2`, `score_fma`) are safe `#[target_feature]` functions
+with no `unsafe` inside: their arithmetic intrinsics are safe calls there, and they reach memory
+only through the helpers or through safe Rust.
 
 | File | Function | Why it is sound |
 |------|----------|-----------------|
+| `src/ssimulacra2.rs` | `x86::score` | Calls the `#[target_feature(enable = "fma")]` kernel `score_fma`, safe code with no `unsafe` inside. It runs only after `x86::available()`, in the same function, has detected `fma` with `is_x86_feature_detected!`, which reports it only when the OS saves the AVX state that `fma` implies. |
 | `src/sha256.rs` | `x86::compress` | Calls the `#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]` kernel `compress_ni`. It runs only after `x86::available()` has detected `sha`, `sse4.1` and `ssse3` with `is_x86_feature_detected!` (`sse2` is x86_64 baseline). |
 | `src/sha256.rs` | `x86::mem::load_u8` | `_mm_loadu_si128` from a `&[u8; 16]`: the reference proves 16 readable bytes, the load is unaligned, and `sse2` is x86_64 baseline. |
 | `src/sha256.rs` | `x86::mem::load_u32` | `_mm_loadu_si128` from a `&[u32; 4]`: 16 readable bytes, unaligned load. |
@@ -29,6 +30,10 @@ inside a kernel: the block count is the length of a `&[[u8; 64]]` slice.
   on padded random messages of 0 to 300 bytes.
 - `kernel_picks_hardware`: the dispatch takes the hardware kernel when the CPU has it, and the
   scalar one under `VIDGATE_SIMD=scalar`.
+- `fma_kernel_matches_scalar` (x86_64): the SSIMULACRA2 FMA kernel runs when the CPU has FMA,
+  not under `VIDGATE_SIMD=scalar`, and gives the plain code's score bit for bit on 8-bit and
+  16-bit pairs. `scores_are_pinned` and `fixture_ssimulacra2_cost` check the score hashes
+  through whichever kernel the dispatch picks.
 - `cavp_vectors`, `fips_examples`, `every_split_matches_one_shot` and `hash_of_a_reader` run
   through whichever kernel the dispatch picks.
 

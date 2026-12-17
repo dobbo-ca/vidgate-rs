@@ -96,6 +96,22 @@ impl Ssimulacra2 {
         distorted: Image<'_>,
         cancel: &AtomicBool,
     ) -> Result<f64, Error> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(got) = x86::score(self, reference, distorted, cancel) {
+            return got;
+        }
+        self.score_body(reference, distorted, cancel)
+    }
+
+    /// The body of [`Ssimulacra2::score`], inlined into each kernel with the helpers below, so
+    /// each kernel compiles all of it with its own target features.
+    #[inline(always)]
+    fn score_body(
+        &mut self,
+        reference: Image<'_>,
+        distorted: Image<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<f64, Error> {
         let p0 = self.width * self.height;
         if reference.samples() != 3 * p0 || distorted.samples() != 3 * p0 {
             return Err(Error::SizeMismatch);
@@ -180,6 +196,52 @@ impl Ssimulacra2 {
     }
 }
 
+/// The x86_64 kernel: the same code compiled with FMA, so each `mul_add` is one instruction, not
+/// a call to `fmaf`. Both round once, correctly, so every score has the same bits.
+/// `VIDGATE_SIMD=scalar` forces the plain code.
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{Error, Image, Ssimulacra2};
+
+    /// FMA is usable and the plain code is not forced. `is_x86_feature_detected!("fma")` is true
+    /// only when the OS saves the AVX state.
+    pub(super) fn available() -> bool {
+        static FMA: OnceLock<bool> = OnceLock::new();
+        *FMA.get_or_init(|| {
+            !std::env::var("VIDGATE_SIMD").is_ok_and(|v| v == "scalar")
+                && is_x86_feature_detected!("fma")
+        })
+    }
+
+    /// The score with the FMA kernel; `None` when it is not [`available`].
+    #[allow(unsafe_code)]
+    pub(super) fn score(
+        s: &mut Ssimulacra2,
+        reference: Image<'_>,
+        distorted: Image<'_>,
+        cancel: &AtomicBool,
+    ) -> Option<Result<f64, Error>> {
+        if !available() {
+            return None;
+        }
+        // SAFETY: `available` detected `fma`, the only feature `score_fma` enables.
+        Some(unsafe { score_fma(s, reference, distorted, cancel) })
+    }
+
+    #[target_feature(enable = "fma")]
+    fn score_fma(
+        s: &mut Ssimulacra2,
+        reference: Image<'_>,
+        distorted: Image<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<f64, Error> {
+        s.score_body(reference, distorted, cancel)
+    }
+}
+
 /// Bytes the buffers of a `width` x `height` scorer take: 18 planes of f32 (linear RGB and XYB
 /// of both images, five blurred planes and the blur temp) and 24 bytes of blur state per column.
 pub(crate) fn alloc_bytes(width: usize, height: usize) -> Option<usize> {
@@ -210,6 +272,7 @@ const INV_65535: f32 = 1.0 / 65535.0;
 
 /// `TF_SRGB::DisplayFromEncoded` (lib/jxl/cms/transfer_functions-inl.h) for `x >= 0`: the
 /// rational polynomial of `EvalRationalPolynomial`, Horner with fused steps, true division.
+#[inline(always)]
 fn srgb_to_linear(x: f32) -> f32 {
     const P: [f32; 5] = [
         2.200248328e-04,
@@ -244,6 +307,7 @@ fn srgb_to_linear(x: f32) -> f32 {
     if x > THRESH { poly } else { linear }
 }
 
+#[inline(always)]
 fn to_linear(img: Image<'_>, lut: &[f32; 256], lin: &mut [f32], p0: usize) {
     let mut planes = lin.chunks_exact_mut(p0);
     let (Some(r), Some(g), Some(b)) = (planes.next(), planes.next(), planes.next()) else {
@@ -283,6 +347,7 @@ const BIAS: f32 = 0.0037930732552754493;
 
 /// `CubeRootAndAdd` (lib/jxl/base/fast_math-inl.h): a bit-trick estimate, three Newton steps
 /// and a final one, for `x >= 0`.
+#[inline(always)]
 fn cube_root_and_add(x: f32, add: f32) -> f32 {
     const K1_3: f32 = 1.0 / 3.0;
     const K4_3: f32 = 4.0 / 3.0;
@@ -305,6 +370,7 @@ fn cube_root_and_add(x: f32, add: f32) -> f32 {
 }
 
 /// `LinearRGBToXYB` then `MakePositiveXYB` (tools/ssimulacra2.cc) of one pixel: `[X', Y', B']`.
+#[inline(always)]
 fn xyb_pixel(r: f32, g: f32, b: f32, neg_cbrt_bias: f32) -> [f32; 3] {
     let mut m0 = M00.mul_add(r, M01.mul_add(g, M02.mul_add(b, BIAS)));
     let mut m1 = M10.mul_add(r, M11.mul_add(g, M12.mul_add(b, BIAS)));
@@ -320,6 +386,7 @@ fn xyb_pixel(r: f32, g: f32, b: f32, neg_cbrt_bias: f32) -> [f32; 3] {
     [x * 14.0 + 0.42, y + 0.01, (m2 - y) + 0.55]
 }
 
+#[inline(always)]
 fn to_xyb(lin: &[f32], xyb: &mut [f32], p0: usize, p: usize, neg_cbrt_bias: f32) {
     let mut src = lin.chunks_exact(p0);
     let mut dst = xyb.chunks_exact_mut(p0);
@@ -345,6 +412,7 @@ fn to_xyb(lin: &[f32], xyb: &mut [f32], p0: usize, p: usize, neg_cbrt_bias: f32)
 /// Halves a `w` x `h` plane in place (output packed at width `ceil(w/2)`): the mean of each 2x2
 /// block in libjxl's order, the last column and row repeated for odd sizes. In place is safe:
 /// output index `oy*ow+ox` never passes an input index still to be read.
+#[inline(always)]
 fn downsample(plane: &mut [f32], w: usize, h: usize) {
     let (ow, oh) = (w.div_ceil(2), h.div_ceil(2));
     for oy in 0..oh {
@@ -477,6 +545,7 @@ fn recursive_gaussian(sigma: f64) -> Blur {
 
 /// One output of one filter in the scalar loops of `FastGaussian1D` (lane 0). `s` is
 /// `[prev, prev2]`.
+#[inline(always)]
 fn step1(f: &Filter, sum: f32, s: &mut [f32; 2]) -> f32 {
     let mut v = sum * f.mul_in[0];
     v = f.mul_prev2[0].mul_add(s[1], v);
@@ -486,6 +555,7 @@ fn step1(f: &Filter, sum: f32, s: &mut [f32; 2]) -> f32 {
     v
 }
 
+#[inline(always)]
 fn scalar(b: &Blur, sum: f32, st: &mut [[f32; 2]; 3]) -> f32 {
     let [s1, s3, s5] = st;
     let [f1, f3, f5] = &b.f;
@@ -497,6 +567,7 @@ fn scalar(b: &Blur, sum: f32, st: &mut [[f32; 2]; 3]) -> f32 {
 
 /// Four outputs of one filter in the unrolled loop of `FastGaussian1D`: lane j sums
 /// `in_i * mul_in[j-i]` (fused, i = 0 a plain product), then the `prev2` and `prev` terms.
+#[inline(always)]
 fn step4(f: &Filter, sum: [f32; 4], s: &mut [f32; 2]) -> [f32; 4] {
     let [in0, in1, in2, in3] = sum;
     let mut o = [0.0f32; 4];
@@ -514,6 +585,7 @@ fn step4(f: &Filter, sum: [f32; 4], s: &mut [f32; 2]) -> [f32; 4] {
     o
 }
 
+#[inline(always)]
 fn put(out: &mut [f32], n: isize, v: f32) {
     if let Some(o) = usize::try_from(n).ok().and_then(|i| out.get_mut(i)) {
         *o = v;
@@ -523,6 +595,7 @@ fn put(out: &mut [f32], n: isize, v: f32) {
 /// `FastGaussian1D` on one row (radius 5, zero padding): scalar for n in -4..min(8, W), blocks of
 /// four while n < W - 7, then scalar to the end. The input pair of output n is
 /// `in[n-6] + in[n+4]`.
+#[inline(always)]
 fn blur_row(b: &Blur, inp: &[f32], out: &mut [f32]) {
     let at = |i: isize| -> f32 {
         usize::try_from(i)
@@ -562,6 +635,7 @@ fn blur_row(b: &Blur, inp: &[f32], out: &mut [f32]) {
 }
 
 /// One output of one filter in `VerticalBlock`: `MulAdd(n2, sum, NegMulSub(d1, y1, y2))`.
+#[inline(always)]
 fn vrec(f: &Filter, sum: f32, y1: &mut f32, y2: &mut f32) -> f32 {
     let y = f.n2.mul_add(sum, (-f.d1).mul_add(*y1, -*y2));
     *y2 = *y1;
@@ -569,6 +643,7 @@ fn vrec(f: &Filter, sum: f32, y1: &mut f32, y2: &mut f32) -> f32 {
     y
 }
 
+#[inline(always)]
 fn vstep(b: &Blur, s: &mut [f32; 6], sum: f32) -> f32 {
     let [f1, f3, f5] = &b.f;
     let [a1, a2, c1, c2, e1, e2] = s;
@@ -581,6 +656,7 @@ fn vstep(b: &Blur, s: &mut [f32; 6], sum: f32) -> f32 {
 /// `FastGaussianVertical`, row by row with per-column state (the columns are independent, so
 /// libjxl's column strips give the same values). Rows above the image add nothing; a missing
 /// row below adds 0.0 to the row above.
+#[inline(always)]
 fn blur_cols(b: &Blur, inp: &[f32], out: &mut [f32], w: usize, columns: &mut [[f32; 6]]) {
     let h = inp.len() / w;
     let row = |y: isize| {
@@ -610,6 +686,7 @@ fn blur_cols(b: &Blur, inp: &[f32], out: &mut [f32], w: usize, columns: &mut [[f
 }
 
 /// `FastGaussian` of a `w`-wide plane in place: rows into `temp`, then columns back.
+#[inline(always)]
 fn blur_plane(b: &Blur, buf: &mut [f32], temp: &mut [f32], w: usize, columns: &mut [[f32; 6]]) {
     for (src, dst) in buf.chunks(w).zip(temp.chunks_mut(w)) {
         blur_row(b, src, dst);
@@ -629,6 +706,7 @@ struct Norms {
     edge: [f64; 12],
 }
 
+#[inline(always)]
 fn quartic(mut x: f64) -> f64 {
     x *= x;
     x *= x;
@@ -636,6 +714,7 @@ fn quartic(mut x: f64) -> f64 {
 }
 
 /// `SSIMMap` and `EdgeDiffMap` of one plane, in one pass (separate accumulators, row-major).
+#[inline(always)]
 fn plane_norms(
     x1: &[f32],
     x2: &[f32],
@@ -1098,6 +1177,31 @@ mod tests {
                 hashes.push(hash);
             }
             assert!(hashes.iter().all(|&h| h == hashes[0]), "{size:?}: {hashes:x?}");
+        }
+    }
+
+    /// The FMA kernel runs when the CPU has FMA and gives the plain code's scores, bit for bit;
+    /// `VIDGATE_SIMD=scalar` turns it off.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fma_kernel_matches_scalar() {
+        let scalar = std::env::var("VIDGATE_SIMD").is_ok_and(|v| v == "scalar");
+        assert_eq!(x86::available(), !scalar && is_x86_feature_detected!("fma"));
+        let no = AtomicBool::new(false);
+        for size in [(33, 17), (97, 61)] {
+            let mut s = Ssimulacra2::new(size.0, size.1, &ROOMY).unwrap();
+            for (a, b) in pairs(size) {
+                let (wa, wb) = (wide(&a), wide(&b));
+                for (x, y) in [
+                    (Image::Rgb8(&a), Image::Rgb8(&b)),
+                    (Image::Rgb16(&wa), Image::Rgb16(&wb)),
+                ] {
+                    let plain = s.score_body(x, y, &no).map(f64::to_bits);
+                    if let Some(fast) = x86::score(&mut s, x, y, &no) {
+                        assert_eq!(fast.map(f64::to_bits), plain, "{size:?}");
+                    }
+                }
+            }
         }
     }
 

@@ -107,8 +107,12 @@ A unit test asserts this.
   Highway's AVX2 code is chosen at run time and fuses these. Everything else uses plain
   operations, because libjxl's scalar C++ is built for baseline x86-64, where GCC cannot contract
   to FMA. Rust never contracts on its own, and `mul_add` is always one rounding, so the score
-  does not depend on the target features. Speed does: without `-C target-feature=+fma`, each
-  `mul_add` is a libm call.
+  does not depend on the target features. Speed does: on baseline x86-64 each `mul_add` is a
+  call to `fmaf` (about 124 million calls in one 640x360 score of 16-bit images). So `score`
+  runs an FMA kernel when the CPU has FMA, picked once at run time: the same code, inlined into
+  a `#[target_feature(enable = "fma")]` function, where each `mul_add` is one instruction with
+  the same result. `VIDGATE_SIMD=scalar` forces the plain code (`docs/safety.md`). On aarch64,
+  FMA is baseline.
 - `-cbrt(bias)` is the f64 cube root rounded to f32. GCC folds libjxl's
   `-cbrtf(kOpsinAbsorbanceBias)` at compile time, correctly rounded.
 - The blur coefficients and the final `pow` come from the platform libm, which is glibc in CI
