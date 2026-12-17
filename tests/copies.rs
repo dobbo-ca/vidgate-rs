@@ -234,22 +234,11 @@ fn av1_passes_on_every_copy() {
     }
 }
 
-/// The copies the reference checks refuse, with the summaries of `reference.ssimulacra2` and
-/// `reference.temporal`. In the copy of `pq_sei` the byte-rate cap lowered one frame to the
-/// bottom of the quality ladder (`q_idx` 195), and frame 0 scores 0.32; the copy of `pq_boxes`
-/// gives the same figures. The copy of `pq`, the same source without that metadata, passes.
-const REFUSED: [&str; 2] = [
-    "pq_sei.av1.mp4: ssimulacra2 [32, 0], temporal [8076, 1]",
-    "pq_boxes.av1.mp4: ssimulacra2 [32, 0], temporal [8076, 1]",
-];
-
-/// The record of every copy: every check runs, every check but the reference checks passes,
-/// the copy decode and the source hash pass, and the copies of [`REFUSED`] fail SSIMULACRA2 and
-/// the temporal check; every other record passes.
+/// The record of every copy: every check runs, the reference checks included, and every
+/// record passes.
 #[test]
 fn check_av1_on_every_copy() {
     let cancel = AtomicBool::new(false);
-    let mut refused = Vec::new();
     for (i, ((source, audio), (name, frames))) in SOURCES.into_iter().zip(COPIES).enumerate() {
         let r = vidgate::check_av1(
             fixture(source),
@@ -308,12 +297,7 @@ fn check_av1_on_every_copy() {
             "{name}: SSIMULACRA2 {ssim:?} p1 {} mean {}, temporal {temporal:?}",
             s.p1, s.mean
         );
-        if ssim.pass && temporal.pass {
-            assert!(r.pass(), "{name}");
-        } else {
-            let (s, t) = (ssim.summary, temporal.summary);
-            refused.push(format!("{name}: ssimulacra2 {s:?}, temporal {t:?}"));
-        }
+        assert!(r.pass(), "{name}: {r:?}");
         // The writer's brand rule: `iso6` for the two copies with an AAC track, whose `roll`
         // group the copy carries as an `sbgp` in each audio `traf`; `iso5` for the others.
         assert_eq!(r.ftyp.summary, [0, 5 + i64::from(audio)], "{name}");
@@ -349,7 +333,6 @@ fn check_av1_on_every_copy() {
             "{name}"
         );
     }
-    assert_eq!(refused, REFUSED);
 }
 
 /// The copies of the QuickTime sources with an AAC `mp4a` entry of version 1 or 2 (`aac_v1.mov`,

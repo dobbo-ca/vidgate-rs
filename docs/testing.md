@@ -88,7 +88,7 @@ reader (cancel and a failed read), and the kernel parity and dispatch tests list
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`e5b9c2ea3964788fa64d52b79d8ce26275a29b2b` (a file fetch, not a Cargo dependency). The `fixtures`
+`12fdb3bf43b4afb662ad2bfcc9ce5e9ed0aa7fa8` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, the pins of vidcopy-rs's own fixture
 stage), and the script checks every file against `SHA256SUMS`, so a different file fails the job.
@@ -110,7 +110,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `e5b9c2ea3964788fa64d52b79d8ce26275a29b2b` (the same commit as the fixture recipe) and
+commit `12fdb3bf43b4afb662ad2bfcc9ce5e9ed0aa7fa8` (the same commit as the fixture recipe) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
@@ -151,11 +151,9 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
 - `check_av1` of each copy against its source fixture with the same parameters: an `Ok` record
   whose every check runs, the four reference checks included, with `source_hash` and `decode`
   passing (`decode` is `[frames, -1]`); the log gives the SSIMULACRA2 and temporal summaries and
-  figures of each copy. Every check passes and so does `pass()`, except for the copies in
-  `REFUSED` (`tests/copies.rs`): `pq_sei` and `pq_boxes`, whose first frame the encoder's byte-rate
-  cap took down to `q_idx` 195, fail `ssimulacra2` (`[32, 0]`) and `temporal` (`[8076, 1]`), and
-  the test asserts exactly that list. `pq`, the same encode without HDR metadata, passes.
-  `ftyp` is `iso5` (`[0, 5]`) for the video-only copies and `iso6` (`[0, 6]`) for the two
+  figures of each copy. Every check passes and so does `pass()`. (The `pq_sei` and `pq_boxes`
+  sources carry x265's info SEI in the `hvcC` and again in band on the first picture; the copy
+  carries it once, `docs/av1.md`, Metadata.) `ftyp` is `iso5` (`[0, 5]`) for the video-only copies and `iso6` (`[0, 6]`) for the two
   `_full` copies, whose AAC `roll` group the copy carries as an `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality ladder of the
   copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the 10-bit `hdr`,
   `hdr_boxes`, `pq`, `pq_sei` and `pq_boxes`), `lowered` is at most the frame count, and the

@@ -91,7 +91,7 @@ FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309ac
 RUN mkdir /recipe \
     && for f in make.sh SHA256SUMS; do \
          curl -fsSL -o "/recipe/$f" \
-           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/e5b9c2ea3964788fa64d52b79d8ce26275a29b2b/tests/fixtures/$f"; \
+           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/12fdb3bf43b4afb662ad2bfcc9ce5e9ed0aa7fa8/tests/fixtures/$f"; \
        done
 
 # The fixtures, made by that script with the tools of the fixture-tools stage and checked against
@@ -105,8 +105,8 @@ RUN sh /work/make.sh /fixtures
 # no Cargo dependency on vidcopy-rs.
 FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS copies
 RUN git clone -q https://github.com/dobbo-ca/vidcopy-rs.git /vidcopy \
-    && git -C /vidcopy checkout -q e5b9c2ea3964788fa64d52b79d8ce26275a29b2b \
-    && test "$(git -C /vidcopy rev-parse HEAD)" = e5b9c2ea3964788fa64d52b79d8ce26275a29b2b
+    && git -C /vidcopy checkout -q 12fdb3bf43b4afb662ad2bfcc9ce5e9ed0aa7fa8 \
+    && test "$(git -C /vidcopy rev-parse HEAD)" = 12fdb3bf43b4afb662ad2bfcc9ce5e9ed0aa7fa8
 WORKDIR /vidcopy
 RUN cargo fetch --locked
 COPY --from=fixtures /fixtures /fixtures
