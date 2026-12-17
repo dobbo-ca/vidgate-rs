@@ -130,7 +130,7 @@ impl Ssimulacra2 {
     /// identical images, lower for worse, unbounded below. Errors: [`Error::SizeMismatch`] when
     /// an image does not hold `3 * width * height` samples, [`Error::Cancelled`] when `cancel`
     /// is set (checked between steps and every 64 rows), [`Error::LimitExceeded`] when the OS
-    /// refuses a thread.
+    /// refuses a thread, [`Error::Internal`] on a defect (no input is known to reach it).
     pub fn score(
         &mut self,
         reference: Image<'_>,
@@ -234,7 +234,7 @@ impl Ssimulacra2 {
             let (ssims, _) = slot.ssim.as_chunks_mut::<2>();
             let (edges, _) = slot.edge.as_chunks_mut::<4>();
             for ((s, e), v) in ssims.iter_mut().zip(edges.iter_mut()).zip(got) {
-                (*s, *e) = v.unwrap_or_default();
+                (*s, *e) = v.ok_or(Error::Internal)?;
             }
             count += 1;
         }
@@ -639,9 +639,10 @@ fn band(
 /// block in libjxl's order, the last column and row repeated for odd sizes. In place is safe:
 /// output index `oy*ow+ox` never passes an input index still to be read. Output row 0 is
 /// computed in place by index; from row 1 on the output row lies wholly before its input rows
-/// (`(oy+1)*ow <= 2*oy*w`), so the plane is split there and the rows are read as slices.
+/// (`(oy+1)*ow <= 2*oy*w`), so the plane is split there and the rows are read as slices. Errors:
+/// [`Error::Internal`] if that split or an output row is out of range, which the sizes rule out.
 #[inline(always)]
-fn downsample(plane: &mut [f32], w: usize, h: usize, simd: Option<Simd>) {
+fn downsample(plane: &mut [f32], w: usize, h: usize, simd: Option<Simd>) -> Result<(), Error> {
     let (ow, oh) = (w.div_ceil(2), h.div_ceil(2));
     for oy in 0..oh.min(1) {
         for ox in 0..ow {
@@ -665,10 +666,10 @@ fn downsample(plane: &mut [f32], w: usize, h: usize, simd: Option<Simd>) {
     };
     for oy in 1..oh {
         let Some((done, rest)) = plane.split_at_mut_checked(2 * oy * w) else {
-            return;
+            return Err(Error::Internal);
         };
         let Some(dst) = done.get_mut(oy * ow..(oy + 1) * ow) else {
-            return;
+            return Err(Error::Internal);
         };
         let top = rest.get(..w).unwrap_or_default();
         // Past the last row, the last row again.
@@ -682,6 +683,7 @@ fn downsample(plane: &mut [f32], w: usize, h: usize, simd: Option<Simd>) {
             *o = ((((0.0 + a00) + a01) + a10) + a11) * 0.25;
         }
     }
+    Ok(())
 }
 
 /// Downsamples each of `planes`, `w` x `h`, in place for the next scale.
@@ -693,7 +695,7 @@ fn down_work(
     simd: Option<Simd>,
 ) -> Result<(), Error> {
     for plane in planes {
-        downsample(plane, w, h, simd);
+        downsample(plane, w, h, simd)?;
     }
     Ok(())
 }
@@ -1137,7 +1139,7 @@ fn plane_task(
     for s in bufs.state.iter_mut() {
         s.fill(0.0);
     }
-    let prod = bufs.prod.get_mut(..w).unwrap_or_default();
+    let prod = bufs.prod.get_mut(..w).ok_or(Error::Internal)?;
     let h = x1.len() / w;
     let mut acc = [0.0f64; 6];
     for step in 0..h + 4 {
@@ -1692,8 +1694,15 @@ mod tests {
     fn downsample_in_place_averages_2x2_and_repeats_the_edge() {
         // 3x3 plane -> 2x2: the odd column and row are repeated.
         let mut p = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
-        downsample(&mut p, 3, 3, Simd::get());
+        downsample(&mut p, 3, 3, Simd::get()).unwrap();
         assert_eq!(&p[..4], &[3.0, 4.5, 7.5, 9.0]);
+    }
+
+    /// A plane shorter than its size is a defect; the downsample fails instead of going on.
+    #[test]
+    fn downsample_fails_closed() {
+        let mut p = [0.0f32; 3];
+        assert_eq!(downsample(&mut p, 2, 8, Simd::get()), Err(Error::Internal));
     }
 
     /// `n` pseudo-random values, with exact zeros, negative zeros and values near 1.
@@ -1967,7 +1976,7 @@ mod tests {
                     let seed = (w * 31 + h) as u32;
                     for plane in [specials(seed, w * h), extremes(seed, w * h)] {
                         let (mut got, mut want) = (plane.clone(), plane);
-                        downsample(&mut got, w, h, simd);
+                        downsample(&mut got, w, h, simd).unwrap();
                         downsample_old(&mut want, w, h);
                         let n = w.div_ceil(2) * h.div_ceil(2);
                         let what = format!("{w}x{h} simd {}", simd.is_some());

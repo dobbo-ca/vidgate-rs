@@ -65,7 +65,8 @@ let score: f64 = scorer.score(Image::Rgb8(&reference), Image::Rgb8(&distorted), 
 The score is 100 for identical frames and lower for worse ones. It is not symmetric: the
 reference goes first.
 
-The errors are the codes `TooSmall`, `SizeMismatch`, `LimitExceeded` and `Cancelled`.
+The errors are the codes `TooSmall`, `SizeMismatch`, `LimitExceeded`, `Cancelled` and `Internal`
+(a defect in the crate, which no input is known to reach).
 
 A score runs on up to `max_threads` threads (at most 8, `docs/ssimulacra2.md`); with 1, it runs
 on the calling thread and starts none.
