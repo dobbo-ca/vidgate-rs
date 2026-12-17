@@ -22,7 +22,8 @@ not symmetric: `reference` is the tool's first argument.
 Errors: `TooSmall` (a side below 8), `SizeMismatch` (a wrong sample count), `LimitExceeded` (the
 buffers and thread stacks would pass `max_alloc`, the allocator refused, or the OS refused a
 thread), `Cancelled` (the flag is checked before each scale, before each plane and every 64 rows
-of a plane).
+of a plane), `Internal` (a defect in the crate that no input is known to reach: a check fails
+instead of going on with a wrong value).
 
 ## The algorithm as ported
 

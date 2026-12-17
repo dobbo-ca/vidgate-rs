@@ -165,6 +165,9 @@ pub enum Error {
     Io(std::io::ErrorKind),
     /// A [`Params`] value no copy is made with: `q` above 100 or `r` above 2.
     InvalidParams,
+    /// An invariant of the crate's own code did not hold: a defect, which no input is known to
+    /// reach. The check fails instead of going on with a wrong value.
+    Internal,
 }
 
 /// The feature behind an [`Error::Unsupported`].

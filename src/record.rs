@@ -321,7 +321,8 @@ fn or_null(f: &mut String, v: Option<impl fmt::Display>) -> fmt::Result {
 ///
 /// Errors: [`Error::InvalidParams`] for `params`; the source errors of each step, in step order
 /// ([`census::census`] of the source first, so a source the census cannot read is an `Err`);
-/// [`Error::LimitExceeded`], [`Error::Cancelled`] and [`Error::Io`] for either file.
+/// [`Error::LimitExceeded`], [`Error::Cancelled`] and [`Error::Io`] for either file;
+/// [`Error::Internal`] on a defect in the crate.
 pub fn check_av1<S: Read + Seek, C: Read + Seek>(
     src: S,
     av1: C,

@@ -115,7 +115,7 @@ pub(crate) struct Buffer<'a> {
 /// `limits.max_threads`. A decoded copy frame takes the room of the freed source picture: one
 /// larger than that is a failed `decode`.
 ///
-/// Errors: those of [`source`]; `LimitExceeded`, `Cancelled` and `Io` for the copy; the
+/// Errors: those of [`source`]; `LimitExceeded`, `Cancelled`, `Io` and `Internal` for the copy; the
 /// conversion's `Unsupported(Colour)` and `Unsupported(ChromaOrDepth)`. A copy that cannot be
 /// decoded is a failed check, not an error.
 pub(crate) fn check<S: Read + Seek, C: Read + Seek>(
