@@ -26,7 +26,7 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo clippy --locked --all-targets --all-features -- -D warnings
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo test --locked
-# The unit tests again on the scalar SHA-256 kernel.
+# The unit tests again on the scalar kernels (SHA-256 and SSIMULACRA2).
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && VIDGATE_SIMD=scalar cargo test --locked --lib
 
@@ -195,7 +195,8 @@ RUN ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) C
 # (tests/census.rs, tests/entry.rs, tests/copies.rs), the source side of the reference path and
 # MD5 over the fixtures, the hash fixtures and the conformance streams, the colour conversion
 # against zscale, and the reference path over changed copies and its cost (the `fixture_` tests
-# of src/reference.rs, src/md5.rs and src/colour.rs), and every copy against dav1d.
+# of src/reference.rs, src/md5.rs and src/colour.rs), the SSIMULACRA2 cost (alone, one test
+# thread) and every copy against dav1d.
 # The tests run in release: the reference path scores every copy with SSIMULACRA2, which is
 # slow unoptimised.
 FROM src AS fixture-tests
@@ -210,10 +211,12 @@ ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies VIDGATE_HASH=/hash VIDGATE
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + \
     && cargo test --release --locked --features fixtures --test census --test entry --test copies -- --show-output \
-    && cargo test --release --locked --features fixtures --lib fixture_ -- --show-output
+    && cargo test --release --locked --features fixtures --lib fixture_ -- --show-output --skip fixture_ssimulacra2_cost \
+    && nproc && { lscpu | grep -E 'Model name|Thread|Core' || true; } \
+    && cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_cost --test-threads=1 --show-output
 
 # The fixtures and copies, for the arm64 cost report (job cost-arm64): the hosted arm64 runner
-# runs fixture_reference_cost on them natively.
+# runs fixture_reference_cost and fixture_ssimulacra2_cost on them natively.
 FROM scratch AS cost-inputs
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies

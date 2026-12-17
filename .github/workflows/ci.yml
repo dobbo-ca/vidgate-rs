@@ -32,8 +32,8 @@ jobs:
           outputs: type=cacheonly
           cache-from: type=gha,scope=vidgate-rs-test
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=vidgate-rs-test' || '' }}
-  # The unit tests natively on arm64 (the aarch64 SHA2 kernel), then on the scalar kernel. The
-  # toolchain comes from rust-toolchain.toml through the runner's rustup.
+  # The unit tests natively on arm64 (the aarch64 SHA2 and NEON SSIMULACRA2 kernels), then on the
+  # scalar kernels. The toolchain comes from rust-toolchain.toml through the runner's rustup.
   arm64:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -104,8 +104,8 @@ jobs:
           cache-from: type=gha,scope=vidgate-rs-fixtures
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: cost-inputs, path: cost, retention-days: 1 }
-  # The per-frame cost of the reference path natively on arm64 (fixture_reference_cost,
-  # docs/testing.md)
+  # The per-frame cost of the reference path and of SSIMULACRA2 natively on arm64
+  # (fixture_reference_cost, fixture_ssimulacra2_cost, docs/testing.md)
   # on the fixtures and copies of the fixtures job.
   cost-arm64:
     needs: fixtures
@@ -119,5 +119,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: cost-inputs, path: cost }
       - name: Cost per frame
-        run: cargo test --release --locked --features fixtures --lib fixture_reference_cost -- --show-output
+        run: nproc && { lscpu | grep -E 'Model name|Thread|Core' || true; } && cargo test --release --locked --features fixtures --lib -- fixture_reference_cost --show-output
+        env: { VIDGATE_FIXTURES: '${{ github.workspace }}/cost/fixtures', VIDGATE_COPIES: '${{ github.workspace }}/cost/copies' }
+      - name: SSIMULACRA2 cost, alone on the runner
+        run: cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_cost --test-threads=1 --show-output
         env: { VIDGATE_FIXTURES: '${{ github.workspace }}/cost/fixtures', VIDGATE_COPIES: '${{ github.workspace }}/cost/copies' }

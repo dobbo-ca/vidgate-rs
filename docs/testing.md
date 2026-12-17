@@ -7,9 +7,10 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
   separately from the pipeline), then runs `cargo fmt --check`, `cargo clippy --all-targets
   --all-features -- -D warnings`, `cargo test`, and the unit tests again with
-  `VIDGATE_SIMD=scalar` (the scalar SHA-256 kernel).
+  `VIDGATE_SIMD=scalar` (the scalar SHA-256 kernel and scalar SSIMULACRA2).
 - `arm64` installs the toolchain of `rust-toolchain.toml` with rustup and runs the unit tests
-  natively on arm64 (the aarch64 SHA2 kernel), then again with `VIDGATE_SIMD=scalar`.
+  natively on arm64 (the aarch64 SHA2 kernel and the NEON SSIMULACRA2 kernels), then again
+  with `VIDGATE_SIMD=scalar`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
   tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
@@ -20,6 +21,8 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `cost-arm64` (after `fixtures`) downloads those files and runs `fixture_reference_cost` in
   release natively on arm64, so the per-frame cost of the reference path is logged for aarch64
   as well as for the x86-64 run of `fixtures` (`docs/reference.md`, Cost).
+  It then runs `fixture_ssimulacra2_cost` alone with `--test-threads=1`; `fixtures` skips that
+  test and runs it again on its own after the other fixture tests.
 
 The dependencies, isobmff-rs, av1-rs, hevc-rs and yuvscale-rs (which brings rayon), are fetched by `cargo fetch --locked` in their
 own image layer; every cargo step of the crate after it runs offline. The crate root denies
@@ -39,7 +42,22 @@ In `src/ssimulacra2.rs`:
   8-bit `v` and 16-bit `257·v` give the same score within 1e-3.
 - **Errors.** `TooSmall` below 8x8, `SizeMismatch` for a wrong sample count, `LimitExceeded` one
   byte under the buffer size and on size overflow, and `Cancelled`. The test also checks the
-  memory formula `72·W·H + 24·W` and that 1080p fits 160 MiB.
+  memory formula `48·W·H + 364·W·k + 278 528·(t - 1)` for each thread count and that 1080p fits
+  100 MiB. `plane_task_matches_old` checks the streamed plane task against the whole-plane blur
+  and norms, bit for bit. `blur_row_matches_old`, `col_step_matches_blur_cols`,
+  `norms_row_matches_plane_norms`, `to_xyb_matches_xyb_pixel`, `to_linear16_matches` and
+  `downsample_matches_old` check each kernel, scalar and SIMD (AVX2 and FMA on x86_64, NEON on
+  aarch64), against the scalar code it replaced, bit for bit (a NaN is compared as any NaN), at
+  lengths around the block size and up to 321, on ordinary values and on the edge cases: zeros
+  of both signs, subnormals, huge values, infinities and NaN, with a zero denominator for the
+  norms and the sentinels around the buffers of `col_step`. `simd_kernels_match_scalar` checks
+  that the dispatch (`Simd::get`) gives the kernels exactly when the CPU has them and
+  `VIDGATE_SIMD=scalar` is not set, and that whole scores through them match the plain code.
+- **Pinned scores.** `scores_are_pinned` hashes (FNV-1a over the f64 bits) the scores of 8 and
+  16-bit pairs at seven sizes from 8x8 to 321x181, at 1, 2, 3, 4, 7 and 8 threads, and compares
+  each hash with one value printed from the plain code. `fixture_ssimulacra2_cost` does the
+  same at 640x360 and 1920x1080, in the `fixtures` and `cost-arm64` jobs. `scores_are_pinned`
+  runs on every path CI tests: x86_64 and arm64, each with and without `VIDGATE_SIMD=scalar`.
 - **Blur coefficients.** `n2`, `d1`, `mul_in`, `mul_prev` and `mul_prev2` of all three filters
   are checked against the `CreateRecursiveGaussian` formula, evaluated in double precision
   outside the crate. The test also checks the shifted tables, and that `d1` of the third filter

@@ -77,13 +77,14 @@ pub use ssimulacra2::{Image, Ssimulacra2};
 pub struct Limits {
     /// Bytes of working memory the call may allocate; past it the call is
     /// [`Error::LimitExceeded`], never a passed check. The reference path splits it in fixed
-    /// parts: a 10-bit source within Level 5.1 needs 840 MiB with a short-side cap of 1080 (for a
-    /// copy of at most 2696x1080, about 2.5:1), and 1704 MiB without a cap (`docs/reference.md`,
+    /// parts: a 10-bit source within Level 5.1 needs 778 MiB with a short-side cap of 1080 (for a
+    /// copy of at most 2696x1080, about 2.5:1), and 1483 MiB without a cap (`docs/reference.md`,
     /// Memory). The process needs more than that.
     pub max_alloc: usize,
     /// The most threads a call may use, the calling thread included; 0 is read as 1. The
-    /// reference path (`docs/reference.md`) gives it to hevc-rs and to yuvscale-rs, which run one
-    /// after another; every other check runs on the calling thread. [`Limits::new`] sets 1.
+    /// reference path (`docs/reference.md`) gives it to hevc-rs, to yuvscale-rs and to
+    /// SSIMULACRA2 (which uses at most 8), which run one after another; every other check runs on
+    /// the calling thread. [`Limits::new`] sets 1.
     pub max_threads: usize,
 }
 

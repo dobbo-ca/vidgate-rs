@@ -38,10 +38,10 @@ const WALK: usize = 32 << 10;
 
 /// The memory parts at the default caps (`docs/reference.md`, Split): source decode, scale, copy
 /// decode, SSIMULACRA2, walks and buffers.
-const PARTS: [usize; 5] = [352, 32, 160, 200, 96];
+const PARTS: [usize; 5] = [352, 32, 160, 138, 96];
 
 /// The parts with the full-resolution opt-in (`short_side_cap: None`).
-const PARTS_FULL: [usize; 5] = [352, 8, 512, 640, 192];
+const PARTS_FULL: [usize; 5] = [352, 8, 512, 419, 192];
 
 /// The memory of the reference path, split between the libraries (each part is that library's
 /// `max_alloc`) and the crate's own walks and buffers.
@@ -111,9 +111,9 @@ pub(crate) struct Buffer<'a> {
 ///
 /// Memory: the [`Split`] of `limits.max_alloc`. Before the source walk, the walks part is
 /// charged with the copy's movie, its sample walk, the two RGB16 frames, the histogram and the
-/// conversion tables (`later` of [`source`]); the scorer gets the SSIMULACRA2 part. A decoded
-/// copy frame takes the room of the freed source picture: one larger than that is a failed
-/// `decode`.
+/// conversion tables (`later` of [`source`]); the scorer gets the SSIMULACRA2 part and
+/// `limits.max_threads`. A decoded copy frame takes the room of the freed source picture: one
+/// larger than that is a failed `decode`.
 ///
 /// Errors: those of [`source`]; `LimitExceeded`, `Cancelled` and `Io` for the copy; the
 /// conversion's `Unsupported(Colour)` and `Unsupported(ChromaOrDepth)`. A copy that cannot be
@@ -179,7 +179,11 @@ fn check_with<S: Read + Seek, C: Read + Seek>(
     .into_iter()
     .try_fold(0usize, |a, b| b.and_then(|b| a.checked_add(b)))
     .ok_or(Error::LimitExceeded)?;
-    let scorer = Ssimulacra2::new(size.0, size.1, &Limits::new(split.score))?;
+    let score_limits = Limits {
+        max_alloc: split.score,
+        max_threads: limits.max_threads,
+    };
+    let scorer = Ssimulacra2::new(size.0, size.1, &score_limits)?;
     let video = m
         .tracks
         .iter()
@@ -1012,12 +1016,12 @@ mod tests {
     #[test]
     fn split_parts() {
         let parts = |s: Split| [s.source, s.scale, s.copy, s.score, s.walks];
-        assert_eq!(parts(Split::new(840, false).unwrap()), PARTS);
-        assert_eq!(parts(Split::new(1704, true).unwrap()), PARTS_FULL);
+        assert_eq!(parts(Split::new(778, false).unwrap()), PARTS);
+        assert_eq!(parts(Split::new(1483, true).unwrap()), PARTS_FULL);
         for full in [false, true] {
             let want = if full { PARTS_FULL } else { PARTS };
             let total: u128 = want.iter().map(|&p| p as u128).sum();
-            for base in [0, 1, 839, 841, 1703, 64 << 20, 1 << 30, usize::MAX] {
+            for base in [0, 1, 777, 779, 1482, 64 << 20, 1 << 30, usize::MAX] {
                 let got = parts(Split::new(base, full).unwrap());
                 let exact = want.map(|p| (base as u128 * p as u128 / total) as usize);
                 assert_eq!(got, exact, "{base} {full}");
@@ -1133,7 +1137,7 @@ mod tests {
     /// The buffers before the first push for a 10-bit source at the memory of the budget table, in
     /// bytes, and the whole MiB they leave the sample buffer, the SEI scan and the sample tables.
     /// It is enough for a coded picture of the whole Level 5.1 High tier CPB and 7 MiB more.
-    /// 2696x1080 is the widest copy the SSIMULACRA2 part holds; its source is coded with the most
+    /// 2696x1080 is the widest copy the parts are sized for; its source is coded with the most
     /// samples of Level 5.1 (cropped, so the coded shape does not matter).
     #[test]
     fn level_5_1_fits_the_budget_table() {
@@ -1141,14 +1145,14 @@ mod tests {
         let hlg = Converter::new(9, 18, false, 10, &Limits::new(usize::MAX)).unwrap();
         assert_eq!(hlg.bytes(), 524_296);
         for (full, coded, size, total, need, least) in [
-            (false, (3840, 2160), (1920, 1080), 840, 56_591_496, 41),
-            (false, (4096, 2160), (2048, 1080), 840, 60_323_976, 38),
-            (false, (3840, 1600), (2592, 1080), 840, 61_026_696, 37),
-            (false, (1600, 3840), (1080, 2592), 840, 61_026_696, 37),
-            (false, (4096, 2176), (2696, 1080), 840, 71_018_184, 28),
-            (true, (3840, 2160), (3840, 2160), 1704, 149_903_496, 48),
-            (true, (4096, 2160), (4096, 2160), 1704, 159_856_776, 39),
-            (true, (8192, 1088), (8192, 1088), 1704, 161_036_424, 38),
+            (false, (3840, 2160), (1920, 1080), 778, 56_591_496, 41),
+            (false, (4096, 2160), (2048, 1080), 778, 60_323_976, 38),
+            (false, (3840, 1600), (2592, 1080), 778, 61_026_696, 37),
+            (false, (1600, 3840), (1080, 2592), 778, 61_026_696, 37),
+            (false, (4096, 2176), (2696, 1080), 778, 71_018_184, 28),
+            (true, (3840, 2160), (3840, 2160), 1483, 149_903_496, 48),
+            (true, (4096, 2160), (4096, 2160), 1483, 159_856_776, 39),
+            (true, (8192, 1088), (8192, 1088), 1483, 161_036_424, 38),
         ] {
             let split = Split::new(total << 20, full).unwrap();
             let walks = if full { 192 } else { 96 };
@@ -1206,28 +1210,36 @@ mod tests {
     /// forecast: 150 236 779 bytes at the default caps and 390 148 189 at full resolution.
     #[test]
     fn copy_decode_part_holds_its_worst_case() {
-        assert!(Split::new(840 << 20, false).unwrap().copy >= 150_236_779);
-        assert!(Split::new(1704 << 20, true).unwrap().copy >= 390_148_189);
+        assert!(Split::new(778 << 20, false).unwrap().copy >= 150_236_779);
+        assert!(Split::new(1483 << 20, true).unwrap().copy >= 390_148_189);
     }
 
-    /// The SSIMULACRA2 part holds the copy of a 3840x1600 source, landscape and portrait; the
-    /// widest copy of 1080 lines it holds is 2696 (H.265 and the scale rule give even sides).
+    /// The SSIMULACRA2 part holds the copy of a 3840x1600 source, landscape and portrait, with
+    /// any thread count, and is the least whole MiB that holds 2696x1080; the widest copy of 1080
+    /// lines it holds is 2696, 2730 in portrait (H.265 and the scale rule give even sides).
     #[test]
     fn wide_copies_fit_the_score_part() {
         let part = PARTS[3] << 20;
+        let most = |w, h| alloc_bytes(w, h, usize::MAX).unwrap();
         for (size, bytes) in [
-            ((2592, 1080), 201_616_128),
-            ((1080, 2592), 201_579_840),
-            ((2696, 1080), 209_705_664),
-            ((1080, 2696), 209_666_880),
+            ((2592, 1080), 139_149_440),
+            ((1080, 2592), 137_498_336),
+            ((2696, 1080), 144_654_368),
+            ((1080, 2696), 142_889_696),
+            ((1080, 2730), 144_652_256),
         ] {
-            assert_eq!(alloc_bytes(size.0, size.1), Some(bytes), "{size:?}");
+            assert_eq!(most(size.0, size.1), bytes, "{size:?}");
             assert!(bytes <= part, "{size:?}");
+            for threads in [0, 1, 2, 3, 4, 7, 8] {
+                assert!(alloc_bytes(size.0, size.1, threads).unwrap() <= bytes);
+            }
         }
-        assert!(alloc_bytes(2698, 1080).unwrap() > part);
-        assert!(alloc_bytes(1080, 2698).unwrap() > part);
+        assert!(most(2696, 1080) > (PARTS[3] - 1) << 20);
+        assert!(most(2698, 1080) > part);
+        assert!(most(1080, 2732) > part);
         // Full resolution: a picture of the most samples of Level 5.1.
-        assert!(alloc_bytes(8192, 1088).unwrap() <= PARTS_FULL[3] << 20);
+        let full = most(8192, 1088);
+        assert!(full <= PARTS_FULL[3] << 20 && full > (PARTS_FULL[3] - 1) << 20);
     }
 
     /// The scale part holds the largest buffers of a Level 5.1 source: at the default caps a long
@@ -1657,7 +1669,7 @@ mod tests {
             let (w, h) = (src.size.0 as usize, src.size.1 as usize);
             for threads in [1, 4] {
                 let limits = Limits {
-                    max_alloc: 840 << 20,
+                    max_alloc: 778 << 20,
                     max_threads: threads,
                 };
                 let split = Split::new(limits.max_alloc, false).unwrap();
@@ -1704,7 +1716,11 @@ mod tests {
 
                 // The conversion of two frames and SSIMULACRA2, on the reference frames.
                 let conv = Converter::new(matrix, transfer, full, src.depth, &limits).unwrap();
-                let mut scorer = Ssimulacra2::new(w, h, &Limits::new(split.score)).unwrap();
+                let score_limits = Limits {
+                    max_alloc: split.score,
+                    ..limits
+                };
+                let mut scorer = Ssimulacra2::new(w, h, &score_limits).unwrap();
                 let (mut a, mut b) = (vec![0u16; 3 * w * h], vec![0u16; 3 * w * h]);
                 let (mut converting, mut scoring) = (Duration::ZERO, Duration::ZERO);
                 let sink = |f: Frame<'_>, _: Buffer<'_>| -> Result<(), Error> {
@@ -1868,7 +1884,7 @@ mod tests {
             short_side_cap: Some(360),
             ..Params::default()
         };
-        let limits = Limits::new(840 << 20);
+        let limits = Limits::new(778 << 20);
         let target = full_target();
         let run = |units: fn(Units<'_>) -> Units<'_>| {
             let (src, copy) = (open(F, "m4a_full.mp4"), open(C, "m4a_full.av1.mp4"));
@@ -1928,7 +1944,7 @@ mod tests {
         let got = run(Limits::new(1 << 20), &GO);
         assert_eq!(got, Some(Error::LimitExceeded));
         let stop = AtomicBool::new(true);
-        let got = run(Limits::new(840 << 20), &stop);
+        let got = run(Limits::new(778 << 20), &stop);
         assert_eq!(got, Some(Error::Cancelled));
     }
 

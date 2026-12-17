@@ -235,19 +235,21 @@ later from results on real videos:
 ## Memory, threads, cancel
 
 - `Limits` gains `max_threads` (finite default 1). The stages run one after another per frame,
-  so each library call gets `max_threads` threads; none runs beside another.
+  so each library call gets `max_threads` threads; none runs beside another. The SSIMULACRA2
+  scorer gets them too and uses at most 8.
   `Limits::new(max_alloc)` sets 1. Above 1, yuvscale-rs runs its bands on its process-wide pool,
   at most `max_threads - 1` of its workers per call.
 - **Split.** The base is `max_alloc` less what the record already holds (the `unequal` paths, as
-  `check_av1` does for its other steps). It is split in the parts of the table below, 840 at the
-  default caps and 1704 with the full-resolution opt-in (`short_side_cap: None`). Each library gets
+  `check_av1` does for its other steps). It is split in the parts of the table below, 778 at the
+  default caps and 1483 with the full-resolution opt-in (`short_side_cap: None`). Each library gets
   its share as its own `max_alloc`; a library's alloc error is `LimitExceeded`. `Split::new` gives
   each part as `base * part / total`, rounded down, with checked arithmetic.
 - **The parts.** The goal is every source within Level 5.1, High tier, whose copy the SSIMULACRA2
   part holds. The bytes are the most each part needs, read from the sources at the pinned commits
   and searched over the picture sizes of that level (at most 8 912 896 luma samples, no side above
   8444). One part is 1 MiB. Unit tests check that the parts marked `*` hold their worst case, and
-  that the copy decode part holds the largest figure of its rows.
+  that the copy decode part holds the largest figure of its rows. For the walks part that worst
+  case is a landscape copy (see its note below).
 
   | Part | Default | Worst source or copy | Bytes | Full | Worst source or copy | Bytes |
   |---|---|---|---|---|---|---|
@@ -255,7 +257,7 @@ later from results on real videos:
   | Scale `*` | 32 | 8440x1056 to 8424x1054, 8 or 10 bit | 18 132 792 | 8 | 8440x1056 unchanged, siting type 3 or 5 to 0 | 4 551 328 |
   | Copy decode, intra | 160 | 7538x386, 10 bit, 8 pictures kept, 4 threads | 138 271 388 | 512 | 7680x1154, the same | 353 928 864 |
   | Copy decode, inter (forecast) | 160 | 386x7544, 10 bit, 8 references, 4 threads | 150 236 779 | 512 | 1170x7576, the same | 390 148 189 |
-  | SSIMULACRA2 `*` | 200 | copy 2696x1080 | 209 705 664 | 640 | 8192x1088 | 641 925 120 |
+  | SSIMULACRA2 `*` | 138 | copy 2696x1080, 8 threads | 144 654 368 | 419 | 8192x1088, 8 threads | 438 714 368 |
   | Walks and buffers `*` | 96 | 8 912 896 coded samples to 2696x1080, 10 bit | 93 087 272 | 192 | 8192x1088, 10 bit | 183 105 512 |
 
   - *Source decode*: the derivation is below. Level 5.2, High tier, allows an access unit of
@@ -269,13 +271,23 @@ later from results on real videos:
     caps and 118 999 092 at full resolution. av1-rs pads the planes to blocks of 128, so a long and
     thin copy needs more than a 2696x1080 one. The inter figures are a forecast from av1-rs's
     design, since it decodes no inter frames yet.
-  - *SSIMULACRA2*: `72 * W * H + 24 * W` bytes, so at 1080 lines the widest copy that fits is
-    2696x1080 (1080x2696 in portrait), about 2.5:1; a 21:9 source fits (2592x1080, 201 616 128
-    bytes). A wider copy, for example 3840x1080, is `LimitExceeded`. At 2696x1080 only 9 536 bytes
-    are left, so the bytes the record already holds can refuse that copy at exactly 840 MiB.
+  - *SSIMULACRA2*: `48 * W * H + 364 * W * k + 278 528 * (t - 1)` bytes, with `t` the threads
+    (`max_threads` from 1 to 8) and `k = min(t, 3)` (`docs/ssimulacra2.md`, Memory); the figures
+    are for 8 threads or more, the most. 138 MiB is the least whole MiB that holds 2696x1080 and
+    leaves 49 120 bytes; at 1080 lines the widest copy that fits is 2696x1080 (1080x2730 in
+    portrait). A 21:9 source fits (2592x1080, 139 149 440 bytes). A wider copy, for example
+    3840x1080, is `LimitExceeded`. The copies that the AV1 level bound lets through (below) are
+    far smaller. A 3840x2160 copy needs 404 274 176 bytes: the 419 MiB full-resolution part
+    holds it, the 138 MiB default part does not, so a 4K copy needs the full-resolution budget
+    (1483 MiB in all).
   - *Walks and buffers*: the buffers listed below and a source sample of the whole CPB,
     22 000 000 bytes. The worst case leaves 7 576 024 bytes at the default caps and 18 221 080 at
-    full resolution for the SEI scan and the sample tables of both files.
+    full resolution for the SEI scan and the sample tables of both files. That worst case is a
+    2696x1080 copy: a portrait copy taller than 2696 lines, which the score part still holds up
+    to 1080x2730, takes about 15 bytes more per added pixel (550 800 at 1080x2730), so the SEI
+    scan and the tables get less than the CPB and 7 MiB. Such a copy fails the `level` check
+    (2 916 000 luma samples at 1080x2700, above 2 359 296, below), but the reference check
+    still runs on it. A part too small is `LimitExceeded`, never a check that passes.
   - The temporal check has no buffer of its own: it reads the luma of the scaled reference and of
     the copy's frame.
   - *Sample tables*: a plain file keeps only table offsets, so its length costs nothing. A
@@ -286,7 +298,7 @@ later from results on real videos:
 
   The memory is not the only limit: a copy of more than 2 359 296 luma samples (2184x1080) is above
   AV1 level 4.1, so it fails the `level` check today (`docs/level.md`).
-- **What the caller gives.** `max_alloc` 840 MiB at the default caps and 1704 MiB at full
+- **What the caller gives.** `max_alloc` 778 MiB at the default caps and 1483 MiB at full
   resolution. The limit of the process must be above that. Less memory is `LimitExceeded`, which is
   an `Err` and gives no record, never a check that passes.
 - **The source decode part.** hevc-rs keeps two sets of planes: the references, and the output
@@ -360,8 +372,9 @@ SEI scan, scale and hash). First figures, from the run that wired the path in:
 | `m4_full`, 1 | arm64 | 9.9 | 14.2 | 4.2 | 6.4 | 46.4 | 82.5 |
 | `m4_full`, 4 | arm64 | 10.8 | 10.0 | 3.0 | 6.4 | 46.5 | 78.3 |
 
-SSIMULACRA2 runs on one thread and takes most of the time; on x86_64 it is about 6.5 times its
-arm64 time.
+These figures are from before the scorer took `max_threads` and before its FMA and SIMD kernels
+(`docs/ssimulacra2.md`, Streaming and threads, Float choices); then SSIMULACRA2 took most of
+the time, and on x86_64 about 6.5 times its arm64 time.
 
 ## Decisions (accepted in review, 2026-12-11)
 

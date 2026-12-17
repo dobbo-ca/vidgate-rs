@@ -59,7 +59,7 @@ const TEN_BIT: [bool; 13] = [
 ];
 
 /// The reference path of `check_av1` needs the default split (`docs/reference.md`, Memory).
-const LIMITS: Limits = Limits::new(840 << 20);
+const LIMITS: Limits = Limits::new(778 << 20);
 
 /// The parameters vidcopy-rs made a copy with: its cap, no opt-in, quality 85, first try.
 fn params(cap: u32) -> Params {
