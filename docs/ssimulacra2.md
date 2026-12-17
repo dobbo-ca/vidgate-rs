@@ -202,8 +202,10 @@ only stacks.
 ## Memory
 
 `Ssimulacra2::new` allocates everything once, checking `Limits::max_alloc` first. Each `score`
-reuses the buffers, allocates nothing on the heap but the threads' own records, and each scale
-downsamples in place.
+reuses the buffers and downsamples each scale in place. On the heap it allocates only what
+threads need: each thread's records and, for a phase of more than one job, the scope that
+joins them, both inside the 16 KiB per thread below. The first score in a process also reads
+`VIDGATE_SIMD` once.
 
 | Buffer | Bytes |
 |---|---|
