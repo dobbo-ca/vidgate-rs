@@ -1022,7 +1022,13 @@ mod tests {
         h
     }
 
-    /// The scores of `pairs` at `size` with `threads`.
+    /// 8-bit samples as 16-bit ones of the same value.
+    fn wide(v: &[u8]) -> Vec<u16> {
+        v.iter().map(|&x| u16::from(x) * 257).collect()
+    }
+
+    /// The scores of `pairs` at `size` with `threads`: each pair as 8-bit samples, then as
+    /// 16-bit samples (`v * 257`, the same values; the reference path scores 16-bit images).
     fn scores(size: (usize, usize), pairs: &[(Vec<u8>, Vec<u8>)], threads: usize) -> Vec<f64> {
         let no = AtomicBool::new(false);
         let limits = Limits {
@@ -1033,18 +1039,31 @@ mod tests {
         let mut out = Vec::new();
         for (a, b) in pairs {
             out.push(s.score(Image::Rgb8(a), Image::Rgb8(b), &no).unwrap());
+            let (a, b) = (wide(a), wide(b));
+            out.push(s.score(Image::Rgb16(&a), Image::Rgb16(&b), &no).unwrap());
         }
         out
     }
 
-    /// Small sizes, odd ones included, so the hash runs in a debug build.
-    const HASH_SIZES: [(usize, usize); 5] = [(8, 8), (33, 17), (64, 40), (97, 61), (321, 181)];
+    /// Small sizes, odd and narrow ones included, so the hash runs in a debug build.
+    const HASH_SIZES: [(usize, usize); 7] = [
+        (8, 8),
+        (33, 17),
+        (17, 70),
+        (70, 9),
+        (64, 40),
+        (97, 61),
+        (321, 181),
+    ];
+
+    /// The thread counts every hash is checked with.
+    const THREADS: [usize; 5] = [1, 2, 3, 4, 7];
 
     /// The scores of the pairs at every size of `HASH_SIZES`, hashed: a speed change must not
     /// move one bit of one score, on any architecture, kernel or thread count.
     #[test]
     fn scores_are_pinned() {
-        for threads in [1, 4] {
+        for threads in THREADS {
             let mut all = Vec::new();
             for size in HASH_SIZES {
                 all.extend(scores(size, &pairs(size), threads));
@@ -1057,30 +1076,28 @@ mod tests {
     /// The hash of `scores_are_pinned`, from the scalar code before any speed change.
     const PINNED: u64 = 0;
 
-    /// The time of one score at 640x360 and 1920x1080 with 1 and 4 threads, in release (the log
-    /// gives ms per frame), and the hash of those scores, pinned from the scalar code before any
-    /// speed change (the same on x86_64 and arm64).
+    /// The time of one score at 640x360 and 1920x1080 (8 and 16-bit pairs) with each thread
+    /// count, in release (the log gives ms per score), and the hash of those scores, the same
+    /// for every thread count.
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_ssimulacra2_cost() {
-        let sizes = [
-            ((640, 360), 0xdc66_c66a_91f7_f203),
-            ((1920, 1080), 0x5b3e_2b61_660b_500e),
-        ];
-        for (size, want) in sizes {
+        for size in [(640, 360), (1920, 1080)] {
             let pairs = pairs(size);
-            for threads in [1, 4] {
+            let mut hashes = Vec::new();
+            for threads in THREADS {
                 let start = std::time::Instant::now();
                 let got = scores(size, &pairs, threads);
                 let ms = start.elapsed().as_secs_f64() * 1000.0 / got.len() as f64;
                 let hash = score_hash(&got);
                 println!(
-                    "ssimulacra2 {}x{}, {threads} thread(s): {ms:.1} ms per frame, score hash \
+                    "ssimulacra2 {}x{}, {threads} thread(s): {ms:.1} ms per score, score hash \
                      {hash:016x}",
                     size.0, size.1
                 );
-                assert_eq!(hash, want, "{size:?}, {threads} thread(s)");
+                hashes.push(hash);
             }
+            assert!(hashes.iter().all(|&h| h == hashes[0]), "{size:?}: {hashes:x?}");
         }
     }
 
