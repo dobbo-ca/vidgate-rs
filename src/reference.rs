@@ -1762,6 +1762,160 @@ mod tests {
         }
     }
 
+    /// The rate target of the copy `m4a_full.av1.mp4` against its source.
+    #[cfg(feature = "fixtures")]
+    fn full_target() -> Option<(u32, u32)> {
+        let l = Limits::new(64 << 20);
+        let name = "m4a_full.mp4";
+        let t = crate::timing::check(open(F, name), open(C, "m4a_full.av1.mp4"), false, &l, &GO);
+        t.unwrap().rate.target
+    }
+
+    /// One changed byte in the MD5 of the first picture's hash SEI fails `source_hash` at the
+    /// decode index of that sample; the unchanged file passes.
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_changed_hash_fails() {
+        let params = Params {
+            short_side_cap: Some(360),
+            ..Params::default()
+        };
+        let limits = Limits::new(512 << 20);
+        let target = timing_of(F, "m4a.mov", false).rate.target;
+        let mut data = bytes_of(F, "m4a.mov");
+        let mut r = io::Cursor::new(&data[..]);
+        let mut budget = 64 << 20;
+        let m = movie(&mut r, &mut budget, &GO).unwrap();
+        let (_, _, hvcc) = source_checks(&mut r, &m, Some(360), budget, true, &GO).unwrap();
+        let size = usize::from(hvcc[21] & 3) + 1;
+        let video = m.tracks.iter().find(|t| is_video(t)).unwrap();
+        let iso = boxes::iso_limits(budget);
+        let mut walk = video.samples(io::Cursor::new(&data[..]), &iso, &GO);
+        let first = walk.next().unwrap().unwrap().range;
+        let (mut pos, end) = (first.offset as usize, (first.offset + first.length) as usize);
+        let mut at = None;
+        while pos < end && at.is_none() {
+            let n = data[pos..pos + size]
+                .iter()
+                .fold(0, |a, &b| (a << 8) | usize::from(b));
+            let nal = pos + size..pos + size + n;
+            pos = nal.end;
+            if (data[nal.start] >> 1) & 0x3f != 40 {
+                continue;
+            }
+            let mut i = nal.start + 2;
+            while data[i] != 0x80 && at.is_none() {
+                let mut field = || {
+                    let mut v = 0;
+                    while data[i] == 0xff {
+                        v += 255;
+                        i += 1;
+                    }
+                    v += usize::from(data[i]);
+                    i += 1;
+                    v
+                };
+                let (ty, len) = (field(), field());
+                if ty == 132 {
+                    assert_eq!(data[i], 0, "MD5 hash type");
+                    // A byte of 4 or more stays 4 or more: no emulation prevention pattern.
+                    at = (i + 1..i + 17).find(|&p| data[p] >= 4);
+                }
+                i += len;
+            }
+        }
+        let at = at.unwrap();
+        let sink = |_: Frame<'_>, _: Buffer<'_>| Ok(());
+        let src = io::Cursor::new(&data[..]);
+        let good = source(src, target, &params, &limits, 0, &GO, sink).unwrap();
+        assert_eq!(good.summary, [120, -1]);
+        data[at] ^= 1;
+        let sink = |_: Frame<'_>, _: Buffer<'_>| Ok(());
+        let src = io::Cursor::new(&data[..]);
+        let bad = source(src, target, &params, &limits, 0, &GO, sink).unwrap();
+        assert_eq!(
+            bad,
+            Check {
+                ran: true,
+                pass: false,
+                summary: [120, 0],
+            }
+        );
+    }
+
+    /// A copy with a sample dropped, repeated or swapped: the decode check fails at the first
+    /// bad index and the scores are skipped; a swap decodes and scores worse than the copy.
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_copy_samples_changed() {
+        let params = Params {
+            short_side_cap: Some(360),
+            ..Params::default()
+        };
+        let limits = Limits::new(840 << 20);
+        let target = full_target();
+        let run = |units: fn(Units<'_>) -> Units<'_>| {
+            let (src, copy) = (open(F, "m4a_full.mp4"), open(C, "m4a_full.av1.mp4"));
+            let got = check_with(src, copy, target, &params, &limits, &GO, units);
+            got.unwrap()
+        };
+        let ([ssim, temporal, _, decoded], figures) = run(|u| u);
+        assert!(figures.is_some() && decoded.pass, "{decoded:?}");
+        let kept = decoded.summary[0];
+
+        let ([s, t, _, d], figures) = run(|u| {
+            let all = u.enumerate().filter(|(i, _)| *i != 10);
+            Box::new(all.map(|(_, s)| s))
+        });
+        assert_eq!(d.summary, [10, 10]);
+        assert!(d.ran && !d.pass && !s.ran && !t.ran && figures.is_none());
+
+        let ([s, t, _, d], figures) = run(|u| {
+            let mut u = u.peekable();
+            let first = match u.peek() {
+                Some(Ok(s)) => Some(*s),
+                _ => None,
+            };
+            Box::new(u.chain(first.map(Ok)))
+        });
+        assert_eq!(d.summary, [kept, kept]);
+        assert!(d.ran && !d.pass && !s.ran && !t.ran && figures.is_none());
+
+        let ([s, t, _, d], figures) = run(|u| {
+            let mut v: Vec<_> = u.collect();
+            v.swap(20, 40);
+            Box::new(v.into_iter())
+        });
+        println!("unchanged: ssim {ssim:?}, temporal {temporal:?}");
+        println!("swapped: ssim {s:?}, temporal {t:?}, figures {figures:?}");
+        assert!(d.pass && figures.is_some());
+        assert!(s.summary[1] == 20 || s.summary[1] == 40, "{s:?}");
+        assert!(s.summary[0] < ssim.summary[0], "{s:?} {ssim:?}");
+        assert!([20, 21, 40, 41].contains(&t.summary[1]), "{t:?}");
+        assert!(t.summary[0] > temporal.summary[0], "{t:?} {temporal:?}");
+    }
+
+    /// A memory limit below the walks part is `LimitExceeded`; a set cancel flag is `Cancelled`.
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_reference_limits_and_cancel() {
+        let params = Params {
+            short_side_cap: Some(360),
+            ..Params::default()
+        };
+        let target = full_target();
+        let run = |limits: Limits, cancel: &AtomicBool| {
+            let (src, copy) = (open(F, "m4a_full.mp4"), open(C, "m4a_full.av1.mp4"));
+            let got = check(src, copy, target, &params, &limits, cancel);
+            got.err()
+        };
+        let got = run(Limits::new(1 << 20), &GO);
+        assert_eq!(got, Some(Error::LimitExceeded));
+        let stop = AtomicBool::new(true);
+        let got = run(Limits::new(840 << 20), &stop);
+        assert_eq!(got, Some(Error::Cancelled));
+    }
+
     #[cfg(feature = "fixtures")]
     fn message(m: &::hevc::SeiMessage) -> sei::Message {
         sei::Message {
