@@ -115,6 +115,21 @@ RUN --mount=type=cache,id=vidgate-copies-target,sharing=locked,target=/vidcopy/t
     find src tests -type f -exec touch {} + \
     && cargo test --release --locked --offline --features fixtures --test pipeline
 
+# dav1d's output for every copy (tests/copies.rs, copies_match_dav1d): ffmpeg 5.1.3 decodes with
+# libdav1d, film grain off, to raw planar 4:2:0 in the pixel format of the stream (yuv420p for 8
+# bits, yuv420p10le for 10 bits; no -pix_fmt, so no conversion), every frame kept (no edit list,
+# no frame rate change). One /dav1d/<copy>.yuv for each copy.
+FROM fixture-tools AS dav1d
+COPY --from=copies /copies /copies
+RUN ffmpeg -hide_banner -decoders | grep -q libdav1d \
+    && mkdir /dav1d \
+    && for f in /copies/*.av1.mp4; do \
+         ffmpeg -nostdin -hide_banner -loglevel error -y -ignore_editlist 1 -c:v libdav1d \
+           -export_side_data film_grain -i "$f" -an -sn -fps_mode passthrough -f rawvideo \
+           "/dav1d/$(basename "$f").yuv" || exit 1; \
+       done \
+    && ls -l /dav1d
+
 # The source hash fixtures (docs/testing.md, Reference source side): md5sum's digests of the
 # inputs of the MD5 test, and two HEVC movies of 204x64 and 204x116, which x265 codes with a
 # conformance window, with its CRC and checksum picture hash SEI (the fixtures above carry MD5).
@@ -179,16 +194,25 @@ RUN ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) C
 # checks of every copy against its source (tests/census.rs, tests/entry.rs, tests/copies.rs),
 # the source side of the reference path and MD5 over the fixtures, the hash fixtures and the
 # conformance streams, the colour conversion against zscale, and the scores of two real copies
-# (the `fixture_` unit tests of src/reference.rs, src/md5.rs and src/colour.rs).
+# (the `fixture_` unit tests of src/reference.rs, src/md5.rs and src/colour.rs), and every copy
+# against dav1d. The tests run in release: the reference path scores every copy with SSIMULACRA2,
+# which is slow unoptimised.
 FROM src AS fixture-tests
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies
 COPY --from=hash-fixtures /hash /hash
 COPY --from=conformance /conformance /conformance
 COPY --from=colour-fixtures /colour /colour
+COPY --from=dav1d /dav1d /dav1d
 ENV VIDGATE_FIXTURES=/fixtures VIDGATE_COPIES=/copies VIDGATE_HASH=/hash VIDGATE_CONFORMANCE=/conformance \
-    VIDGATE_COLOUR=/colour
+    VIDGATE_COLOUR=/colour VIDGATE_DAV1D=/dav1d
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + \
-    && cargo test --locked --features fixtures --test census --test entry --test copies \
-    && cargo test --locked --features fixtures --lib fixture_ -- --show-output
+    && cargo test --release --locked --features fixtures --test census --test entry --test copies -- --show-output \
+    && cargo test --release --locked --features fixtures --lib fixture_ -- --show-output
+
+# The fixtures and copies, for the arm64 cost report (job cost-arm64): the hosted arm64 runner
+# runs fixture_reference_cost on them natively.
+FROM scratch AS cost-inputs
+COPY --from=fixtures /fixtures /fixtures
+COPY --from=copies /copies /copies

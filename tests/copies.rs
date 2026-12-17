@@ -6,7 +6,7 @@
 //! source fixtures from `VIDGATE_FIXTURES`.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Cursor};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -375,5 +375,54 @@ fn colour_refusals() {
             Some(Error::Unsupported(Feature::Colour)),
             "{source}"
         );
+    }
+}
+
+/// The frames that av1-rs decodes from every copy equal dav1d's, byte for byte: the `copies`
+/// output of `ffmpeg -c:v libdav1d` with film grain off, in `VIDGATE_DAV1D`, is planar 4:2:0 with
+/// 8-bit samples as bytes and 10-bit samples as little-endian 16 bits.
+#[test]
+fn copies_match_dav1d() {
+    let copies = PathBuf::from(std::env::var_os("VIDGATE_COPIES").expect("VIDGATE_COPIES"));
+    let dav1d = PathBuf::from(std::env::var_os("VIDGATE_DAV1D").expect("VIDGATE_DAV1D"));
+    let cancel = AtomicBool::new(false);
+    let iso = isobmff::Limits::default();
+    for (name, frames) in COPIES {
+        let file = std::fs::read(copies.join(name)).expect(name);
+        let path = dav1d.join(format!("{name}.yuv"));
+        let want = std::fs::read(path).expect(name);
+        let movie = isobmff::parse_movie(&file, &iso, &cancel).expect(name);
+        let mut tracks = movie.tracks.iter();
+        let video = tracks.find(|t| t.handler.0 == *b"vide").expect(name);
+        let opts = av1::Options {
+            film_grain: false,
+            keep_metadata: false,
+            ..av1::Options::default()
+        };
+        let mut dec = av1::Decoder::new(opts, av1::Limits::default());
+        let mut at = 0usize;
+        let mut count = 0u64;
+        for s in video.samples(Cursor::new(&file), &iso, &cancel) {
+            let s = s.expect(name);
+            let len = usize::try_from(s.range.length).expect(name);
+            let start = usize::try_from(s.range.offset).expect(name);
+            let end = start.checked_add(len).expect(name);
+            let unit = file.get(start..end).expect(name);
+            let out = dec.decode_temporal_unit(unit, av1::Format::Section5, &cancel);
+            for f in out.expect(name) {
+                for p in &f.planes {
+                    let bytes: Vec<u8> = match &p.data {
+                        av1::PlaneData::U8(d) => d.clone(),
+                        av1::PlaneData::U16(d) => d.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    };
+                    let next = at.checked_add(bytes.len()).expect(name);
+                    assert!(want.get(at..next) == Some(&bytes[..]), "{name}: frame {count}");
+                    at = next;
+                }
+                count += 1;
+            }
+        }
+        assert_eq!(count, frames, "{name}");
+        assert_eq!(at, want.len(), "{name}");
     }
 }

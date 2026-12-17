@@ -1,8 +1,8 @@
 # Testing
 
-CI (`.github/workflows/ci.yml`) has four jobs. `test`, `oracle` and `fixtures` run on
+CI (`.github/workflows/ci.yml`) has five jobs. `test`, `oracle` and `fixtures` run on
 GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`; `arm64` runs on
-`ubuntu-24.04-arm` without Docker.
+`ubuntu-24.04-arm` without Docker; so does `cost-arm64`.
 
 - `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
   separately from the pipeline), then runs `cargo fmt --check`, `cargo clippy --all-targets
@@ -15,7 +15,11 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
   tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
   and Copies, below), the source side of the reference path and a rehearsal of its scores
   (Reference source side, below), and the colour conversion against ffmpeg `zscale` (Colour
-  conversion, below).
+  conversion, below). It runs the fixture tests in release, since the reference path scores every
+  copy with SSIMULACRA2, and it uploads the fixtures and copies for `cost-arm64`.
+- `cost-arm64` (after `fixtures`) downloads those files and runs `fixture_reference_cost` in
+  release natively on arm64, so the per-frame cost of the reference path is logged for aarch64
+  as well as for the x86-64 run of `fixtures` (`docs/reference.md`, Cost).
 
 The dependencies, isobmff-rs, av1-rs, hevc-rs and yuvscale-rs (which brings rayon), are fetched by `cargo fetch --locked` in their
 own image layer; every cargo step of the crate after it runs offline. The crate root denies
@@ -115,7 +119,8 @@ copy is kept. The stage only makes files: vidgate has no Cargo dependency on vid
 The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and runs
 `tests/copies.rs` over the thirteen copies (`m4`, `m4a`, `hdr`, `m4_full`, `m4a_full`, `tapt`,
 `hdr_boxes`, `unspec`, `bt601_625`, `bt601_525`, `pq`, `pq_sei`, `pq_boxes`, each
-`<stem>.av1.mp4`; the `tapt` copy is scaled to a short side of 180):
+`<stem>.av1.mp4`; the `tapt` copy is scaled to a short side of 180). The tests of the stage run in
+release (`cargo test --release`) with `--show-output`, so the per-copy scores print:
 
 - the census of every copy passes, and the video track (the first track) has the kept frame
   count (60, 60, 30, 120, 60, then 3 for each of the other eight) with a non-zero byte total;
@@ -157,6 +162,13 @@ The `fixture-tests` stage puts the copies in `/copies` (`VIDGATE_COPIES`) and ru
   writes AAC-LC), the others none. No metadata item path is kept, since the copy's metadata
   equals the source's, and the copy's item count is 0: the fixtures set no tag (the MOV ones drop
   all metadata, the MP4 ones are written bit-exact).
+- `copies_match_dav1d`: the `dav1d` stage decodes every copy with ffmpeg 5.1.3 `-c:v libdav1d`
+  (film grain off, no edit list, every frame kept) to raw planar 4:2:0 in the stream's own pixel
+  format (`yuv420p`, or `yuv420p10le` for the five 10-bit copies), one `<copy>.yuv` each in
+  `/dav1d` (`VIDGATE_DAV1D`). The test walks the video samples of each copy, decodes each with
+  av1-rs (film grain and metadata off) and compares the Y, U and V samples of every frame (10-bit
+  samples as little-endian bytes) with the next bytes of that file: every byte and the total
+  length must match.
 - `quicktime_aac_copies`: `tracks::check` of the copies of `aac_v1.mov` and `aac_late.mov`
   (`aac_v1.av1.mp4` and `aac_late.av1.mp4`, cap 360), whose AAC `mp4a` entry is of QuickTime
   sound description version 1 or 2: every check runs and passes with no unequal box (the copy's
