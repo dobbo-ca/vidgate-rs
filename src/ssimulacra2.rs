@@ -11,8 +11,9 @@ use std::thread::{Scope, ScopedJoinHandle};
 
 use crate::{Error, Limits};
 
-#[cfg(target_arch = "x86_64")]
-use x86::run;
+mod simd;
+
+use simd::{Simd, run};
 
 /// One image of a pair: interleaved RGB, row-major with no padding, `3 * width * height`
 /// samples, sRGB-encoded (as the libjxl tool reads a PPM or PNG without colour chunks).
@@ -135,22 +136,18 @@ impl Ssimulacra2 {
         distorted: Image<'_>,
         cancel: &AtomicBool,
     ) -> Result<f64, Error> {
-        #[cfg(target_arch = "x86_64")]
-        let fma = x86::available();
-        #[cfg(not(target_arch = "x86_64"))]
-        let fma = false;
-        self.score_with(fma, reference, distorted, cancel)
+        self.score_with(Simd::get(), reference, distorted, cancel)
     }
 
-    /// [`Ssimulacra2::score`], with the FMA kernel when `fma` is set and the CPU has FMA.
+    /// [`Ssimulacra2::score`], with the SIMD kernels when `simd` is set.
     fn score_with(
         &mut self,
-        fma: bool,
+        simd: Option<Simd>,
         reference: Image<'_>,
         distorted: Image<'_>,
         cancel: &AtomicBool,
     ) -> Result<f64, Error> {
-        self.score_body(fma, reference, distorted, cancel)
+        self.score_body(simd, reference, distorted, cancel)
     }
 
     /// The body of [`Ssimulacra2::score`]. Per scale: the downsample (whole planes, one task
@@ -159,7 +156,7 @@ impl Ssimulacra2 {
     #[inline(always)]
     fn score_body(
         &mut self,
-        fma: bool,
+        simd: Option<Simd>,
         reference: Image<'_>,
         distorted: Image<'_>,
         cancel: &AtomicBool,
@@ -195,7 +192,7 @@ impl Ssimulacra2 {
                 let mut six = planes(lin, p0, w * h);
                 let size = 6usize.div_ceil(split(w * h));
                 let jobs = six.chunks_mut(size).map(|g| DownJob(g, w, h));
-                parallel(fma, jobs, |()| {})?;
+                parallel(simd, jobs, |()| {})?;
                 w = w.div_ceil(2);
                 h = h.div_ceil(2);
             }
@@ -211,7 +208,7 @@ impl Ssimulacra2 {
                 let x = xyb_rest.each_mut().map(|s| split_front(s, n));
                 BandJob(img, lut, l, x, bias)
             });
-            parallel(fma, bands, |()| {})?;
+            parallel(simd, bands, |()| {})?;
             let [xa, xb] = xyb.each_ref();
             let mut pairs = xa.chunks_exact(p0).zip(xb.chunks_exact(p0));
             let chans: [(&[f32], &[f32]); 3] = std::array::from_fn(|_| {
@@ -225,7 +222,7 @@ impl Ssimulacra2 {
                 .enumerate()
                 .map(|(j, pb)| PlaneJob(b, xs, w, j, k, pb, cancel));
             let mut got = [None; 3];
-            parallel(fma, tasks, |r: [Option<PlaneNorms>; 3]| {
+            parallel(simd, tasks, |r: [Option<PlaneNorms>; 3]| {
                 for (g, r) in got.iter_mut().zip(r) {
                     if r.is_some() {
                         *g = r;
@@ -243,59 +240,12 @@ impl Ssimulacra2 {
     }
 }
 
-/// The x86_64 kernel: the same code compiled with FMA, so each `mul_add` is one instruction, not
-/// a call to `fmaf`. Both round once, correctly, so every score has the same bits.
-/// `VIDGATE_SIMD=scalar` forces the plain code.
-#[cfg(target_arch = "x86_64")]
-mod x86 {
-    use std::sync::OnceLock;
-
-    use super::Job;
-
-    /// FMA is usable and the plain code is not forced. `is_x86_feature_detected!("fma")` is true
-    /// only when the OS saves the AVX state.
-    pub(super) fn available() -> bool {
-        static FMA: OnceLock<bool> = OnceLock::new();
-        *FMA.get_or_init(|| {
-            !std::env::var("VIDGATE_SIMD").is_ok_and(|v| v == "scalar")
-                && is_x86_feature_detected!("fma")
-        })
-    }
-
-    /// Runs `job` inside [`with_fma`] when `fma` is set and FMA is [`available`], else as it is.
-    /// Every task goes through here on its own thread: a thread does not inherit the target
-    /// features of the function that starts it.
-    #[allow(unsafe_code)]
-    #[inline(always)]
-    pub(super) fn run<J: Job>(fma: bool, job: J) -> J::Out {
-        if fma && available() {
-            // SAFETY: `available` detected `fma`, the only feature `with_fma` enables.
-            unsafe { with_fma(job) }
-        } else {
-            job.go()
-        }
-    }
-
-    /// `job`, compiled with FMA: [`Job::go`] and the helpers it calls are `#[inline(always)]`.
-    #[target_feature(enable = "fma")]
-    fn with_fma<J: Job>(job: J) -> J::Out {
-        job.go()
-    }
-}
-
-/// Runs `job`: on other architectures FMA is baseline (aarch64) or not used.
-#[cfg(not(target_arch = "x86_64"))]
-#[inline(always)]
-fn run<J: Job>(_fma: bool, job: J) -> J::Out {
-    job.go()
-}
-
 /// A task of a score, run through [`run`]. Each `go` is `#[inline(always)]`, so it compiles into
-/// the FMA trampoline with all it calls; a closure would not, since its body is a function of
-/// its own.
+/// the AVX2 and FMA trampoline with all it calls; a closure would not, since its body is a
+/// function of its own.
 trait Job {
     type Out;
-    fn go(self) -> Self::Out;
+    fn go(self, simd: Option<Simd>) -> Self::Out;
 }
 
 /// The downsample of some planes, `w` x `h`: [`down_work`].
@@ -304,9 +254,9 @@ struct DownJob<'a, 'b>(&'a mut [&'b mut [f32]], usize, usize);
 impl Job for DownJob<'_, '_> {
     type Out = Result<(), Error>;
     #[inline(always)]
-    fn go(self) -> Self::Out {
+    fn go(self, simd: Option<Simd>) -> Self::Out {
         let DownJob(planes, w, h) = self;
-        down_work(planes, w, h)
+        down_work(planes, w, h, simd)
     }
 }
 
@@ -322,9 +272,9 @@ struct BandJob<'a>(
 impl Job for BandJob<'_> {
     type Out = Result<(), Error>;
     #[inline(always)]
-    fn go(self) -> Self::Out {
+    fn go(self, simd: Option<Simd>) -> Self::Out {
         let BandJob(img, lut, lin, xyb, bias) = self;
-        band(img, lut, lin, xyb, bias)
+        band(img, lut, lin, xyb, bias, simd)
     }
 }
 
@@ -342,9 +292,9 @@ struct PlaneJob<'a>(
 impl Job for PlaneJob<'_> {
     type Out = Result<[Option<PlaneNorms>; 3], Error>;
     #[inline(always)]
-    fn go(self) -> Self::Out {
+    fn go(self, simd: Option<Simd>) -> Self::Out {
         let PlaneJob(b, xs, w, j, k, bufs, cancel) = self;
-        plane_work(b, xs, w, j, k, bufs, cancel)
+        plane_work(b, xs, w, (j, k), bufs, cancel, simd)
     }
 }
 
@@ -353,7 +303,7 @@ impl Job for PlaneJob<'_> {
 /// result goes to `merge`. Errors: the first a job returns, or [`Error::LimitExceeded`] when
 /// the OS refuses a thread. A single job opens no scope, so it allocates nothing.
 fn parallel<J, R>(
-    fma: bool,
+    simd: Option<Simd>,
     jobs: impl Iterator<Item = J>,
     mut merge: impl FnMut(R),
 ) -> Result<(), Error>
@@ -366,17 +316,17 @@ where
         return Ok(());
     };
     if jobs.peek().is_none() {
-        merge(run(fma, first)?);
+        merge(run(simd, first)?);
         return Ok(());
     }
     std::thread::scope(|scope| -> Result<(), Error> {
         let mut handles: [Option<ScopedJoinHandle<'_, Result<R, Error>>>; MAX_THREADS - 1] =
             std::array::from_fn(|_| None);
         for (h, job) in handles.iter_mut().zip(jobs.by_ref()) {
-            *h = Some(spawn(scope, fma, job)?);
+            *h = Some(spawn(scope, simd, job)?);
         }
         for job in std::iter::once(first).chain(jobs) {
-            merge(run(fma, job)?);
+            merge(run(simd, job)?);
         }
         for h in handles.into_iter().flatten() {
             merge(join(h)?);
@@ -388,7 +338,7 @@ where
 /// Starts `job` through [`run`] on a new thread of `scope` with a [`STACK`] stack.
 fn spawn<'s, J>(
     scope: &'s Scope<'s, '_>,
-    fma: bool,
+    simd: Option<Simd>,
     job: J,
 ) -> Result<ScopedJoinHandle<'s, J::Out>, Error>
 where
@@ -397,7 +347,7 @@ where
 {
     std::thread::Builder::new()
         .stack_size(STACK)
-        .spawn_scoped(scope, move || run(fma, job))
+        .spawn_scoped(scope, move || run(simd, job))
         .map_err(|_| Error::LimitExceeded)
 }
 
@@ -477,26 +427,27 @@ fn check(cancel: &AtomicBool) -> Result<(), Error> {
 const INV_255: f32 = 1.0 / 255.0;
 const INV_65535: f32 = 1.0 / 65535.0;
 
+const P: [f32; 5] = [
+    2.200248328e-04,
+    1.043637593e-02,
+    1.624820318e-01,
+    7.961564959e-01,
+    8.210152774e-01,
+];
+const Q: [f32; 5] = [
+    2.631846970e-01,
+    1.076976492e+00,
+    4.987528350e-01,
+    -5.512498495e-02,
+    6.521209011e-03,
+];
+const THRESH: f32 = 0.04045;
+const LOW_DIV_INV: f32 = 1.0 / 12.92;
+
 /// `TF_SRGB::DisplayFromEncoded` (lib/jxl/cms/transfer_functions-inl.h) for `x >= 0`: the
 /// rational polynomial of `EvalRationalPolynomial`, Horner with fused steps, true division.
 #[inline(always)]
 fn srgb_to_linear(x: f32) -> f32 {
-    const P: [f32; 5] = [
-        2.200248328e-04,
-        1.043637593e-02,
-        1.624820318e-01,
-        7.961564959e-01,
-        8.210152774e-01,
-    ];
-    const Q: [f32; 5] = [
-        2.631846970e-01,
-        1.076976492e+00,
-        4.987528350e-01,
-        -5.512498495e-02,
-        6.521209011e-03,
-    ];
-    const THRESH: f32 = 0.04045;
-    const LOW_DIV_INV: f32 = 1.0 / 12.92;
     let linear = x * LOW_DIV_INV;
     let [p0, p1, p2, p3, p4] = P;
     let [q0, q1, q2, q3, q4] = Q;
@@ -515,7 +466,7 @@ fn srgb_to_linear(x: f32) -> f32 {
 }
 
 #[inline(always)]
-fn to_linear(img: Image<'_>, lut: &[f32; 256], lin: &mut [&mut [f32]; 3]) {
+fn to_linear(img: Image<'_>, lut: &[f32; 256], lin: &mut [&mut [f32]; 3], simd: Option<Simd>) {
     let [r, g, b] = lin;
     match img {
         Image::Rgb8(d) => {
@@ -526,13 +477,9 @@ fn to_linear(img: Image<'_>, lut: &[f32; 256], lin: &mut [&mut [f32]; 3]) {
                 *b = lut[usize::from(pb)];
             }
         }
-        Image::Rgb16(d) => linear16(d.as_chunks::<3>().0, r, g, b),
+        Image::Rgb16(d) => linear16(d.as_chunks::<3>().0, r, g, b, simd),
     }
 }
-
-/// Pixels per block of the lane loops. Each lane is the plain per-pixel code on its own pixel,
-/// so the values do not depend on the block size.
-const LANES: usize = 8;
 
 /// 16-bit pixels `px` to linear RGB, one pixel at a time.
 #[inline(always)]
@@ -545,22 +492,20 @@ fn linear16_px(px: &[[u16; 3]], r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
     }
 }
 
-/// [`linear16_px`] in blocks of [`LANES`] pixels, then the rest.
+/// [`linear16_px`] of the pixels, the whole blocks first by the SIMD kernel when `simd` is set.
 #[inline(always)]
-fn linear16(px: &[[u16; 3]], r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+fn linear16(px: &[[u16; 3]], r: &mut [f32], g: &mut [f32], b: &mut [f32], simd: Option<Simd>) {
     let n = px.len().min(r.len()).min(g.len()).min(b.len());
     let px = px.get(..n).unwrap_or_default();
     let r = r.get_mut(..n).unwrap_or_default();
     let g = g.get_mut(..n).unwrap_or_default();
     let b = b.get_mut(..n).unwrap_or_default();
-    let (pc, pr) = px.as_chunks::<LANES>();
-    let (rc, rr) = r.as_chunks_mut::<LANES>();
-    let (gc, gr) = g.as_chunks_mut::<LANES>();
-    let (bc, br) = b.as_chunks_mut::<LANES>();
-    for (((p, r), g), b) in pc.iter().zip(rc).zip(gc).zip(bc) {
-        linear16_px(p, r, g, b);
-    }
-    linear16_px(pr, rr, gr, br);
+    let done = simd.map_or(0, |s| simd::linear16(s, px, r, g, b));
+    let px = px.get(done..).unwrap_or_default();
+    let r = r.get_mut(done..).unwrap_or_default();
+    let g = g.get_mut(done..).unwrap_or_default();
+    let b = b.get_mut(done..).unwrap_or_default();
+    linear16_px(px, r, g, b);
 }
 
 // ---- Linear sRGB to XYB (lib/jxl/enc_xyb.cc, lib/jxl/cms/opsin_params.h) ----
@@ -576,12 +521,13 @@ const M21: f32 = 0.20476744424496821;
 const M22: f32 = 1.0 - M20 - M21;
 const BIAS: f32 = 0.0037930732552754493;
 
+const K1_3: f32 = 1.0 / 3.0;
+const K4_3: f32 = 4.0 / 3.0;
+
 /// `CubeRootAndAdd` (lib/jxl/base/fast_math-inl.h): a bit-trick estimate, three Newton steps
 /// and a final one, for `x >= 0`.
 #[inline(always)]
 fn cube_root_and_add(x: f32, add: f32) -> f32 {
-    const K1_3: f32 = 1.0 / 3.0;
-    const K4_3: f32 = 4.0 / 3.0;
     let xa_3 = K1_3 * x;
     let m1 = x.to_bits() as i32;
     let m2 = if m1 == 0 {
@@ -635,9 +581,9 @@ fn xyb_px(
     }
 }
 
-/// [`xyb_px`] in blocks of [`LANES`] pixels, then the rest.
+/// [`xyb_px`] of the pixels, the whole blocks first by the SIMD kernel when `simd` is set.
 #[inline(always)]
-fn to_xyb(lin: &[&mut [f32]; 3], xyb: [&mut [f32]; 3], neg_cbrt_bias: f32) {
+fn to_xyb(lin: &[&mut [f32]; 3], xyb: [&mut [f32]; 3], neg_cbrt_bias: f32, simd: Option<Simd>) {
     let [r, g, b] = lin;
     let [xo, yo, bo] = xyb;
     let n = [r.len(), g.len(), b.len(), xo.len(), yo.len(), bo.len()]
@@ -648,21 +594,16 @@ fn to_xyb(lin: &[&mut [f32]; 3], xyb: [&mut [f32]; 3], neg_cbrt_bias: f32) {
     let xo = xo.get_mut(..n).unwrap_or_default();
     let yo = yo.get_mut(..n).unwrap_or_default();
     let bo = bo.get_mut(..n).unwrap_or_default();
-    let ((rc, rr), (gc, gr), (bc, br)) = (
-        r.as_chunks::<LANES>(),
-        g.as_chunks::<LANES>(),
-        b.as_chunks::<LANES>(),
-    );
-    let ((xc, xr), (yc, yr), (zc, zr)) = (
-        xo.as_chunks_mut::<LANES>(),
-        yo.as_chunks_mut::<LANES>(),
-        bo.as_chunks_mut::<LANES>(),
-    );
-    let blocks = rc.iter().zip(gc).zip(bc).zip(xc).zip(yc).zip(zc);
-    for (((((r, g), b), x), y), z) in blocks {
-        xyb_px(r, g, b, x, y, z, neg_cbrt_bias);
-    }
-    xyb_px(rr, gr, br, xr, yr, zr, neg_cbrt_bias);
+    let mut outs = [xo, yo, bo];
+    let done = simd.map_or(0, |s| simd::xyb(s, [r, g, b], &mut outs, neg_cbrt_bias));
+    let [xo, yo, bo] = outs;
+    let r = r.get(done..).unwrap_or_default();
+    let g = g.get(done..).unwrap_or_default();
+    let b = b.get(done..).unwrap_or_default();
+    let xo = xo.get_mut(done..).unwrap_or_default();
+    let yo = yo.get_mut(done..).unwrap_or_default();
+    let bo = bo.get_mut(done..).unwrap_or_default();
+    xyb_px(r, g, b, xo, yo, bo, neg_cbrt_bias);
 }
 
 /// One band of pixels of both images: linear RGB from the samples when `img` is set (the first
@@ -674,6 +615,7 @@ fn band(
     lin: [&mut [f32]; 6],
     xyb: [&mut [f32]; 6],
     bias: f32,
+    simd: Option<Simd>,
 ) -> Result<(), Error> {
     let [r0, g0, b0, r1, g1, b1] = lin;
     let [x0, y0, z0, x1, y1, z1] = xyb;
@@ -682,9 +624,9 @@ fn band(
     let xybs = [[x0, y0, z0], [x1, y1, z1]];
     for ((img, mut lin), xyb) in imgs.into_iter().zip(lins).zip(xybs) {
         if let Some(img) = img {
-            to_linear(img, lut, &mut lin);
+            to_linear(img, lut, &mut lin, simd);
         }
-        to_xyb(&lin, xyb, bias);
+        to_xyb(&lin, xyb, bias, simd);
     }
     Ok(())
 }
@@ -697,7 +639,7 @@ fn band(
 /// computed in place by index; from row 1 on the output row lies wholly before its input rows
 /// (`(oy+1)*ow <= 2*oy*w`), so the plane is split there and the rows are read as slices.
 #[inline(always)]
-fn downsample(plane: &mut [f32], w: usize, h: usize) {
+fn downsample(plane: &mut [f32], w: usize, h: usize, simd: Option<Simd>) {
     let (ow, oh) = (w.div_ceil(2), h.div_ceil(2));
     for oy in 0..oh.min(1) {
         for ox in 0..ow {
@@ -729,6 +671,10 @@ fn downsample(plane: &mut [f32], w: usize, h: usize) {
         let top = rest.get(..w).unwrap_or_default();
         // Past the last row, the last row again.
         let bottom = rest.get(w..2 * w).unwrap_or(top);
+        let cols = simd.map_or(0, |s| simd::down_row(s, top, bottom, dst));
+        let (top, bottom) = (top.get(2 * cols..), bottom.get(2 * cols..));
+        let (top, bottom) = (top.unwrap_or_default(), bottom.unwrap_or_default());
+        let dst = dst.get_mut(cols..).unwrap_or_default();
         for (o, (c0, c1)) in dst.iter_mut().zip(top.chunks(2).zip(bottom.chunks(2))) {
             let ((a00, a01), (a10, a11)) = (ends(c0), ends(c1));
             *o = ((((0.0 + a00) + a01) + a10) + a11) * 0.25;
@@ -738,9 +684,14 @@ fn downsample(plane: &mut [f32], w: usize, h: usize) {
 
 /// Downsamples each of `planes`, `w` x `h`, in place for the next scale.
 #[inline(always)]
-fn down_work(planes: &mut [&mut [f32]], w: usize, h: usize) -> Result<(), Error> {
+fn down_work(
+    planes: &mut [&mut [f32]],
+    w: usize,
+    h: usize,
+    simd: Option<Simd>,
+) -> Result<(), Error> {
     for plane in planes {
-        downsample(plane, w, h);
+        downsample(plane, w, h, simd);
     }
     Ok(())
 }
@@ -909,7 +860,7 @@ fn put(out: &mut [f32], n: isize, v: f32) {
 /// four while n < W - 7, then scalar to the end. The input pair of output n is
 /// `in[n-6] + in[n+4]`. `out` and `inp` must have the same length.
 #[inline(always)]
-fn blur_row(b: &Blur, inp: &[f32], out: &mut [f32]) {
+fn blur_row(b: &Blur, inp: &[f32], out: &mut [f32], simd: Option<Simd>) {
     let at = |i: isize| -> f32 {
         usize::try_from(i)
             .ok()
@@ -930,20 +881,24 @@ fn blur_row(b: &Blur, inp: &[f32], out: &mut [f32]) {
     let lo = inp.get(2..).unwrap_or_default().as_chunks::<4>().0;
     let hi = inp.get(12..).unwrap_or_default().as_chunks::<4>().0;
     let dst = out.get_mut(8..).unwrap_or_default().as_chunks_mut::<4>().0;
-    for ((lo, hi), dst) in lo.iter().zip(hi).zip(dst) {
-        let mut sum = [0.0f32; 4];
-        for ((s, &l), &h) in sum.iter_mut().zip(lo).zip(hi) {
-            *s = l + h;
+    if let Some(s) = simd {
+        n += simd::blur_blocks(s, b, lo, hi, dst, &mut st) as isize;
+    } else {
+        for ((lo, hi), dst) in lo.iter().zip(hi).zip(dst) {
+            let mut sum = [0.0f32; 4];
+            for ((s, &l), &h) in sum.iter_mut().zip(lo).zip(hi) {
+                *s = l + h;
+            }
+            let [s1, s3, s5] = &mut st;
+            let [f1, f3, f5] = &b.f;
+            let o1 = step4(f1, sum, s1);
+            let o3 = step4(f3, sum, s3);
+            let o5 = step4(f5, sum, s5);
+            for (((d, a), c), e) in dst.iter_mut().zip(&o1).zip(&o3).zip(&o5) {
+                *d = a + (c + e);
+            }
+            n += 4;
         }
-        let [s1, s3, s5] = &mut st;
-        let [f1, f3, f5] = &b.f;
-        let o1 = step4(f1, sum, s1);
-        let o3 = step4(f3, sum, s3);
-        let o5 = step4(f5, sum, s5);
-        for (((d, a), c), e) in dst.iter_mut().zip(&o1).zip(&o3).zip(&o5) {
-            *d = a + (c + e);
-        }
-        n += 4;
     }
     while n < w {
         let v = scalar(b, at(n - 6) + at(n + 4), &mut st);
@@ -1075,7 +1030,8 @@ fn vcols(b: &Blur, st: [&mut [f32]; 6], out: &mut [f32], sums: impl Iterator<Ite
 
 /// One row `n` of `blur_cols` for one map, over `w` columns: `top` and `bottom` are the
 /// horizontal pass rows `n - 6` and `n + 4`, when the image has them; `out` gets row `n`. `st`
-/// holds the state of the first `w` columns as six runs of `w` values (the first `6 * w`).
+/// holds the state of the first `w` columns as six runs of `w` values (the first `6 * w`). The
+/// whole blocks of columns go to the SIMD kernel when `simd` is set, the rest to [`vcols`].
 #[inline(always)]
 fn col_step(
     b: &Blur,
@@ -1084,16 +1040,24 @@ fn col_step(
     st: &mut [f32],
     out: &mut [f32],
     w: usize,
+    simd: Option<Simd>,
 ) {
     let st = st.get_mut(..w.saturating_mul(6)).unwrap_or_default();
+    let out = out.get_mut(..w).unwrap_or_default();
     let mut runs = st.chunks_exact_mut(w.max(1));
-    let st: [&mut [f32]; 6] = std::array::from_fn(|_| runs.next().unwrap_or_default());
+    let mut st: [&mut [f32]; 6] = std::array::from_fn(|_| runs.next().unwrap_or_default());
+    let done = simd.map_or(0, |s| simd::vcols(s, b, &mut st, out, top, bottom));
+    let st = st.map(|run| run.get_mut(done..).unwrap_or_default());
+    let out = out.get_mut(done..).unwrap_or_default();
+    let top = top.map(|t| t.get(done..).unwrap_or_default());
+    let bottom = bottom.map(|u| u.get(done..).unwrap_or_default());
+    let left = w.saturating_sub(done);
     match (top, bottom) {
         (Some(t), Some(u)) => vcols(b, st, out, t.iter().zip(u).map(|(&t, &u)| t + u)),
         // `u` itself, not `0.0 + u`, which turns -0.0 into 0.0.
         (None, Some(u)) => vcols(b, st, out, u.iter().copied()),
         (Some(t), None) => vcols(b, st, out, t.iter().map(|&t| t + 0.0)),
-        (None, None) => vcols(b, st, out, std::iter::repeat_n(0.0, w)),
+        (None, None) => vcols(b, st, out, std::iter::repeat_n(0.0, left)),
     }
 }
 
@@ -1166,6 +1130,7 @@ fn plane_task(
     w: usize,
     bufs: &mut PlaneBufs,
     cancel: &AtomicBool,
+    simd: Option<Simd>,
 ) -> Result<PlaneNorms, Error> {
     for s in bufs.state.iter_mut() {
         s.fill(0.0);
@@ -1188,7 +1153,7 @@ fn plane_task(
                     _ => r2,
                 };
                 if let Some(dst) = ring.get_mut(slot * w..(slot + 1) * w) {
-                    blur_row(b, src, dst);
+                    blur_row(b, src, dst, simd);
                 }
             }
         }
@@ -1199,10 +1164,10 @@ fn plane_task(
         for ((ring, st), out) in maps {
             let t = top.and_then(|y| row(ring, w, y));
             let u = bottom.and_then(|y| row(ring, w, y));
-            col_step(b, t, u, st, out, w);
+            col_step(b, t, u, st, out, w, simd);
         }
         if let Some((r1, r2)) = step.checked_sub(4).and_then(|y| rows(x1, x2, w, y)) {
-            norms_row(r1, r2, &bufs.out, &mut acc);
+            norms_row(r1, r2, &bufs.out, &mut acc, simd);
         }
     }
     Ok(finish(acc, x1.len()))
@@ -1214,16 +1179,16 @@ fn plane_work(
     b: &Blur,
     planes: &[(&[f32], &[f32]); 3],
     w: usize,
-    j: usize,
-    k: usize,
+    (j, k): (usize, usize),
     bufs: &mut PlaneBufs,
     cancel: &AtomicBool,
+    simd: Option<Simd>,
 ) -> Result<[Option<PlaneNorms>; 3], Error> {
     let mut out = [None; 3];
     for (c, (o, &(x1, x2))) in out.iter_mut().zip(planes).enumerate() {
         if c % k == j {
             check(cancel)?;
-            *o = Some(plane_task(b, x1, x2, w, bufs, cancel)?);
+            *o = Some(plane_task(b, x1, x2, w, bufs, cancel, simd)?);
         }
     }
     Ok(out)
@@ -1343,34 +1308,28 @@ fn terms(a: f32, b: f32, m1: f32, m2: f32, v11: f32, v22: f32, v12: f32) -> [f64
 }
 
 /// `SSIMMap` and `EdgeDiffMap` of one row: each pixel's [`terms`] added to the sums `acc`, with
-/// `maps` the blurred rows in the order of [`PlaneBufs`]. The terms of [`LANES`] pixels are
-/// computed side by side, then added to each sum one pixel after the other: no sum is
-/// reassociated, so each adds the pixels in row-major order as `plane_norms` does.
+/// `maps` the blurred rows in the order of [`PlaneBufs`]. The SIMD kernel does the whole blocks
+/// of pixels when `simd` is set: it computes their terms side by side, then adds them to each
+/// sum one pixel after the other. No sum is reassociated, so each adds the pixels in row-major
+/// order as `plane_norms` does.
 #[inline(always)]
-fn norms_row(x1: &[f32], x2: &[f32], maps: &[Vec<f32>; 5], acc: &mut [f64; 6]) {
+fn norms_row(
+    x1: &[f32],
+    x2: &[f32],
+    maps: &[Vec<f32>; 5],
+    acc: &mut [f64; 6],
+    simd: Option<Simd>,
+) {
     let n = maps
         .iter()
         .map(Vec::len)
         .fold(x1.len().min(x2.len()), usize::min);
     let [s11, s22, s12, mu1, mu2] = maps.each_ref().map(|v| head(v, n));
     let arr = [head(x1, n), head(x2, n), mu1, mu2, s11, s22, s12];
-    let [a, b, m1, m2, v11, v22, v12] = arr.map(|v| v.as_chunks::<LANES>().0);
-    let [ar, br, m1r, m2r, v11r, v22r, v12r] = arr.map(|v| v.as_chunks::<LANES>().1);
+    let done = simd.map_or(0, |s| simd::norms(s, arr, acc));
+    let [a, b, m1, m2, v11, v22, v12] = arr.map(|v| v.get(done..).unwrap_or_default());
     let sigmas = v11.iter().zip(v22).zip(v12);
-    let blocks = a.iter().zip(b).zip(m1.iter().zip(m2)).zip(sigmas);
-    for (((a, b), (m1, m2)), ((v11, v22), v12)) in blocks {
-        let mut ts = [[0.0f64; 6]; LANES];
-        let sigmas = v11.iter().zip(v22).zip(v12);
-        let lanes = a.iter().zip(b).zip(m1.iter().zip(m2)).zip(sigmas);
-        for (t, (((&a, &b), (&m1, &m2)), ((&v11, &v22), &v12))) in ts.iter_mut().zip(lanes) {
-            *t = terms(a, b, m1, m2, v11, v22, v12);
-        }
-        for t in &ts {
-            add_terms(acc, t);
-        }
-    }
-    let sigmas = v11r.iter().zip(v22r).zip(v12r);
-    let rest = ar.iter().zip(br).zip(m1r.iter().zip(m2r)).zip(sigmas);
+    let rest = a.iter().zip(b).zip(m1.iter().zip(m2)).zip(sigmas);
     for (((&a, &b), (&m1, &m2)), ((&v11, &v22), &v12)) in rest {
         add_terms(acc, &terms(a, b, m1, m2, v11, v22, v12));
     }
@@ -1593,7 +1552,6 @@ mod tests {
                 let p = w * h;
                 let x1: Vec<f32> = (0..p).map(|_| value()).collect();
                 let x2: Vec<f32> = (0..p).map(|_| value()).collect();
-                let got = plane_task(&b, &x1, &x2, w, &mut bufs, &no).unwrap();
                 let mut maps = [
                     mul(&x1, &x1),
                     mul(&x2, &x2),
@@ -1609,7 +1567,10 @@ mod tests {
                 let [s11, s22, s12, mu1, mu2] = &maps;
                 let want = plane_norms(&x1, &x2, mu1, mu2, s11, s22, s12);
                 let bits = |(s, e): PlaneNorms| (s.map(f64::to_bits), e.map(f64::to_bits));
-                assert_eq!(bits(got), bits(want), "{w}x{h}");
+                for simd in [None, Simd::get()] {
+                    let got = plane_task(&b, &x1, &x2, w, &mut bufs, &no, simd).unwrap();
+                    assert_eq!(bits(got), bits(want), "{w}x{h}, simd {}", simd.is_some());
+                }
             }
         }
     }
@@ -1673,7 +1634,7 @@ mod tests {
         let mut row = vec![0.0f32; 41];
         row[20] = 1.0;
         let mut out = vec![0.0f32; 41];
-        blur_row(&b, &row, &mut out);
+        blur_row(&b, &row, &mut out, Simd::get());
         for (t, &k) in kernel.iter().enumerate() {
             assert!(close(f64::from(out[20 + t]), k, 2e-6), "+{t}");
             assert!(close(f64::from(out[20 - t]), k, 2e-6), "-{t}");
@@ -1735,7 +1696,7 @@ mod tests {
     fn downsample_in_place_averages_2x2_and_repeats_the_edge() {
         // 3x3 plane -> 2x2: the odd column and row are repeated.
         let mut p = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
-        downsample(&mut p, 3, 3);
+        downsample(&mut p, 3, 3, Simd::get());
         assert_eq!(&p[..4], &[3.0, 4.5, 7.5, 9.0]);
     }
 
@@ -1755,118 +1716,228 @@ mod tests {
             .collect()
     }
 
+    /// The bits of `v`, every NaN as one: Rust does not pin the payload or sign of a NaN.
     fn bits(v: &[f32]) -> Vec<u32> {
-        v.iter().map(|x| x.to_bits()).collect()
+        let canon = |x: &f32| if x.is_nan() { 0x7fc0_0000 } else { x.to_bits() };
+        v.iter().map(canon).collect()
     }
 
-    /// The block loop of `blur_row` gives the indexed loop's values, bit for bit, at every
-    /// width around the head, the blocks and the tail.
+    /// [`bits`] of f64 values.
+    fn bits64(v: &[f64]) -> Vec<u64> {
+        let canon = |x: &f64| {
+            if x.is_nan() {
+                0x7ff8_0000_0000_0000
+            } else {
+                x.to_bits()
+            }
+        };
+        v.iter().map(canon).collect()
+    }
+
+    /// The bits of the norms of a plane, [`bits64`].
+    fn norm_bits((s, e): PlaneNorms) -> Vec<u64> {
+        bits64(&[s.as_slice(), e.as_slice()].concat())
+    }
+
+    /// `n` pseudo-random values from the edge cases of the kernels: zeros of both signs, a
+    /// subnormal, `MIN_POSITIVE`, huge values, infinities, NaN and a few ordinary values.
+    fn extremes(seed: u32, n: usize) -> Vec<f32> {
+        let table = [
+            0.0f32,
+            -0.0,
+            1e-40,
+            -1e-40,
+            f32::MIN_POSITIVE,
+            1e30,
+            -1e30,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            1.0,
+            -1.0,
+            0.5,
+            0.3,
+        ];
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                table[(s >> 24) as usize % table.len()]
+            })
+            .collect()
+    }
+
+    /// Row `y` of a `w`-wide plane, if the plane has one (`y` may be negative).
+    fn row_at(v: &[f32], w: usize, y: isize) -> Option<&[f32]> {
+        usize::try_from(y).ok().and_then(|y| row(v, w, y))
+    }
+
+    /// The scalar code and the kernel of this CPU, if it has one.
+    fn both() -> [Option<Simd>; 2] {
+        [None, Simd::get()]
+    }
+
+    /// The block loop of `blur_row`, scalar and SIMD, gives the indexed loop's values, bit for
+    /// bit, at every width around the head, the blocks and the tail, on ordinary values and on
+    /// the edge cases.
     #[test]
     fn blur_row_matches_old() {
         let b = recursive_gaussian(1.5);
-        for w in (1..=64).chain([97, 321]) {
-            let inp = specials(w as u32, w);
-            let (mut got, mut want) = (vec![7.0f32; w], vec![7.0f32; w]);
-            blur_row(&b, &inp, &mut got);
-            blur_row_old(&b, &inp, &mut want);
-            assert_eq!(bits(&got), bits(&want), "w {w}");
+        for simd in both() {
+            for w in (1..=64).chain([97, 321]) {
+                for inp in [specials(w as u32, w), extremes(w as u32, w)] {
+                    let (mut got, mut want) = (vec![7.0f32; w], vec![7.0f32; w]);
+                    blur_row(&b, &inp, &mut got, simd);
+                    blur_row_old(&b, &inp, &mut want);
+                    assert_eq!(bits(&got), bits(&want), "w {w}, simd {}", simd.is_some());
+                }
+            }
         }
     }
 
     /// `col_step` row by row gives `blur_cols`, bit for bit, through the four edge cases (rows
-    /// above and below the image), with a state buffer longer than `6 * w`.
+    /// above and below the image), with a state buffer longer than `6 * w` and an output longer
+    /// than `w`, whose extra values it must not touch.
     #[test]
     fn col_step_matches_blur_cols() {
+        const SENTINEL: f32 = 7.5;
         let b = recursive_gaussian(1.5);
-        for w in [1, 2, 5, 8, 13, 40] {
-            for h in [1, 3, 7, 12] {
-                let inp = specials((w * 31 + h) as u32, w * h);
-                let mut want = vec![0.0f32; w * h];
-                blur_cols(&b, &inp, &mut want, w, &mut vec![[0.0f32; 6]; w]);
-                let mut st = vec![0.0f32; 6 * w + 7];
-                let mut out = vec![0.0f32; w + 3];
-                for n in -4..h as isize {
-                    let at = |y: isize| usize::try_from(y).ok().and_then(|y| row(&inp, w, y));
-                    col_step(&b, at(n - 6), at(n + 4), &mut st, &mut out, w);
-                    if let Ok(n) = usize::try_from(n) {
-                        let wanted = row(&want, w, n).unwrap();
-                        assert_eq!(bits(&out[..w]), bits(wanted), "w {w} h {h} row {n}");
+        for simd in both() {
+            for w in (1..=40).chain([97, 321]) {
+                for h in [1, 3, 7, 12] {
+                    let seed = (w * 31 + h) as u32;
+                    for inp in [specials(seed, w * h), extremes(seed, w * h)] {
+                        let mut want = vec![0.0f32; w * h];
+                        blur_cols(&b, &inp, &mut want, w, &mut vec![[0.0f32; 6]; w]);
+                        let mut st = vec![0.0f32; 6 * w];
+                        st.extend([SENTINEL; 7]);
+                        let mut out = vec![SENTINEL; w + 3];
+                        for n in -4..h as isize {
+                            let top = row_at(&inp, w, n - 6);
+                            let bottom = row_at(&inp, w, n + 4);
+                            col_step(&b, top, bottom, &mut st, &mut out, w, simd);
+                            assert_eq!(bits(&out[w..]), bits(&[SENTINEL; 3]), "w {w} out tail");
+                            assert_eq!(bits(&st[6 * w..]), bits(&[SENTINEL; 7]), "w {w} st tail");
+                            if let Ok(n) = usize::try_from(n) {
+                                let wanted = row(&want, w, n).unwrap();
+                                let what = format!("w {w} h {h} row {n} simd {}", simd.is_some());
+                                assert_eq!(bits(&out[..w]), bits(wanted), "{what}");
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    /// `norms_row` over the rows then `finish` gives `plane_norms`, bit for bit; the maps are
-    /// longer than the row, as the buffers of a plane task are.
+    /// `norms_row` over the rows then `finish` gives `plane_norms`, bit for bit, scalar and
+    /// SIMD; the maps are longer than the row, as the buffers of a plane task are. The second
+    /// kind of input is the edge cases, with a zero denominator at every fifth pixel.
     #[test]
     fn norms_row_matches_plane_norms() {
-        for w in (1..=40).chain([97]) {
-            let h = 3;
-            let p = w * h;
-            let x1 = specials(w as u32, p);
-            let x2 = specials(w as u32 + 100, p);
-            let maps: [Vec<f32>; 5] = std::array::from_fn(|m| specials((m * 7 + w) as u32, p));
-            let mut acc = [0.0f64; 6];
-            for y in 0..h {
-                let r = |v: &[f32]| row(v, w, y).unwrap().to_vec();
-                let padded: [Vec<f32>; 5] = std::array::from_fn(|m| {
-                    let mut v = r(&maps[m]);
-                    v.resize(w + 5, 9.0);
-                    v
-                });
-                norms_row(&r(&x1), &r(&x2), &padded, &mut acc);
+        for simd in both() {
+            for w in (1..=40).chain([97, 321]) {
+                for kind in 0..2 {
+                    let h = 3;
+                    let p = w * h;
+                    let fill = |seed: u32| match kind {
+                        0 => specials(seed, p),
+                        _ => extremes(seed, p),
+                    };
+                    let x1 = fill(w as u32);
+                    let x2 = fill(w as u32 + 100);
+                    let mut maps: [Vec<f32>; 5] = std::array::from_fn(|m| fill((m * 7 + w) as u32));
+                    if kind == 1 {
+                        // mu1 = mu2 = s11 = 0 and s22 = -C2: the denominator is exactly 0.
+                        for i in (0..p).step_by(5) {
+                            let [s11, s22, _, mu1, mu2] = &mut maps;
+                            (s11[i], s22[i], mu1[i], mu2[i]) = (0.0, -C2, 0.0, 0.0);
+                        }
+                    }
+                    let mut acc = [0.0f64; 6];
+                    for y in 0..h {
+                        let r = |v: &[f32]| row(v, w, y).unwrap().to_vec();
+                        let padded: [Vec<f32>; 5] = std::array::from_fn(|m| {
+                            let mut v = r(&maps[m]);
+                            v.resize(w + 5, 9.0);
+                            v
+                        });
+                        norms_row(&r(&x1), &r(&x2), &padded, &mut acc, simd);
+                    }
+                    let [s11, s22, s12, mu1, mu2] = &maps;
+                    let want = plane_norms(&x1, &x2, mu1, mu2, s11, s22, s12);
+                    let what = format!("w {w} kind {kind} simd {}", simd.is_some());
+                    assert_eq!(norm_bits(finish(acc, p)), norm_bits(want), "{what}");
+                }
             }
-            let [s11, s22, s12, mu1, mu2] = &maps;
-            let want = plane_norms(&x1, &x2, mu1, mu2, s11, s22, s12);
-            let bits = |(s, e): PlaneNorms| (s.map(f64::to_bits), e.map(f64::to_bits));
-            assert_eq!(bits(finish(acc, p)), bits(want), "w {w}");
         }
     }
 
-    /// The block loop of `to_xyb` gives `xyb_pixel` of each pixel, bit for bit, at every length
-    /// around the block size, on zeros, negatives, subnormals and large values.
+    /// `to_xyb`, scalar and SIMD, gives `xyb_pixel` of each pixel, bit for bit, at every length
+    /// around the block size, on zeros, negatives, subnormals, NaN, infinities and large values.
     #[test]
     fn to_xyb_matches_xyb_pixel() {
         let bias = -(f64::from(BIAS).cbrt() as f32);
-        let table = [0.0f32, -0.0, -1.0, -3.5, 1e-40, -1e-40, 1.0, 1e3, 0.25, 0.5];
+        let table = [
+            0.0f32,
+            -0.0,
+            -1.0,
+            -3.5,
+            1e-40,
+            -1e-40,
+            1.0,
+            1e3,
+            0.25,
+            0.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+        ];
         let mut s = 3u32;
         let mut pick = move || {
             s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             table[(s >> 24) as usize % table.len()]
         };
-        for n in 0..=40 {
+        for n in (0..=40).chain([97, 321]) {
             let mut lin: [Vec<f32>; 3] = std::array::from_fn(|_| (0..n).map(|_| pick()).collect());
             let want: Vec<[f32; 3]> = (0..n)
                 .map(|i| xyb_pixel(lin[0][i], lin[1][i], lin[2][i], bias))
                 .collect();
-            let mut out: [Vec<f32>; 3] = std::array::from_fn(|_| vec![5.0; n]);
-            let [r, g, b] = &mut lin;
-            let [x, y, z] = &mut out;
-            to_xyb(
-                &[r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice()],
-                [x.as_mut_slice(), y.as_mut_slice(), z.as_mut_slice()],
-                bias,
-            );
-            for (i, w) in want.iter().enumerate() {
-                let got = [out[0][i], out[1][i], out[2][i]];
-                assert_eq!(bits(&got), bits(w), "n {n} pixel {i}");
+            for simd in both() {
+                let mut out: [Vec<f32>; 3] = std::array::from_fn(|_| vec![5.0; n]);
+                let [r, g, b] = &mut lin;
+                let [x, y, z] = &mut out;
+                to_xyb(
+                    &[r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice()],
+                    [x.as_mut_slice(), y.as_mut_slice(), z.as_mut_slice()],
+                    bias,
+                    simd,
+                );
+                for (i, w) in want.iter().enumerate() {
+                    let got = [out[0][i], out[1][i], out[2][i]];
+                    let what = format!("n {n} pixel {i} simd {}", simd.is_some());
+                    assert_eq!(bits(&got), bits(w), "{what}");
+                }
             }
         }
     }
 
-    /// `linear16` gives `srgb_to_linear` of every 16-bit value, bit for bit, in whole blocks
-    /// and with a partial block at the end.
+    /// `linear16`, scalar and SIMD, gives `srgb_to_linear` of every 16-bit value, bit for bit,
+    /// in whole blocks and with a partial block at the end.
     #[test]
     fn to_linear16_matches() {
         let px: Vec<[u16; 3]> = (0..=u16::MAX).map(|v| [v, v.wrapping_mul(7), !v]).collect();
-        for n in [px.len(), px.len() - 5] {
-            let px = &px[..n];
-            let (mut r, mut g, mut b) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
-            linear16(px, &mut r, &mut g, &mut b);
-            for (i, p) in px.iter().enumerate() {
-                let want = p.map(|v| srgb_to_linear(f32::from(v) * INV_65535));
-                assert_eq!(bits(&[r[i], g[i], b[i]]), bits(&want), "n {n} pixel {i}");
+        for simd in both() {
+            for n in (1..=40).chain([97, 321, px.len() - 5, px.len()]) {
+                let px = &px[..n];
+                let (mut r, mut g, mut b) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
+                linear16(px, &mut r, &mut g, &mut b, simd);
+                for (i, p) in px.iter().enumerate() {
+                    let want = p.map(|v| srgb_to_linear(f32::from(v) * INV_65535));
+                    let what = format!("n {n} pixel {i} simd {}", simd.is_some());
+                    assert_eq!(bits(&[r[i], g[i], b[i]]), bits(&want), "{what}");
+                }
             }
         }
     }
@@ -1889,17 +1960,24 @@ mod tests {
         }
     }
 
-    /// `downsample` gives the old one's values, bit for bit, at every size up to 19x19.
+    /// `downsample`, scalar and SIMD, gives the old one's values, bit for bit, at widths up to
+    /// 40 and at 97 and 321 with 1 to 5 rows, on ordinary values and on the edge cases (-0.0
+    /// and NaN among them).
     #[test]
     fn downsample_matches_old() {
-        for w in 1..=19usize {
-            for h in 1..=19usize {
-                let mut got = specials((w * 31 + h) as u32, w * h);
-                let mut want = got.clone();
-                downsample(&mut got, w, h);
-                downsample_old(&mut want, w, h);
-                let n = w.div_ceil(2) * h.div_ceil(2);
-                assert_eq!(bits(&got[..n]), bits(&want[..n]), "{w}x{h}");
+        for simd in both() {
+            for w in (1..=40usize).chain([97, 321]) {
+                for h in 1..=5usize {
+                    let seed = (w * 31 + h) as u32;
+                    for plane in [specials(seed, w * h), extremes(seed, w * h)] {
+                        let (mut got, mut want) = (plane.clone(), plane);
+                        downsample(&mut got, w, h, simd);
+                        downsample_old(&mut want, w, h);
+                        let n = w.div_ceil(2) * h.div_ceil(2);
+                        let what = format!("{w}x{h} simd {}", simd.is_some());
+                        assert_eq!(bits(&got[..n]), bits(&want[..n]), "{what}");
+                    }
+                }
             }
         }
     }
@@ -2031,7 +2109,7 @@ mod tests {
         }
     }
 
-    /// [`to_linear`] of both images, as a job so it compiles into the FMA trampoline.
+    /// [`to_linear`] of both images, as a job so it compiles into the AVX2 and FMA trampoline.
     #[cfg(feature = "fixtures")]
     struct LinJob<'a>([Image<'a>; 2], &'a [f32; 256], [&'a mut [f32]; 6]);
 
@@ -2039,10 +2117,10 @@ mod tests {
     impl Job for LinJob<'_> {
         type Out = ();
         #[inline(always)]
-        fn go(self) {
+        fn go(self, simd: Option<Simd>) {
             let LinJob([i0, i1], lut, [r0, g0, b0, r1, g1, b1]) = self;
-            to_linear(i0, lut, &mut [r0, g0, b0]);
-            to_linear(i1, lut, &mut [r1, g1, b1]);
+            to_linear(i0, lut, &mut [r0, g0, b0], simd);
+            to_linear(i1, lut, &mut [r1, g1, b1], simd);
         }
     }
 
@@ -2054,10 +2132,10 @@ mod tests {
     impl Job for XybJob<'_> {
         type Out = ();
         #[inline(always)]
-        fn go(self) {
+        fn go(self, simd: Option<Simd>) {
             let XybJob([r0, g0, b0, r1, g1, b1], [x0, y0, z0, x1, y1, z1], bias) = self;
-            to_xyb(&[r0, g0, b0], [x0, y0, z0], bias);
-            to_xyb(&[r1, g1, b1], [x1, y1, z1], bias);
+            to_xyb(&[r0, g0, b0], [x0, y0, z0], bias, simd);
+            to_xyb(&[r1, g1, b1], [x1, y1, z1], bias, simd);
         }
     }
 
@@ -2079,10 +2157,8 @@ mod tests {
             ..ROOMY
         };
         let mut s = Ssimulacra2::new(size.0, size.1, &limits).unwrap();
-        #[cfg(target_arch = "x86_64")]
-        let fma = x86::available();
-        #[cfg(not(target_arch = "x86_64"))]
-        let fma = false;
+        let simd = Simd::get();
+        let on = simd.is_some();
         let p0 = size.0 * size.1;
         // to_linear, to_xyb, downsample, the plane stage of scales 0 to 5, final_score.
         let mut total = [Duration::ZERO; 10];
@@ -2108,7 +2184,7 @@ mod tests {
                     let mut six = planes(lin, p0, w * h);
                     let job = DownJob(&mut six, w, h);
                     let t0 = Instant::now();
-                    run(fma, job).unwrap();
+                    run(simd, job).unwrap();
                     t[2] += t0.elapsed();
                     w = w.div_ceil(2);
                     h = h.div_ceil(2);
@@ -2118,12 +2194,12 @@ mod tests {
                     let imgs = [Image::Rgb16(&a), Image::Rgb16(&b)];
                     let job = LinJob(imgs, &*srgb8, planes(lin, p0, p));
                     let t0 = Instant::now();
-                    run(fma, job);
+                    run(simd, job);
                     t[0] += t0.elapsed();
                 }
                 let job = XybJob(planes(lin, p0, p), planes(xyb, p0, p), *neg_cbrt_bias);
                 let t0 = Instant::now();
-                run(fma, job);
+                run(simd, job);
                 t[1] += t0.elapsed();
                 let [xa, xb] = xyb.each_ref();
                 let mut pairs = xa.chunks_exact(p0).zip(xb.chunks_exact(p0));
@@ -2133,7 +2209,7 @@ mod tests {
                 });
                 let job = PlaneJob(&*blur, &chans, w, 0, 1, &mut bufs[0], &no);
                 let t0 = Instant::now();
-                let got = run(fma, job).unwrap();
+                let got = run(simd, job).unwrap();
                 t[3 + scale] += t0.elapsed();
                 let (ssims, _) = slot.ssim.as_chunks_mut::<2>();
                 let (edges, _) = slot.edge.as_chunks_mut::<4>();
@@ -2155,7 +2231,7 @@ mod tests {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(RUNS);
         let all: Duration = total.iter().sum();
         println!(
-            "ssimulacra2 stages 1920x1080, 1 thread, fma {fma}, ms per score (mean of {RUNS}): \
+            "ssimulacra2 stages 1920x1080, 1 thread, simd {on}, ms per score (mean of {RUNS}): \
              to_linear {:.2}, to_xyb {:.2}, downsample {:.2}, final {:.3}, total {:.2}",
             ms(total[0]),
             ms(total[1]),
@@ -2164,17 +2240,26 @@ mod tests {
             ms(all)
         );
         for (scale, d) in total[3..9].iter().enumerate() {
-            println!("ssimulacra2 stages plane stage, scale {scale}: {:.2} ms", ms(*d));
+            println!(
+                "ssimulacra2 stages plane stage, scale {scale}: {:.2} ms",
+                ms(*d)
+            );
         }
     }
 
-    /// The FMA kernel runs when the CPU has FMA and gives the plain code's scores, bit for bit,
-    /// on one thread and on three; `VIDGATE_SIMD=scalar` turns it off.
-    #[cfg(target_arch = "x86_64")]
+    /// The SIMD kernels run when the CPU has them (AVX2 and FMA on x86_64, NEON on aarch64) and
+    /// give the plain code's scores, bit for bit, on one thread and on three;
+    /// `VIDGATE_SIMD=scalar` turns them off.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
-    fn fma_kernel_matches_scalar() {
+    fn simd_kernels_match_scalar() {
         let scalar = std::env::var("VIDGATE_SIMD").is_ok_and(|v| v == "scalar");
-        assert_eq!(x86::available(), !scalar && is_x86_feature_detected!("fma"));
+        #[cfg(target_arch = "x86_64")]
+        let has = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(target_arch = "aarch64")]
+        let has = true;
+        let simd = Simd::get();
+        assert_eq!(simd.is_some(), !scalar && has);
         let no = AtomicBool::new(false);
         for threads in [1, 3] {
             let limits = Limits {
@@ -2189,8 +2274,8 @@ mod tests {
                         (Image::Rgb8(&a), Image::Rgb8(&b)),
                         (Image::Rgb16(&wa), Image::Rgb16(&wb)),
                     ] {
-                        let plain = s.score_with(false, x, y, &no).map(f64::to_bits);
-                        let fast = s.score_with(true, x, y, &no).map(f64::to_bits);
+                        let plain = s.score_with(None, x, y, &no).map(f64::to_bits);
+                        let fast = s.score_with(simd, x, y, &no).map(f64::to_bits);
                         assert_eq!(fast, plain, "{size:?}, {threads} thread(s)");
                     }
                 }

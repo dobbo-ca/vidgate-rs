@@ -97,6 +97,10 @@ A unit test asserts this.
 | `plane_task` (`blur_plane` in the tests) | `tools/gauss_blur.cc` `FastGaussian` |
 | `norms_row`, `terms`, `finish` (`plane_norms` in the tests) | `tools/ssimulacra2.cc` `SSIMMap`, `EdgeDiffMap` |
 | `final_score`, `WEIGHTS` | `tools/ssimulacra2.cc` `Msssim::Score` |
+| `simd::kernels::vcols`, `blur_blocks` | `tools/gauss_blur.cc` `VerticalBlock`; the unrolled loop of `FastGaussian1D`, as Highway runs them |
+| `simd::kernels::norms` | `tools/ssimulacra2.cc` `SSIMMap`, `EdgeDiffMap` |
+| `simd::kernels::xyb`, `linear16` | `lib/jxl/enc_xyb.cc` `LinearRGBToXYB`, `MakePositiveXYB`; `lib/jxl/cms/transfer_functions-inl.h` `TF_SRGB::DisplayFromEncoded` |
+| `simd::kernels::down_row` | `tools/ssimulacra2.cc` `Downsample` |
 
 ## Float choices
 
@@ -110,28 +114,48 @@ A unit test asserts this.
   to FMA. Rust never contracts on its own, and `mul_add` is always one rounding, so the score
   does not depend on the target features. Speed does: on baseline x86-64 each `mul_add` is a
   call to `fmaf` (about 124 million calls in one 640x360 score of 16-bit images). So `score`
-  runs an FMA kernel when the CPU has FMA, picked once at run time: each task of a score (each
+  picks the kernels once at run time (`Simd::get`, below). On x86_64 each task of a score (each
   band, plane task and downsample task) is a small struct whose `Job::go` is `#[inline(always)]`,
-  and runs through `x86::run`, which calls it inside a `#[target_feature(enable = "fma")]`
-  trampoline. `go` and the helpers it calls are all `#[inline(always)]`, so they compile there
-  with FMA, and each `mul_add` is one instruction with the same result. A closure would not do:
-  its body is a function of its own, compiled without FMA. A thread does not inherit target
-  features, so every task goes through the trampoline on its own thread. `VIDGATE_SIMD=scalar`
-  forces the plain code (`docs/safety.md`). On aarch64, FMA is baseline.
+  and runs through `simd::run`, which calls it inside a `#[target_feature(enable =
+  "avx2,fma")]` trampoline. `go` and the helpers it calls are all `#[inline(always)]`, so the
+  scalar code that is left (the tails of rows, the lookup table) compiles there with FMA, and
+  each `mul_add` is one instruction with the same result. A closure would not do: its body is a
+  function of its own, compiled without FMA. A thread does not inherit target features, so every
+  task goes through the trampoline on its own thread. A CPU with FMA but no AVX2 (for example AMD
+  Piledriver) gets the plain code: the same scores, only slower. `VIDGATE_SIMD=scalar` forces the plain
+  code (`docs/safety.md`). On aarch64, FMA and NEON are baseline.
 - `-cbrt(bias)` is the f64 cube root rounded to f32. GCC folds libjxl's
   `-cbrtf(kOpsinAbsorbanceBias)` at compile time, correctly rounded.
 - The blur coefficients and the final `pow` come from the platform libm, which is glibc in CI
   for both scorers.
 - `std::max(d, 0.0)` is ported as `if d < 0.0 { d = 0.0 }`, which keeps a NaN. `f64::max` would
   not keep it.
-- Lanes are exact. The hot loops (the blur, XYB, the 16-bit transfer
-  function, the per-pixel norm terms) work on blocks of 8 (the blur: 4) pixels held
-  in plain arrays and slices, and the vertical pass runs one column at a time over whole runs,
-  with `std` only and no intrinsics, so the compiler may run the
-  lanes side by side. Each lane is the scalar operation sequence on its own pixel or column,
-  and rustc emits no fast-math flags, so no sum is reassociated and no multiply and add is
-  fused except `mul_add`. A reduction is never reordered: the norm sums add the terms of the
-  pixels of a block one after the other, in row-major pixel order.
+- The SIMD kernels are exact. The hot loops (the vertical blur pass, the blocks of the
+  horizontal one, XYB, the 16-bit transfer function, the per-pixel norm terms and the
+  downsample rows) have kernels in `src/ssimulacra2/simd.rs`, written once against one small
+  vector type per architecture (8 f32 lanes with AVX2, 4 with NEON). Each lane runs the same
+  IEEE operation, in the same order, as the scalar code on its own pixel or column:
+  - A fused operation is used only for `mul_add` (`_mm256_fmadd_ps` or `_mm_fmadd_ps`,
+    `vfmaq_f32` or `vfmaq_laneq_f32`), which has one rounding. A separate multiply and add stay
+    `mul` and `add`: rustc emits no fast-math or contraction flags, so LLVM never fuses them.
+  - Clamps and selects are an ordered compare plus a bitwise select, never `min` or `max`, so a
+    NaN and -0.0 behave as in `if d < 0.0 { d = 0.0 }` and `if x > t { a } else { b }`.
+  - A divide is a true IEEE vector divide, never a reciprocal estimate. `f32` to `f64` and back
+    are the exact and the round-to-nearest-even conversions of `as`. Negation and `abs` flip or
+    clear the sign bit, as the scalar ones do.
+  - A reduction is never reordered. The norm kernel computes the six terms of a block in
+    vectors, stores them to the stack and adds them to each f64 sum one pixel after the other,
+    in row-major pixel order; no lanes of one sum are added together.
+  - The blur block works across the four outputs of one filter (lane j is `step4`'s lane j),
+    with the `in_i * coef[j]` terms as products by one lane of the input vector.
+  - Subnormals behave as in the scalar code: Linux leaves FTZ and DAZ off, and AArch64
+    Advanced SIMD obeys FPCR, which leaves flush-to-zero off.
+
+  Each kernel does the whole blocks of a row and returns how many pixels it did; the scalar
+  code, which stays, does the rest. A kernel entry is safe to call only with a `Simd` token,
+  which `Simd::get` hands out once the CPU has AVX2 and FMA (x86_64; NEON is baseline on
+  aarch64) and `VIDGATE_SIMD=scalar` is not set. That variable forces the scalar code on both
+  architectures.
 - Per-plane processing gives the same bits as libjxl's three-plane images, because the planes
   never mix after XYB. The vertical pass runs row by row with per-column state. Its columns are
   independent, so the result matches libjxl's column strips.
@@ -152,9 +176,10 @@ planes:
   The state of a map is six runs of `W` floats (`y1`, `y2` of each of the three filters), one
   value across the columns per run, so a vertical step reads and writes whole runs.
 - Row `n` of the five blurred maps then goes to the six f64 sums, pixel by pixel, as
-  `plane_norms` adds them; the norms end as before. `norms_row` computes the terms of 8
-  pixels side by side and then adds them to each sum one pixel after the other, in pixel
-  order.
+  `plane_norms` adds them; the norms end as before. `norms_row` adds the terms of each pixel
+  to each sum in pixel order; with the SIMD kernel (`simd::kernels::norms`) it computes the
+  terms of a block of pixels in vectors first, then adds them to each sum one pixel after the
+  other.
 
 So every value gets the same float operations in the same order, and each sum adds the pixels
 of its plane in the same order. The old whole-plane functions (`blur_row_old`, `blur_cols`,

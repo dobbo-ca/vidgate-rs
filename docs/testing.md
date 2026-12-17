@@ -7,9 +7,10 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
   separately from the pipeline), then runs `cargo fmt --check`, `cargo clippy --all-targets
   --all-features -- -D warnings`, `cargo test`, and the unit tests again with
-  `VIDGATE_SIMD=scalar` (the scalar SHA-256 kernel).
+  `VIDGATE_SIMD=scalar` (the scalar SHA-256 kernel and scalar SSIMULACRA2).
 - `arm64` installs the toolchain of `rust-toolchain.toml` with rustup and runs the unit tests
-  natively on arm64 (the aarch64 SHA2 kernel), then again with `VIDGATE_SIMD=scalar`.
+  natively on arm64 (the aarch64 SHA2 kernel and the NEON SSIMULACRA2 kernels), then again
+  with `VIDGATE_SIMD=scalar`.
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
   tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
@@ -45,8 +46,13 @@ In `src/ssimulacra2.rs`:
   100 MiB. `plane_task_matches_old` checks the streamed plane task against the whole-plane blur
   and norms, bit for bit. `blur_row_matches_old`, `col_step_matches_blur_cols`,
   `norms_row_matches_plane_norms`, `to_xyb_matches_xyb_pixel`, `to_linear16_matches` and
-  `downsample_matches_old` check each block loop against the scalar code it replaced, bit for
-  bit, at lengths around the block size.
+  `downsample_matches_old` check each kernel, scalar and SIMD (AVX2 and FMA on x86_64, NEON on
+  aarch64), against the scalar code it replaced, bit for bit (a NaN is compared as any NaN), at
+  lengths around the block size and up to 321, on ordinary values and on the edge cases: zeros
+  of both signs, subnormals, huge values, infinities and NaN, with a zero denominator for the
+  norms and the sentinels around the buffers of `col_step`. `simd_kernels_match_scalar` checks
+  that the dispatch (`Simd::get`) gives the kernels exactly when the CPU has them and
+  `VIDGATE_SIMD=scalar` is not set, and that whole scores through them match the plain code.
 - **Blur coefficients.** `n2`, `d1`, `mul_in`, `mul_prev` and `mul_prev2` of all three filters
   are checked against the `CreateRecursiveGaussian` formula, evaluated in double precision
   outside the crate. The test also checks the shifted tables, and that `d1` of the third filter
