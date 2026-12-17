@@ -278,8 +278,8 @@ later from results on real videos:
     portrait). A 21:9 source fits (2592x1080, 139 149 440 bytes). A wider copy, for example
     3840x1080, is `LimitExceeded`. The copies that the AV1 level bound lets through (below) are
     far smaller. A 3840x2160 copy needs 404 274 176 bytes: the 419 MiB full-resolution part
-    holds it, the 138 MiB default part does not. A caller that offers 4K at full resolution sets
-    the total budget for it when it adds that option.
+    holds it, the 138 MiB default part does not, so a 4K copy needs the full-resolution budget
+    (1483 MiB in all).
   - *Walks and buffers*: the buffers listed below and a source sample of the whole CPB,
     22 000 000 bytes. The worst case leaves 7 576 024 bytes at the default caps and 18 221 080 at
     full resolution for the SEI scan and the sample tables of both files. That worst case is a
@@ -373,8 +373,8 @@ SEI scan, scale and hash). First figures, from the run that wired the path in:
 | `m4_full`, 4 | arm64 | 10.8 | 10.0 | 3.0 | 6.4 | 46.5 | 78.3 |
 
 These figures are from before the scorer took `max_threads` and before its FMA and SIMD kernels
-(`docs/ssimulacra2.md`, Threads and SIMD); then SSIMULACRA2 took most of the time, and on x86_64
-about 6.5 times its arm64 time.
+(`docs/ssimulacra2.md`, Streaming and threads, Float choices); then SSIMULACRA2 took most of
+the time, and on x86_64 about 6.5 times its arm64 time.
 
 ## Decisions (accepted in review, 2026-12-11)
 
