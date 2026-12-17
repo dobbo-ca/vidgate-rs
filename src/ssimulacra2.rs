@@ -1152,18 +1152,22 @@ mod tests {
         }
     }
 
-    /// The hash of `scores_are_pinned`, from the scalar code before any speed change.
-    const PINNED: u64 = 0;
+    /// The hash of `scores_are_pinned`, from the plain code before any speed change (the same
+    /// on x86_64 and arm64).
+    const PINNED: u64 = 0x2c8b_89b5_183f_e451;
 
     /// The time of one score at 640x360 and 1920x1080 (8 and 16-bit pairs) with each thread
-    /// count, in release (the log gives ms per score), and the hash of those scores, the same
-    /// for every thread count.
+    /// count, in release (the log gives ms per score), and the hash of those scores, pinned
+    /// from the plain code before any speed change (the same on x86_64 and arm64).
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_ssimulacra2_cost() {
-        for size in [(640, 360), (1920, 1080)] {
+        let sizes = [
+            ((640, 360), 0xb97c_e2f2_497a_173a),
+            ((1920, 1080), 0xdf5f_3907_0233_4a25),
+        ];
+        for (size, want) in sizes {
             let pairs = pairs(size);
-            let mut hashes = Vec::new();
             for threads in THREADS {
                 let start = std::time::Instant::now();
                 let got = scores(size, &pairs, threads);
@@ -1174,9 +1178,8 @@ mod tests {
                      {hash:016x}",
                     size.0, size.1
                 );
-                hashes.push(hash);
+                assert_eq!(hash, want, "{size:?}, {threads} thread(s)");
             }
-            assert!(hashes.iter().all(|&h| h == hashes[0]), "{size:?}: {hashes:x?}");
         }
     }
 
