@@ -194,9 +194,10 @@ RUN ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) C
 # checks and the record with the reference path of every copy against its source
 # (tests/census.rs, tests/entry.rs, tests/copies.rs), the source side of the reference path and
 # MD5 over the fixtures, the hash fixtures and the conformance streams, the colour conversion
-# against zscale, and the reference path over changed copies and its cost (the `fixture_` tests of src/reference.rs, src/md5.rs and src/colour.rs), and every copy
-# against dav1d. The tests run in release: the reference path scores every copy with SSIMULACRA2,
-# which is slow unoptimised.
+# against zscale, and the reference path over changed copies and its cost (the `fixture_` tests
+# of src/reference.rs, src/md5.rs and src/colour.rs), and every copy against dav1d.
+# The tests run in release: the reference path scores every copy with SSIMULACRA2, which is
+# slow unoptimised.
 FROM src AS fixture-tests
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies
