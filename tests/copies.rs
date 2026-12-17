@@ -286,7 +286,11 @@ fn check_av1_on_every_copy() {
             assert!(c.ran && c.pass, "{name}: {r:?}");
         }
         let [ssim, temporal, _, decode] = r.reference;
-        assert_eq!(decode.summary, [i64::try_from(frames).unwrap(), -1], "{name}");
+        assert_eq!(
+            decode.summary,
+            [i64::try_from(frames).unwrap(), -1],
+            "{name}"
+        );
         let s = r.ssimulacra2.unwrap_or_else(|| panic!("{name}: {r:?}"));
         println!(
             "{name}: SSIMULACRA2 {ssim:?} p1 {} mean {}, temporal {temporal:?}",

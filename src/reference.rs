@@ -19,10 +19,10 @@ use crate::boxes::{self, Shared};
 use crate::colour::Converter;
 use crate::hash::{self, Kind, PictureHash, Samples};
 use crate::rate::{self, Keep, Order};
+use crate::record::Figures;
 use crate::score::{HIST_BYTES, Luma, Scores, Temporal};
 use crate::timing::{SKIPPED, int, movie};
 use crate::tracks::is_video;
-use crate::record::Figures;
 use crate::{Check, Error, Feature, Image, Limits, Params, Ssimulacra2, scale, sei};
 
 const TIMING: Error = Error::Unsupported(Feature::Timing);
@@ -335,7 +335,9 @@ impl<I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> CopySid
         let copy = copy_frame(out, f.index)?;
         self.convert(f, &copy, cancel)?;
         let [a, b] = &self.rgb;
-        let score = self.scorer.score(Image::Rgb16(a), Image::Rgb16(b), cancel)?;
+        let score = self
+            .scorer
+            .score(Image::Rgb16(a), Image::Rgb16(b), cancel)?;
         self.scores.push(score)?;
         match (f.planes[0], copy.planes[0]) {
             (Samples::U8(p), Samples::U8(q)) => {
@@ -1620,7 +1622,11 @@ mod tests {
 
         use crate::score::FLOORS;
 
-        let profile = if cfg!(debug_assertions) { "dev" } else { "release" };
+        let profile = if cfg!(debug_assertions) {
+            "dev"
+        } else {
+            "release"
+        };
         let arch = std::env::consts::ARCH;
         println!("profile {profile}, {arch}");
         let params = Params {

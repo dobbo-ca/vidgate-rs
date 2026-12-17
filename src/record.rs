@@ -1,6 +1,7 @@
 //! The record of one AV1 copy (`docs/record.md`): [`check_av1`] runs the census, timing, track
-//! and AV1 checks of a copy against its source, the `ftyp` brand check, and the size and
-//! SHA-256 of both files, and keeps them in a [`Record`] with a fixed pass rule and a JSON form.
+//! and AV1 checks of a copy against its source, the `ftyp` brand check, the size and SHA-256 of
+//! both files and the reference checks, and keeps them in a [`Record`] with a fixed pass rule and a
+//! JSON form.
 //! A problem in the source is an `Err`; a problem in the copy, an unreadable copy included, is a
 //! failed [`Check`].
 
@@ -304,9 +305,9 @@ fn or_null(f: &mut String, v: Option<impl fmt::Display>) -> fmt::Result {
 
 /// Checks one AV1 copy against its source and records the result (`docs/record.md`): the census
 /// of the source, then of the copy, [`timing::check`], [`tracks::check`], [`av1::check`] with
-/// `params`, the `ftyp` brand check, the codecs strings of the copy, and the size and SHA-256
-/// of each file. The reference checks are not in this version, so no record passes yet
-/// ([`Record::pass`]). Nothing is deleted.
+/// `params`, the `ftyp` brand check, the codecs strings of the copy, the size and SHA-256 of
+/// each file, and last the reference checks (`docs/reference.md`) when the copy was readable and
+/// `timing` ran. Nothing is deleted.
 ///
 /// Memory: one step at a time, each within `limits.max_alloc` less the `unequal` and `items`
 /// paths of [`tracks::check`] the record already holds; the codecs strings take 16 bytes each;
