@@ -377,7 +377,11 @@ pub(crate) fn alloc_bytes(width: usize, height: usize, threads: usize) -> Option
 fn planes(v: &mut [Vec<f32>; 2], p0: usize, p: usize) -> Result<[&mut [f32]; 6], Error> {
     let [a, b] = v;
     let mut all = a.chunks_exact_mut(p0).chain(b.chunks_exact_mut(p0));
-    let mut next = || all.next().and_then(|c| c.get_mut(..p)).ok_or(Error::Internal);
+    let mut next = || {
+        all.next()
+            .and_then(|c| c.get_mut(..p))
+            .ok_or(Error::Internal)
+    };
     Ok([next()?, next()?, next()?, next()?, next()?, next()?])
 }
 
@@ -1162,7 +1166,9 @@ fn plane_task(
                     3 => r1,
                     _ => r2,
                 };
-                let dst = ring.get_mut(slot * w..(slot + 1) * w).ok_or(Error::Internal)?;
+                let dst = ring
+                    .get_mut(slot * w..(slot + 1) * w)
+                    .ok_or(Error::Internal)?;
                 blur_row(b, src, dst, simd);
             }
         }
@@ -1718,8 +1724,11 @@ mod tests {
         let mut v = [vec![0.0f32; 6], vec![0.0f32; 5]];
         assert_eq!(planes(&mut v, 2, 2).err(), Some(Error::Internal));
         let b = recursive_gaussian(1.5);
-        let (mut st, mut out) = ([0.0f32; 6 * 4], [0.0f32; 3]);
-        assert_eq!(col_step(&b, None, None, &mut st, &mut out, 4, None), Err(Error::Internal));
+        for (st, out) in [(24, 3), (23, 4)] {
+            let (mut st, mut out) = (vec![0.0f32; st], vec![0.0f32; out]);
+            let got = col_step(&b, None, None, &mut st, &mut out, 4, None);
+            assert_eq!(got, Err(Error::Internal));
+        }
     }
 
     /// `n` pseudo-random values, with exact zeros, negative zeros and values near 1.
