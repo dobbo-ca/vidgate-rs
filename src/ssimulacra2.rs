@@ -191,7 +191,7 @@ impl Ssimulacra2 {
             }
             check(cancel)?;
             if scale > 0 {
-                let mut six = planes(lin, p0, w * h);
+                let mut six = planes(lin, p0, w * h)?;
                 let size = 6usize.div_ceil(split(w * h));
                 let jobs = six.chunks_mut(size).map(|g| DownJob(g, w, h));
                 parallel(simd, jobs, |()| {})?;
@@ -201,8 +201,8 @@ impl Ssimulacra2 {
             let p = w * h;
             let t = split(p);
             let n = p.div_ceil(t);
-            let mut lin_rest = planes(lin, p0, p);
-            let mut xyb_rest = planes(xyb, p0, p);
+            let mut lin_rest = planes(lin, p0, p)?;
+            let mut xyb_rest = planes(xyb, p0, p)?;
             let mut imgs = (scale == 0).then_some([reference, distorted]);
             let bands = (0..t).map(|_| {
                 let img = imgs.as_mut().map(|i| split_images(i, n));
@@ -213,10 +213,11 @@ impl Ssimulacra2 {
             parallel(simd, bands, |()| {})?;
             let [xa, xb] = xyb.each_ref();
             let mut pairs = xa.chunks_exact(p0).zip(xb.chunks_exact(p0));
-            let chans: [(&[f32], &[f32]); 3] = std::array::from_fn(|_| {
-                let (r, d) = pairs.next().unwrap_or_default();
-                (head(r, p), head(d, p))
-            });
+            let mut chan = || {
+                let (r, d) = pairs.next().ok_or(Error::Internal)?;
+                r.get(..p).zip(d.get(..p)).ok_or(Error::Internal)
+            };
+            let chans: [(&[f32], &[f32]); 3] = [chan()?, chan()?, chan()?];
             let (xs, k) = (&chans, t.min(3));
             let tasks = bufs
                 .iter_mut()
@@ -370,12 +371,18 @@ pub(crate) fn alloc_bytes(width: usize, height: usize, threads: usize) -> Option
     images.checked_add(tasks)?.checked_add(stacks)
 }
 
-/// The first `p` values of the six planes of `v` (three per image, `p0` values each).
-fn planes(v: &mut [Vec<f32>; 2], p0: usize, p: usize) -> [&mut [f32]; 6] {
+/// The first `p` values of the six planes of `v` (three per image, `p0` values each). Errors:
+/// [`Error::Internal`] if `v` holds fewer than six planes of at least `p` values, which `new`
+/// rules out.
+fn planes(v: &mut [Vec<f32>; 2], p0: usize, p: usize) -> Result<[&mut [f32]; 6], Error> {
     let [a, b] = v;
-    let all = a.chunks_exact_mut(p0).chain(b.chunks_exact_mut(p0));
-    let mut it = all.map(|c| c.get_mut(..p).unwrap_or_default());
-    std::array::from_fn(|_| it.next().unwrap_or_default())
+    let mut all = a.chunks_exact_mut(p0).chain(b.chunks_exact_mut(p0));
+    let mut next = || {
+        all.next()
+            .and_then(|c| c.get_mut(..p))
+            .ok_or(Error::Internal)
+    };
+    Ok([next()?, next()?, next()?, next()?, next()?, next()?])
 }
 
 /// Splits the first `n` values (all, if fewer) off `s`.
@@ -1036,6 +1043,8 @@ fn vcols(b: &Blur, st: [&mut [f32]; 6], out: &mut [f32], sums: impl Iterator<Ite
 /// horizontal pass rows `n - 6` and `n + 4`, when the image has them; `out` gets row `n`. `st`
 /// holds the state of the first `w` columns as six runs of `w` values (the first `6 * w`). The
 /// whole blocks of columns go to the SIMD kernel when `simd` is set, the rest to [`vcols`].
+/// Errors: [`Error::Internal`] if `st` or `out` is shorter than that, which `PlaneBufs` rules
+/// out.
 #[inline(always)]
 fn col_step(
     b: &Blur,
@@ -1045,9 +1054,9 @@ fn col_step(
     out: &mut [f32],
     w: usize,
     simd: Option<Simd>,
-) {
-    let st = st.get_mut(..w.saturating_mul(6)).unwrap_or_default();
-    let out = out.get_mut(..w).unwrap_or_default();
+) -> Result<(), Error> {
+    let st = st.get_mut(..w.saturating_mul(6)).ok_or(Error::Internal)?;
+    let out = out.get_mut(..w).ok_or(Error::Internal)?;
     let mut runs = st.chunks_exact_mut(w.max(1));
     let mut st: [&mut [f32]; 6] = std::array::from_fn(|_| runs.next().unwrap_or_default());
     let done = simd.map_or(0, |s| simd::vcols(s, b, &mut st, out, top, bottom));
@@ -1063,6 +1072,7 @@ fn col_step(
         (Some(t), None) => vcols(b, st, out, t.iter().map(|&t| t + 0.0)),
         (None, None) => vcols(b, st, out, std::iter::repeat_n(0.0, left)),
     }
+    Ok(())
 }
 
 /// Rows of the horizontal pass a plane task keeps per map: the vertical pass of row `n` reads
@@ -1156,9 +1166,10 @@ fn plane_task(
                     3 => r1,
                     _ => r2,
                 };
-                if let Some(dst) = ring.get_mut(slot * w..(slot + 1) * w) {
-                    blur_row(b, src, dst, simd);
-                }
+                let dst = ring
+                    .get_mut(slot * w..(slot + 1) * w)
+                    .ok_or(Error::Internal)?;
+                blur_row(b, src, dst, simd);
             }
         }
         // Slot `(step - 10) % RING` is never the slot just written, `step % RING`.
@@ -1166,9 +1177,10 @@ fn plane_task(
         let bottom = (step < h).then_some(step % RING);
         let maps = bufs.ring.iter().zip(&mut bufs.state).zip(&mut bufs.out);
         for ((ring, st), out) in maps {
-            let t = top.and_then(|y| row(ring, w, y));
-            let u = bottom.and_then(|y| row(ring, w, y));
-            col_step(b, t, u, st, out, w, simd);
+            let slot = move |y: usize| row(ring, w, y).ok_or(Error::Internal);
+            let t = top.map(slot).transpose()?;
+            let u = bottom.map(slot).transpose()?;
+            col_step(b, t, u, st, out, w, simd)?;
         }
         if let Some((r1, r2)) = step.checked_sub(4).and_then(|y| rows(x1, x2, w, y)) {
             norms_row(r1, r2, &bufs.out, &mut acc, simd);
@@ -1705,6 +1717,20 @@ mod tests {
         assert_eq!(downsample(&mut p, 2, 8, Simd::get()), Err(Error::Internal));
     }
 
+    /// Buffers shorter than their sizes are a defect: `planes` and `col_step` fail instead of
+    /// going on with empty slices.
+    #[test]
+    fn short_buffers_fail_closed() {
+        let mut v = [vec![0.0f32; 6], vec![0.0f32; 5]];
+        assert_eq!(planes(&mut v, 2, 2).err(), Some(Error::Internal));
+        let b = recursive_gaussian(1.5);
+        for (st, out) in [(24, 3), (23, 4)] {
+            let (mut st, mut out) = (vec![0.0f32; st], vec![0.0f32; out]);
+            let got = col_step(&b, None, None, &mut st, &mut out, 4, None);
+            assert_eq!(got, Err(Error::Internal));
+        }
+    }
+
     /// `n` pseudo-random values, with exact zeros, negative zeros and values near 1.
     fn specials(seed: u32, n: usize) -> Vec<f32> {
         let mut s = seed;
@@ -1820,7 +1846,7 @@ mod tests {
                         for n in -4..h as isize {
                             let top = row_at(&inp, w, n - 6);
                             let bottom = row_at(&inp, w, n + 4);
-                            col_step(&b, top, bottom, &mut st, &mut out, w, simd);
+                            col_step(&b, top, bottom, &mut st, &mut out, w, simd).unwrap();
                             assert_eq!(bits(&out[w..]), bits(&[SENTINEL; 3]), "w {w} out tail");
                             assert_eq!(bits(&st[6 * w..]), bits(&[SENTINEL; 7]), "w {w} st tail");
                             if let Ok(n) = usize::try_from(n) {
