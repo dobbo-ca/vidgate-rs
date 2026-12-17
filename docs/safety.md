@@ -6,9 +6,9 @@ The crate root (`src/lib.rs`) denies `unsafe_code`, `unsafe_op_in_unsafe_fn` and
 kernels themselves (`compress_ni`, `compress_sha2`, `with_fma`, the `simd::kernels` functions
 and the methods of the `simd::x86` vector types) are safe `#[target_feature]` functions with no
 `unsafe` inside: their arithmetic intrinsics are safe calls there, and they reach memory only
-through the helpers or through safe Rust. On aarch64 the `simd::neon` methods, the memory helpers and
-the shared kernels are `#[target_feature(enable = "neon")]` functions too (NEON being baseline
-does not make calls to them safe), entered through `unsafe` wrappers like the x86 ones.
+through the helpers or through safe Rust. On aarch64 the `simd::neon` methods, the memory helpers
+and the shared kernels are `#[target_feature(enable = "neon")]` functions too (NEON being
+baseline does not make calls to them safe), entered through `unsafe` wrappers like the x86 ones.
 
 | File | Function | Why it is sound |
 |------|----------|-----------------|

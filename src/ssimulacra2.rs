@@ -65,7 +65,8 @@ const STACK: usize = 256 << 10;
 /// assumes pages of 4 or 16 KiB.
 const THREAD_EXTRA: usize = 16 << 10;
 
-/// Scales of fewer pixels run on the calling thread, where a thread costs more than it saves.
+/// Stages that read fewer pixels run on the calling thread, where a thread costs more than it
+/// saves (the downsample into a scale is split by the size of the scale it reads).
 /// The split never changes a value.
 const SMALL: usize = 64 * 64;
 

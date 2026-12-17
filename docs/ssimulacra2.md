@@ -122,8 +122,8 @@ A unit test asserts this.
   each `mul_add` is one instruction with the same result. A closure would not do: its body is a
   function of its own, compiled without FMA. A thread does not inherit target features, so every
   task goes through the trampoline on its own thread. A CPU with FMA but no AVX2 (for example AMD
-  Piledriver) gets the plain code: the same scores, only slower. `VIDGATE_SIMD=scalar` forces the plain
-  code (`docs/safety.md`). On aarch64, FMA and NEON are baseline.
+  Piledriver) gets the plain code: the same scores, only slower. `VIDGATE_SIMD=scalar` forces
+  the plain code (`docs/safety.md`). On aarch64, FMA and NEON are baseline.
 - `-cbrt(bias)` is the f64 cube root rounded to f32. GCC folds libjxl's
   `-cbrtf(kOpsinAbsorbanceBias)` at compile time, correctly rounded.
 - The blur coefficients and the final `pow` come from the platform libm, which is glibc in CI
@@ -194,7 +194,8 @@ A score uses `t = min(max(max_threads, 1), 8)` threads, the calling thread inclu
 3. The three plane tasks on `k = min(t, 3)` threads; with fewer than three, one thread runs two
    or three planes in turn.
 
-A scale below 4096 pixels runs on the calling thread. Any split gives the same bits: the pixel
+A stage that reads fewer than 4096 pixels runs on the calling thread (the downsample into a
+scale counts the pixels of the scale it reads). Any split gives the same bits: the pixel
 stages are per pixel, and each plane's sums stay in one task. More than 8 threads would add
 only stacks.
 
@@ -214,8 +215,8 @@ downsamples in place.
 The total is **`48·W·H + 364·W·k + 278 528·(t - 1)` bytes**, with `t` and `k` as above, plus
 a 1 KiB table inside the struct. A plane task needs a few KiB of stack: its rows are on the heap.
 The 16 KiB per thread is an allowance for pages of 4 or 16 KiB; a system with 64 KiB pages
-uses more for each guard page. With one job in a phase (one thread, or a scale below 4096
-pixels) the score starts no thread and allocates nothing.
+uses more for each guard page. With one job in a phase (one thread, or a stage that reads fewer
+than 4096 pixels) the score starts no thread and allocates nothing.
 
 | Size | 1 thread | 8 threads or more |
 |---|---|---|
