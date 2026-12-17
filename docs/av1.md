@@ -258,7 +258,12 @@ chromaticity of 50000 or more, a minimum luminance of 262,144 cd/m2 or more) is
 `Unsupported(Sei)`. The CLL is copied as is.
 
 A kept frame's list is MDCV, CLL, 147 and 148 as in effect after its picture, then the
-picture's own 5 and 136 in bitstream order. A persisting message on a dropped picture carries
+picture's own 5 and 136 in bitstream order. An exact repeat of a 5 or 136 (same type, same
+payload bytes) on one picture is expected once: x265 with `repeat-headers` (on whenever
+`master-display` or `max-cll` is set) writes its info SEI (5) in the `hvcC` and again in band in
+the first access unit, and the decoder gives the first picture both. A repeat on a later picture
+is that picture's own, and messages that differ in type or in any byte all stay (accepted in
+review, 2026-12-17). A persisting message on a dropped picture carries
 to the kept frames after it; a 5 or 136 on a dropped picture is lost. An update that changes a
 persisting message counts once (`metadata` bit 1); a change and a change back count twice. No
 TIMECODE OBU (type 5) is expected.
@@ -353,7 +358,10 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
 - The `metadata` vectors on sources built with SEI NAL units: a source with MDCV, CLL and two
   5s in the `hvcC` and on picture 0 and a 132 on each picture, and its copy, pass; a copy with
   CLL before MDCV, a 132 carried, one byte flipped, the trailing 0x80 missing, a TIMECODE OBU
-  or the MDCV missing fails bit 0; two samples for three kept frames fail bit 2; an MDCV from a
+  or the MDCV missing fails bit 0; with the info SEI in the `hvcC` and again in band on
+  picture 0 (and in band on picture 1), the copy that carries it once on frame 0 and once on
+  frame 1 passes, while a copy that carries it twice on frame 0, drops a 136 of the same bytes
+  or a 5 one byte apart from frame 0, or drops it from frame 1 fails bit 0; two samples for three kept frames fail bit 2; an MDCV from a
   sample that is not sync fails bit 1 and `flags` bit 1; at 60 to 30 fps, the MDCV of a
   dropped picture goes on the kept frames after it and a dropped picture's 5 is lost (with the
   opt-in, all six frames are kept, and the copy fails bits 0 and 2); an MDCV order that

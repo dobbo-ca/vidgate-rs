@@ -2822,6 +2822,46 @@ pub(crate) mod tests {
         (src, copy)
     }
 
+    /// A source whose info SEI (5) is in the `hvcC` and again in band in picture 0, as x265
+    /// writes it with `repeat-headers`, and in band in picture 1. Picture 0 also has a 136 of
+    /// the same bytes and a 5 one byte apart. The expected lists of the three frames.
+    fn repeat_pair() -> (Vec<u8>, [Vec<Vec<u8>>; 3]) {
+        let (info, near) = (&b"x265 build"[..], &b"x265 builD"[..]);
+        let pre = sei_nal(39, &[(5, info)]);
+        let own = sei_nal(39, &[(5, info), (136, info), (5, near)]);
+        let again = sei_nal(39, &[(5, info)]);
+        let first = au(&[&own[..], &SLICE[..]]);
+        let second = au(&[&again[..], &SLICE[..]]);
+        let third = au(&[&SLICE[..]]);
+        let src = sei_source(hvcc_with(&[pre]), &[first, second, third], 20, None);
+        let f0 = vec![private(5, info), private(136, info), private(5, near)];
+        (src, [f0, vec![private(5, info)], vec![]])
+    }
+
+    /// An exact repeat of a 5 or 136 on one picture is expected once; a repeat on a later
+    /// picture is that picture's own; a message that is not an exact repeat must be there.
+    #[test]
+    fn metadata_exact_repeat() {
+        let (src, [f0, f1, f2]) = repeat_pair();
+        let run = |md: &[Vec<Vec<u8>>]| go(&src, &md_copy(&src, md)).unwrap();
+        let a = run(&[f0.clone(), f1.clone(), f2.clone()]);
+        pass_but(&a, &[]);
+        assert_eq!(a.metadata, ok(0, -1));
+        // The repeat carried twice on frame 0, the 136 or the near 5 dropped there.
+        let twice = [f0.clone(), vec![f0[0].clone()]].concat();
+        let no_136 = vec![f0[0].clone(), f0[2].clone()];
+        let no_near = f0[..2].to_vec();
+        for x in [twice, no_136, no_near] {
+            let a = run(&[x, f1.clone(), f2.clone()]);
+            assert_eq!(a.metadata, fails(1, 0));
+            pass_but(&a, &["metadata"]);
+        }
+        // The repeat on picture 1 dropped from frame 1.
+        let a = run(&[f0, vec![], f2]);
+        assert_eq!(a.metadata, fails(1, 1));
+        pass_but(&a, &["metadata"]);
+    }
+
     #[test]
     fn metadata_passes() {
         let (src, copy) = hdr_pair();

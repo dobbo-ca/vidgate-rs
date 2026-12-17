@@ -727,10 +727,10 @@ pub(crate) struct State {
 impl State {
     /// Takes the messages of the next picture in presentation order, kept or dropped, and
     /// returns the metadata OBU payloads of its AV1 frame: MDCV (type 2), CLL (type 1), the 147
-    /// and 148 in effect, then the picture's own 5 and 136, in bitstream order; 147, 148, 5 and
-    /// 136 as the private type 6 with `[payloadType] ++ payload`. 0, 1, 3, 6, 129, 130 and 132
-    /// are dropped. Errors: an MDCV other than 24 bytes or a CLL other than 4 bytes
-    /// `Malformed`; a T.35 message with the Dolby Vision prefix `Unsupported(DolbyVision)`; any
+    /// and 148 in effect, then the picture's own 5 and 136, in bitstream order, an exact repeat
+    /// (same type, same payload) on this picture once; 147, 148, 5 and 136 as the private type 6
+    /// with `[payloadType] ++ payload`. 0, 1, 3, 6, 129, 130 and 132 are dropped. Errors: an
+    /// MDCV other than 24 bytes or a CLL other than 4 bytes `Malformed`; a T.35 message with the Dolby Vision prefix `Unsupported(DolbyVision)`; any
     /// other type, or an MDCV value AV1 cannot hold, `Unsupported(Sei)`.
     pub(crate) fn update(&mut self, msgs: &[Message]) -> Result<Vec<Vec<u8>>, Error> {
         let mut next: [Option<Vec<u8>>; 4] = Default::default();
@@ -753,6 +753,8 @@ impl State {
             };
             match slot.and_then(|i| next.get_mut(i)) {
                 Some(s) => *s = Some(payload),
+                // An exact repeat of a 5 or 136 on this picture is carried once.
+                None if own.contains(&payload) => {}
                 None => {
                     own.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
                     own.push(payload);
@@ -1060,6 +1062,20 @@ pub(crate) mod tests {
         assert_eq!(got.len(), 4);
         assert_eq!(got[2], vec![6, 147, 18, 0x80]);
         assert_eq!(s.changes, 2);
+        // An exact repeat of a 5 or 136 on one picture is one OBU; the same bytes under the
+        // other type, a payload one byte apart and a repeat on a later picture are not merged.
+        let (a, b) = (msg(5, b"x265 build"), msg(5, b"x265 builD"));
+        let got = s
+            .update(&[a.clone(), msg(136, b"x265 build"), a.clone(), b, a.clone()])
+            .unwrap();
+        let mine = vec![
+            [&[6, 5][..], b"x265 build", &[0x80]].concat(),
+            [&[6, 136][..], b"x265 build", &[0x80]].concat(),
+            [&[6, 5][..], b"x265 builD", &[0x80]].concat(),
+        ];
+        assert_eq!(got[4..], mine[..]);
+        let got = s.update(&[a.clone(), a]).unwrap();
+        assert_eq!(got[4..], mine[..1]);
         // Errors.
         let err = |m: Message| State::default().update(&[m]);
         assert_eq!(err(msg(144, &[1, 2, 3])), Err(Error::Malformed));
