@@ -285,9 +285,9 @@ later from results on real videos:
     full resolution for the SEI scan and the sample tables of both files. That worst case is a
     2696x1080 copy: a portrait copy taller than 2696 lines, which the score part still holds up
     to 1080x2730, takes about 15 bytes more per added pixel (550 800 at 1080x2730), so the SEI
-    scan and the tables get less than the CPB and 7 MiB. Today the AV1 level 4.1 bound
-    (below) refuses such a copy first (2 916 000 luma samples at 1080x2700, above
-    2 359 296). A part too small is `LimitExceeded`, never a check that passes.
+    scan and the tables get less than the CPB and 7 MiB. Such a copy fails the `level` check
+    (2 916 000 luma samples at 1080x2700, above 2 359 296, below), but the reference check
+    still runs on it. A part too small is `LimitExceeded`, never a check that passes.
   - The temporal check has no buffer of its own: it reads the luma of the scaled reference and of
     the copy's frame.
   - *Sample tables*: a plain file keeps only table offsets, so its length costs nothing. A

@@ -67,7 +67,8 @@ reference goes first.
 
 The errors are the codes `TooSmall`, `SizeMismatch`, `LimitExceeded` and `Cancelled`.
 
-Every call runs on the calling thread; only the reference path will use `max_threads`.
+A score runs on up to `max_threads` threads (at most 8, `docs/ssimulacra2.md`); with 1, it runs
+on the calling thread and starts none.
 
 `examples/score.rs` scores two PPM files the way `ssimulacra2 a.ppm b.ppm` does.
 
