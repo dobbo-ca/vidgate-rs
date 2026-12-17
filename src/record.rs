@@ -778,7 +778,7 @@ mod tests {
     use super::*;
     use crate::Feature;
     use crate::av1::QIdx;
-    use crate::av1::tests::pair;
+    use crate::av1::tests::{decodable_pair, pair};
     use crate::boxes::build::{bx, entry as visual, fbx, moov, trak};
     use crate::rate::Stats;
     use std::io::Cursor;
@@ -815,9 +815,11 @@ mod tests {
         check_av1(Cursor::new(src), Cursor::new(copy), &P24, &L, &GO)
     }
 
+    /// The writer's copy of a source hevc-rs decodes passes every check, the four reference
+    /// checks included, so the record passes.
     #[test]
     fn writer_copy() {
-        let (src, copy) = pair();
+        let (src, copy) = decodable_pair();
         let r = run(&src, &copy).unwrap();
         assert_eq!(r.copy_readable, ok(0, -1));
         assert_eq!(r.census, [ok(1, -1); 2]);
@@ -836,8 +838,15 @@ mod tests {
         assert_eq!(a.q_idx, Some(q));
         // The writer's own copy: no groups, `trun` version 0.
         assert_eq!(r.ftyp, ok(0, 5));
-        assert_eq!(r.reference, [SKIPPED; 4]);
-        assert!(!r.pass());
+        // Three frames kept, no source hash SEI, every copy frame decoded.
+        assert_eq!(r.timing.map(|t| t.rate.kept), Some(3));
+        let [ssimulacra2, temporal, source_hash, decode] = r.reference;
+        assert!(ssimulacra2.ran && ssimulacra2.pass, "{:?}", r.reference);
+        assert!(temporal.ran && temporal.pass, "{:?}", r.reference);
+        assert_eq!(source_hash, ok(0, -1));
+        assert_eq!(decode, ok(3, -1));
+        assert!(r.ssimulacra2.is_some());
+        assert!(r.pass(), "{r:?}");
         let size = |b: &[u8]| u64::try_from(b.len()).unwrap();
         let hash = |b: &[u8]| sha256::hash(b, &L, &GO).unwrap();
         assert_eq!(
@@ -1389,6 +1398,15 @@ mod tests {
         ];
         let want = parts.concat();
         assert_eq!(fixed().to_json(), want);
+        // The SSIMULACRA2 figures, right after `q_idx`.
+        let mut r = fixed();
+        r.ssimulacra2 = Some(Figures {
+            p1: 7012,
+            mean: 8576,
+        });
+        let json = r.to_json();
+        let figures = ",\"lowered\":2},\"ssimulacra2\":{\"p1\":7012,\"mean\":8576},\"checks\":{";
+        assert!(json.contains(figures), "{json}");
         // No audio track; no tracks or codecs (an unreadable copy).
         let mut r = fixed();
         if let Some(c) = r.codecs.as_mut() {

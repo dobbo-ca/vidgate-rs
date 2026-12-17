@@ -1396,6 +1396,11 @@ pub(crate) mod tests {
 
     /// A video `trak` of 3 samples of 20 ticks at 600 with the sample entry `entry`.
     fn video_trak(id: u32, entry: Vec<u8>) -> Vec<u8> {
+        video_trak_sized(id, entry, 7)
+    }
+
+    /// [`video_trak`] with samples of `size` bytes.
+    fn video_trak_sized(id: u32, entry: Vec<u8>, size: u32) -> Vec<u8> {
         trak_timed(&Timed {
             id,
             handler: *b"vide",
@@ -1406,7 +1411,7 @@ pub(crate) mod tests {
             ctts: None,
             tkhd: 60,
             mdhd: None,
-            size: 7,
+            size,
         })
     }
 
@@ -1471,6 +1476,60 @@ pub(crate) mod tests {
     /// A 64x48 source and its 32x24 copy at a cap of 24, as the writer makes it.
     pub(crate) fn pair() -> (Vec<u8>, Vec<u8>) {
         let src = source();
+        let copy = write(&src, &spec(&enc()));
+        (src, copy)
+    }
+
+    /// A source hevc-rs decodes, with the samples and timing of [`source`]: three flat mid-grey
+    /// 64x48 8-bit 4:2:0 pictures from hevc-rs's own encoder, BT.709 limited range with no chroma
+    /// location, its `hvcC` in a 64x48 `hvc1` entry.
+    pub(crate) fn decodable() -> Vec<u8> {
+        let color = ::hevc::ColorInfo {
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coeffs: 1,
+            full_range: false,
+            chroma_sample_loc: None,
+        };
+        let timing = ::hevc::VideoTiming {
+            timescale: 600,
+            min_gap: Some(20),
+            decode_delay: 0,
+        };
+        let (opts, limits) = (::hevc::EncodeOptions::default(), ::hevc::Limits::default());
+        let mut e = ::hevc::Encoder::new(64, 48, 8, &color, &timing, &opts, &limits).unwrap();
+        let (y, uv) = (vec![128u16; 64 * 48], vec![128u16; 32 * 24]);
+        let image = ::hevc::Image {
+            width: 64,
+            height: 48,
+            bit_depth: 8,
+            layout: ::hevc::Layout::Yuv420,
+            planes: [&y, &uv, &uv],
+            strides: [64, 32, 32],
+        };
+        let mut units = Vec::new();
+        for tag in [0, 20, 40] {
+            let frame = ::hevc::FrameIn {
+                image: &image,
+                tag,
+                force_idr: false,
+                sei: &[],
+                rpu: None,
+            };
+            e.push(&frame, &GO).unwrap();
+            units.push(e.pull().unwrap().data);
+        }
+        // Every picture is the same IDR, so one sample size fits all three.
+        assert!(units.iter().all(|u| *u == units[0]));
+        let size = u32::try_from(units[0].len()).unwrap();
+        let entry = visual(b"hvc1", &[bx(b"hvcC", e.hvcc())]);
+        let trak = video_trak_sized(1, entry, size);
+        [head_bytes(&units.concat()), moov(&[trak])].concat()
+    }
+
+    /// [`decodable`] and its 32x24 copy at a cap of 24, as the writer makes it.
+    pub(crate) fn decodable_pair() -> (Vec<u8>, Vec<u8>) {
+        let src = decodable();
         let copy = write(&src, &spec(&enc()));
         (src, copy)
     }
