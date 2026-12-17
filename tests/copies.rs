@@ -235,9 +235,13 @@ fn av1_passes_on_every_copy() {
 }
 
 /// The copies the reference checks refuse, with the summaries of `reference.ssimulacra2` and
-/// `reference.temporal`. The byte-rate cap lowered one frame of `pq_sei` to the bottom of the
-/// quality ladder (`q_idx` 195), so that frame scores 0.32.
-const REFUSED: [&str; 1] = ["pq_sei.av1.mp4: ssimulacra2 [32, 0], temporal [8076, 1]"];
+/// `reference.temporal`. In the copy of `pq_sei` the byte-rate cap lowered one frame to the
+/// bottom of the quality ladder (`q_idx` 195), and frame 0 scores 0.32; the copy of `pq_boxes`
+/// gives the same figures. The copy of `pq`, the same source without that metadata, passes.
+const REFUSED: [&str; 2] = [
+    "pq_sei.av1.mp4: ssimulacra2 [32, 0], temporal [8076, 1]",
+    "pq_boxes.av1.mp4: ssimulacra2 [32, 0], temporal [8076, 1]",
+];
 
 /// The record of every copy: every check runs, every check but the reference checks passes,
 /// the copy decode and the source hash pass, and the copies of [`REFUSED`] fail SSIMULACRA2 and
