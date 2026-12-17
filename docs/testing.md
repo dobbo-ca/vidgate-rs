@@ -41,7 +41,8 @@ In `src/ssimulacra2.rs`:
 - **A distortion** scores below 100. Scoring again with the same scorer gives the same value.
   8-bit `v` and 16-bit `257·v` give the same score within 1e-3.
 - **Errors.** `TooSmall` below 8x8, `SizeMismatch` for a wrong sample count, `LimitExceeded` one
-  byte under the buffer size and on size overflow, and `Cancelled`. The test also checks the
+  byte under the buffer size and on size overflow, and `Cancelled`; `downsample_fails_closed`
+  gives `Internal` for a plane shorter than its size. The test also checks the
   memory formula `48·W·H + 364·W·k + 278 528·(t - 1)` for each thread count and that 1080p fits
   100 MiB. `plane_task_matches_old` checks the streamed plane task against the whole-plane blur
   and norms, bit for bit. `blur_row_matches_old`, `col_step_matches_blur_cols`,

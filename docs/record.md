@@ -77,7 +77,8 @@ are kept with them.
 
 A problem in the source is an `Err` and no record is made: every source error of the steps, in
 step order, including a source that the census cannot read (`Malformed`, `Container`).
-`LimitExceeded`, `Cancelled` and `Io` are always an `Err`, for either file. Every other problem
+`LimitExceeded`, `Cancelled`, `Io` and `Internal` (a defect in the crate) are always an `Err`,
+for either file. Every other problem
 in the copy is a failed check in an `Ok(Record)`. The record holds no error text.
 
 **`copy_readable`.** The copy is the pipeline's own output, so a copy that cannot be read is a
