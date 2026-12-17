@@ -1400,9 +1400,8 @@ mod tests {
                 _ => (seed >> 8) as f32 / (1u32 << 24) as f32,
             }
         };
-        let mul = |a: &[f32], c: &[f32]| -> Vec<f32> {
-            a.iter().zip(c).map(|(x, y)| x * y).collect()
-        };
+        let mul =
+            |a: &[f32], c: &[f32]| -> Vec<f32> { a.iter().zip(c).map(|(x, y)| x * y).collect() };
         let mut bufs = PlaneBufs::new(321).unwrap();
         for w in (4..=40).step_by(3).chain([97, 321]) {
             for h in (4..=24).step_by(5).chain([61]) {
