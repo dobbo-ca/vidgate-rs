@@ -119,12 +119,29 @@ pub(crate) struct Buffer<'a> {
 /// conversion's `Unsupported(Colour)` and `Unsupported(ChromaOrDepth)`. A copy that cannot be
 /// decoded is a failed check, not an error.
 pub(crate) fn check<S: Read + Seek, C: Read + Seek>(
+    src: S,
+    copy: C,
+    target: Option<(u32, u32)>,
+    params: &Params,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<([Check; 4], Option<Figures>), Error> {
+    check_with(src, copy, target, params, limits, cancel, |u| u)
+}
+
+/// The copy's video samples, in decode order.
+type Units<'a> = Box<dyn Iterator<Item = Result<Sample, isobmff::Error>> + 'a>;
+
+/// [`check`], with the copy's samples passed through `units` before the decode: the tests
+/// drop and swap samples with it.
+fn check_with<S: Read + Seek, C: Read + Seek>(
     mut src: S,
     mut copy: C,
     target: Option<(u32, u32)>,
     params: &Params,
     limits: &Limits,
     cancel: &AtomicBool,
+    units: impl for<'a> FnOnce(Units<'a>) -> Units<'a>,
 ) -> Result<([Check; 4], Option<Figures>), Error> {
     let split = Split::new(limits.max_alloc, params.short_side_cap.is_none())?;
     // The source's colour codes, depth and sizes; this movie is freed before the walk.
@@ -181,7 +198,7 @@ pub(crate) fn check<S: Read + Seek, C: Read + Seek>(
         ..::av1::Limits::default()
     };
     let mut side = CopySide {
-        units: video.samples(Shared(&cell), &iso, cancel),
+        units: units(Box::new(video.samples(Shared(&cell), &iso, cancel))),
         reader: Shared(&cell),
         dec: ::av1::Decoder::new(opts, al),
         conv,
