@@ -47,8 +47,6 @@ jobs:
       - name: Unit tests, scalar kernel
         run: cargo test --locked --lib
         env: { VIDGATE_SIMD: scalar }
-      - name: Diagnostic, float instruction counts in the asm (easy to remove)
-        run: sh .github/ci/asm-count.sh target/asm || true
   # SSIMULACRA2 against libjxl's tool on synthetic pairs (tests/oracle/run.sh, docs/testing.md).
   # The report is the build output; the job fails on its status.
   oracle:
@@ -125,7 +123,4 @@ jobs:
         env: { VIDGATE_FIXTURES: '${{ github.workspace }}/cost/fixtures', VIDGATE_COPIES: '${{ github.workspace }}/cost/copies' }
       - name: SSIMULACRA2 cost, alone on the runner
         run: cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_cost --test-threads=1 --show-output
-        env: { VIDGATE_FIXTURES: '${{ github.workspace }}/cost/fixtures', VIDGATE_COPIES: '${{ github.workspace }}/cost/copies' }
-      - name: SSIMULACRA2 time per stage, alone on the runner
-        run: cargo test --release --locked --features fixtures --lib -- --exact ssimulacra2::tests::fixture_ssimulacra2_stages --test-threads=1 --show-output
         env: { VIDGATE_FIXTURES: '${{ github.workspace }}/cost/fixtures', VIDGATE_COPIES: '${{ github.workspace }}/cost/copies' }
