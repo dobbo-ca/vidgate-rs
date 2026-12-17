@@ -234,11 +234,18 @@ fn av1_passes_on_every_copy() {
     }
 }
 
-/// The record of every copy: every check but the reference checks runs and passes, the reference
-/// checks do not run, so no record passes yet.
+/// The copies the reference checks refuse, with the summaries of `reference.ssimulacra2` and
+/// `reference.temporal`. The byte-rate cap lowered one frame of `pq_sei` to the bottom of the
+/// quality ladder (`q_idx` 195), so that frame scores 0.32.
+const REFUSED: [&str; 1] = ["pq_sei.av1.mp4: ssimulacra2 [32, 0], temporal [8076, 1]"];
+
+/// The record of every copy: every check runs, every check but the reference checks passes,
+/// the copy decode and the source hash pass, and the copies of [`REFUSED`] fail SSIMULACRA2 and
+/// the temporal check; every other record passes.
 #[test]
 fn check_av1_on_every_copy() {
     let cancel = AtomicBool::new(false);
+    let mut refused = Vec::new();
     for (i, ((source, audio), (name, frames))) in SOURCES.into_iter().zip(COPIES).enumerate() {
         let r = vidgate::check_av1(
             fixture(source),
@@ -283,9 +290,10 @@ fn check_av1_on_every_copy() {
             assert!(c.ran && c.pass, "{name}: {r:?}");
         }
         for c in r.reference {
-            assert!(c.ran && c.pass, "{name}: {r:?}");
+            assert!(c.ran, "{name}: {r:?}");
         }
-        let [ssim, temporal, _, decode] = r.reference;
+        let [ssim, temporal, hash, decode] = r.reference;
+        assert!(hash.pass && decode.pass, "{name}: {r:?}");
         assert_eq!(
             decode.summary,
             [i64::try_from(frames).unwrap(), -1],
@@ -296,7 +304,12 @@ fn check_av1_on_every_copy() {
             "{name}: SSIMULACRA2 {ssim:?} p1 {} mean {}, temporal {temporal:?}",
             s.p1, s.mean
         );
-        assert!(r.pass(), "{name}");
+        if ssim.pass && temporal.pass {
+            assert!(r.pass(), "{name}");
+        } else {
+            let (s, t) = (ssim.summary, temporal.summary);
+            refused.push(format!("{name}: ssimulacra2 {s:?}, temporal {t:?}"));
+        }
         // The writer's brand rule: `iso6` for the two copies with an AAC track, whose `roll`
         // group the copy carries as an `sbgp` in each audio `traf`; `iso5` for the others.
         assert_eq!(r.ftyp.summary, [0, 5 + i64::from(audio)], "{name}");
@@ -332,6 +345,7 @@ fn check_av1_on_every_copy() {
             "{name}"
         );
     }
+    assert_eq!(refused, REFUSED);
 }
 
 /// The copies of the QuickTime sources with an AAC `mp4a` entry of version 1 or 2 (`aac_v1.mov`,
