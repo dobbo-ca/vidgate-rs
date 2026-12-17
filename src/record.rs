@@ -382,6 +382,14 @@ pub fn check_av1<S: Read + Seek, C: Read + Seek>(
     if let (true, Some(t), Some(k)) = (rec.copy_readable.pass, rec.timing, &rec.tracks) {
         boxes::check(cancel)?;
         let left = left(limits, k)?;
+        let strings = rec.codecs.as_ref().map_or(0, |c| c.audio.len().saturating_add(1));
+        let left = Limits {
+            max_alloc: left
+                .max_alloc
+                .checked_sub(strings.saturating_mul(CODEC))
+                .ok_or(Error::LimitExceeded)?,
+            ..left
+        };
         let target = t.rate.target;
         let (checks, figures) = reference::check(&mut s, &mut c, target, params, &left, cancel)?;
         (rec.reference, rec.ssimulacra2) = (checks, figures);

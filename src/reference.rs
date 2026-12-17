@@ -216,8 +216,12 @@ fn check_with<S: Read + Seek, C: Read + Seek>(
         side.frame(&f, buf, cancel)
     })?;
     // One sample per kept frame: a sample left over fails at the first index past the last.
-    if side.failed.is_none() && side.units.next().is_some() {
-        side.failed = Some(side.decoded);
+    if side.failed.is_none() {
+        match side.units.next().map(|s| s.map_err(boxes::iso_err)) {
+            None => {}
+            Some(Ok(_) | Err(Error::Container(_))) => side.failed = Some(side.decoded),
+            Some(Err(e)) => return Err(e),
+        }
     }
     let decode = Check {
         ran: true,
@@ -1745,8 +1749,8 @@ mod tests {
                 let figures = figures.unwrap();
                 println!(
                     "{copy}, {threads} thread(s), {kept} of {pictures} pictures kept, ms per kept \
-                     frame: source decode {:.1}, scale and hash {:.1}, copy decode {:.1}, \
-                     conversion of both frames {:.1}, SSIMULACRA2 {:.1}, whole path {:.1}",
+                     frame: source decode {:.1}, read, scan, scale and hash {:.1}, copy decode \
+                     {:.1}, conversion of both frames {:.1}, SSIMULACRA2 {:.1}, whole path {:.1}",
                     ms(decode, kept),
                     ms(side.saturating_sub(decode), kept),
                     ms(copying, kept),
@@ -1852,8 +1856,11 @@ mod tests {
         );
     }
 
-    /// A copy with a sample dropped, repeated or swapped: the decode check fails at the first
-    /// bad index and the scores are skipped; a swap decodes and scores worse than the copy.
+    /// A copy with a sample dropped, repeated or swapped. Every av1-rs sample is a shown key
+    /// frame of the same size, so a dropped sample shifts the later ones onto the wrong frames
+    /// and only the last kept frame finds none: the decode check fails there and the scores are
+    /// skipped. A sample left over fails past the last kept frame. A swap decodes and scores
+    /// worse than the copy.
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_copy_samples_changed() {
@@ -1876,7 +1883,7 @@ mod tests {
             let all = u.enumerate().filter(|(i, _)| *i != 10);
             Box::new(all.map(|(_, s)| s))
         });
-        assert_eq!(d.summary, [10, 10]);
+        assert_eq!(d.summary, [kept - 1, kept - 1]);
         assert!(d.ran && !d.pass && !s.ran && !t.ran && figures.is_none());
 
         let ([s, t, _, d], figures) = run(|u| {

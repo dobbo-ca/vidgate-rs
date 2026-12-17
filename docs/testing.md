@@ -13,8 +13,7 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `oracle` compares the SSIMULACRA2 port with libjxl's tool on synthetic pairs (Oracle, below).
 - `fixtures` makes the fixtures and the AV1 copies of them, and runs the census and sample-entry
   tests over both and the timing, track and AV1 checks and the record over each copy (Fixtures
-  and Copies, below), the source side of the reference path and a rehearsal of its scores
-  (Reference source side, below), and the colour conversion against ffmpeg `zscale` (Colour
+  and Copies, below), the reference path (Reference path, below), and the colour conversion against ffmpeg `zscale` (Colour
   conversion, below). It runs the fixture tests in release, since the reference path scores every
   copy with SSIMULACRA2, and it uploads the fixtures and copies for `cost-arm64`.
 - `cost-arm64` (after `fixtures`) downloads those files and runs `fixture_reference_cost` in
@@ -150,8 +149,12 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   9, 18, 9 for the HLG copies (`hdr`, `hdr_boxes`), 2, 2, 2 for `unspec`, 5, 6, 5 for
   `bt601_625`, 6, 6, 6 for `bt601_525` and 9, 16, 9 for the three PQ copies;
 - `check_av1` of each copy against its source fixture with the same parameters: an `Ok` record
-  whose every check runs and passes, `copy_readable` and `ftyp` included, while the reference
-  checks do not run, so `pass()` is false. `ftyp` is `iso5` (`[0, 5]`) for the video-only copies
+  whose every check runs, the four reference checks included, with `source_hash` and `decode`
+  passing (`decode` is `[frames, -1]`); the log gives the SSIMULACRA2 and temporal summaries and
+  figures of each copy. Every check passes and so does `pass()`, except for the copies in
+  `REFUSED` (`tests/copies.rs`): `pq_sei` and `pq_boxes`, whose first frame the encoder's byte-rate
+  cap took down to `q_idx` 195, fail `ssimulacra2` (`[32, 0]`) and `temporal` (`[8076, 1]`), and
+  the test asserts exactly that list. `pq`, the same encode without HDR metadata, passes. `ftyp` is `iso5` (`[0, 5]`) for the video-only copies
   and `iso6` (`[0, 6]`) for the two `_full` copies, whose AAC `roll` group the copy carries as an
   `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality ladder of the
   copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the 10-bit `hdr`,
@@ -178,7 +181,7 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   the `pq_boxes` copy (these sources have no copy of their own), is
   `Err(Unsupported(Colour))`: their MDCV or CLL SEI differs from their `mdcv` or `clli` box.
 
-## Reference source side (`src/reference.rs`, `src/md5.rs`, job `fixtures`)
+## Reference path (`src/reference.rs`, `src/md5.rs`, job `fixtures`)
 
 The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `fixtures` feature:
 
@@ -198,15 +201,22 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
   and chroma depths, and pictures of 1920x1080 and 8440x1056. Each also decodes inside the
   memory formula of `docs/reference.md` for its own SPS, and the log shows its `D` and `R`.
 - MD5 of 55, 56, 63, 64, 119 and 120 bytes against GNU coreutils `md5sum`, run by the same stage.
-- `fixture_copy_scores`, a rehearsal of step 4 over `m4a_full` and `m4_full` and their AV1
-  copies: the source side at the copy's size, the av1-rs decode of the copy (film grain and
-  metadata off, one thread), the conversion of both frames, SSIMULACRA2 and both accumulators
-  (`src/score.rs`). It prints the frame count, the floors, the minimum with its frame, p1, the
-  mean, the temporal maximum with its frame, pass or fail of each, and the wall time per frame
-  of the two conversions and of the score. It fails only when a step returns an error, not on a
-  floor. av1-rs is built with `opt-level = 3` in dev and test builds, like hevc-rs and
-  yuvscale-rs; the crate's own code is not, so the printed times are those of unoptimised
-  conversion and SSIMULACRA2 code, and the test says so.
+- `fixture_changed_hash_fails`: one changed byte in the MD5 of the first picture's hash SEI of
+  `m4a.mov` fails `source_hash` at `[120, 0]`; the unchanged file is `[120, -1]`.
+- `fixture_copy_samples_changed`: `check_with` over `m4a_full` and its copy with the copy's
+  samples changed. The unchanged copy passes. With sample 10 dropped, the later samples shift
+  onto the wrong frames (every av1-rs sample is a shown key frame of the same size) and only the
+  last kept frame finds none: `decode` fails at `[kept - 1, kept - 1]` and `ssimulacra2` and
+  `temporal` do not run. With the first sample repeated at the end, `decode` fails at
+  `[kept, kept]`. With samples 20 and 40 swapped, `decode` passes and both scores are worse,
+  with the minimum at frame 20 or 40.
+- `fixture_reference_limits_and_cancel`: a `max_alloc` of 1 MiB is `LimitExceeded`, and a set
+  cancel flag is `Cancelled`.
+- `fixture_reference_cost`: `check` over `m4a_full` and `m4_full` and their copies with 1 and 4
+  threads. Every reference check passes, and the log gives the milliseconds per kept frame of
+  the source decode, the rest of the source side (read, SEI scan, scale and hash), the copy
+  decode, the conversion of both frames, SSIMULACRA2 and the whole path (`docs/reference.md`,
+  Cost).
 
 ## Colour conversion (`src/colour.rs`, `tests/oracle/colour.sh`, job `fixtures`)
 

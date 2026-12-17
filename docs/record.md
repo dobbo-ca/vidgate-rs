@@ -226,9 +226,12 @@ Level 5.1. The cancel flag is checked between the steps and inside every step.
 
 Unit tests in `src/record.rs`, on the 64x48 source and 32x24 copy of `src/av1.rs`:
 
-- The writer's copy: `copy_readable` and both census checks pass, every AV1 check passes,
-  `q_idx` `{45, 45, 0}`, `ftyp` `[0, 5]`, the reference checks do not run, `pass()` is false,
-  the sizes and hashes are those of the bytes, `simd` is `sha256::kernel`, and the codecs
+- The writer's copy, of a 64x48 source that hevc-rs encodes (three flat BT.709 frames, so the
+  reference path can decode it): `copy_readable` and both census checks pass, every AV1 check
+  passes, `q_idx` `{45, 45, 0}`, `ftyp` `[0, 5]`, all four reference checks run and pass
+  (`source_hash` `[0, -1]`, since the source has no hash SEI, and `decode` `[3, -1]`) with
+  figures, and `tracks.headers` fails (`[4, 1]`, the test writer keeps the source's `tkhd` size),
+  so `pass()` is false; the sizes and hashes are those of the bytes, `simd` is `sha256::kernel`, and the codecs
   string of the `enc_with` `av1C` is `av01.0.00M.08`, with no audio.
 - Codecs: `av01.2.13H.12`, `av01.0.08M.10`, `twelve_bit` without `high_bitdepth`
   (`av01.0.31M.08`) and outside profile 2 (`av01.1.13H.10`); `esds` boxes of AAC-LC with 1-byte
