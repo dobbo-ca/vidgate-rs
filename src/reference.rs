@@ -1,9 +1,9 @@
-//! The source side of the reference path (`docs/reference.md`): one walk of the source video
+//! The reference path (`docs/reference.md`). The source side: one walk of the source video
 //! samples through hevc-rs's decoder and the crate's own SEI scan, a second walk of their
 //! presentation times that pairs each decoded picture with its rank and its kept decision, the
 //! source picture hash over each uncropped picture, and each kept picture cropped and scaled to
-//! the copy's size by yuvscale-rs. The copy side, the scores and the checks of the record come
-//! with the later steps of the plan.
+//! the copy's size by yuvscale-rs. The copy side: a third walk, of the copy's video samples,
+//! each decoded by av1-rs and scored against its reference frame.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -14,13 +14,16 @@ use ::hevc::Decoder;
 use isobmff::{Extent, Sample};
 use yuvscale::{ChromaLoc, Filter, Frame420, Frame420Mut, Scaler, Spec};
 
-use crate::av1::{hevc_err, read_into, source_checks};
+use crate::av1::{av1_fatal, hevc_err, read_into, source_checks};
 use crate::boxes::{self, Shared};
+use crate::colour::Converter;
 use crate::hash::{self, Kind, PictureHash, Samples};
 use crate::rate::{self, Keep, Order};
-use crate::timing::{int, movie};
+use crate::score::{HIST_BYTES, Luma, Scores, Temporal};
+use crate::timing::{SKIPPED, int, movie};
 use crate::tracks::is_video;
-use crate::{Check, Error, Feature, Limits, Params, scale, sei};
+use crate::record::Figures;
+use crate::{Check, Error, Feature, Image, Limits, Params, Ssimulacra2, scale, sei};
 
 const TIMING: Error = Error::Unsupported(Feature::Timing);
 const SIZE: Error = Error::Unsupported(Feature::Size);
@@ -87,6 +90,304 @@ pub(crate) struct Frame<'a> {
     pub(crate) depth: u8,
 }
 
+/// The sample buffer of the source walk, free while `sink` runs, and the bytes it may grow to:
+/// the copy's samples are read into it (`docs/reference.md`, Memory).
+pub(crate) struct Buffer<'a> {
+    pub(crate) bytes: &'a mut Vec<u8>,
+    pub(crate) free: usize,
+}
+
+/// The reference checks of a copy (`docs/reference.md`): `[ssimulacra2, temporal, source_hash,
+/// decode]`, and the SSIMULACRA2 figures when `ssimulacra2` ran.
+///
+/// `target` is `Timing.rate.target` of `timing::check`. The source side is [`source`]; for each
+/// kept frame its sink reads the copy's next video sample into the source's sample buffer and
+/// decodes it with av1-rs (film grain off, metadata dropped, the copy decode part as its
+/// `max_alloc`). `reference.decode` passes when every sample gives one shown frame of the copy's
+/// size, 4:2:0 and the source depth, and there is one sample per kept frame; `summary =
+/// [frames decoded, kept index of the first failing frame, or -1]`. Then each pair is converted
+/// (`colour::Converter` of the source's VUI) and scored with SSIMULACRA2, and the luma goes to
+/// the temporal check. When `decode` fails, `ssimulacra2` and `temporal` do not run.
+///
+/// Memory: the [`Split`] of `limits.max_alloc`. Before the source walk, the walks part is
+/// charged with the copy's movie, its sample walk, the two RGB16 frames, the histogram and the
+/// conversion tables (`later` of [`source`]); the scorer gets the SSIMULACRA2 part. A decoded
+/// copy frame takes the room of the freed source picture: one larger than that is a failed
+/// `decode`.
+///
+/// Errors: those of [`source`]; `LimitExceeded`, `Cancelled` and `Io` for the copy; the
+/// conversion's `Unsupported(Colour)` and `Unsupported(ChromaOrDepth)`. A copy that cannot be
+/// decoded is a failed check, not an error.
+pub(crate) fn check<S: Read + Seek, C: Read + Seek>(
+    mut src: S,
+    mut copy: C,
+    target: Option<(u32, u32)>,
+    params: &Params,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<([Check; 4], Option<Figures>), Error> {
+    let split = Split::new(limits.max_alloc, params.short_side_cap.is_none())?;
+    // The source's colour codes, depth and sizes; this movie is freed before the walk.
+    let (colour, depth, size, coded) = {
+        let mut budget = split.walks;
+        let m = movie(&mut src, &mut budget, cancel)?;
+        let (s, _, _) = source_checks(&mut src, &m, params.short_side_cap, budget, true, cancel)?;
+        let v = &s.vui;
+        let colour = (
+            v.matrix_coeffs,
+            v.transfer_characteristics,
+            v.video_full_range,
+        );
+        let size = (usize_of(s.size.0)?, usize_of(s.size.1)?);
+        let coded = (usize_of(s.coded.0)?, usize_of(s.coded.1)?);
+        (colour, s.depth, size, coded)
+    };
+    let mut budget = split.walks;
+    let m = movie(&mut copy, &mut budget, cancel)?;
+    let held = split.walks.saturating_sub(budget);
+    let (matrix, transfer, full) = colour;
+    let conv = Converter::new(matrix, transfer, full, depth, &Limits::new(budget))?;
+    // The `u16` samples of one RGB16 frame.
+    let rgb = size.0.checked_mul(size.1).and_then(|n| n.checked_mul(3));
+    let rgb = rgb.ok_or(SIZE)?;
+    // The copy's movie and sample walk, two RGB16 frames, the histogram and the tables; `source`
+    // charges them to the walks part before the first push.
+    let later = [
+        Some(held),
+        Some(WALK),
+        rgb.checked_mul(4),
+        Some(HIST_BYTES),
+        Some(conv.bytes()),
+    ]
+    .into_iter()
+    .try_fold(0usize, |a, b| b.and_then(|b| a.checked_add(b)))
+    .ok_or(Error::LimitExceeded)?;
+    let scorer = Ssimulacra2::new(size.0, size.1, &Limits::new(split.score))?;
+    let video = m
+        .tracks
+        .iter()
+        .find(|t| is_video(t))
+        .ok_or(Error::Unsupported(Feature::VideoTrackCount))?;
+    let cell = RefCell::new(copy);
+    let iso = boxes::iso_limits(WALK);
+    let opts = ::av1::Options {
+        film_grain: false,
+        keep_metadata: false,
+        ..::av1::Options::default()
+    };
+    let al = ::av1::Limits {
+        max_alloc: split.copy,
+        max_threads: limits.max_threads.max(1),
+        ..::av1::Limits::default()
+    };
+    let mut side = CopySide {
+        units: video.samples(Shared(&cell), &iso, cancel),
+        reader: Shared(&cell),
+        dec: ::av1::Decoder::new(opts, al),
+        conv,
+        scorer,
+        rgb: [zeroed(rgb)?, zeroed(rgb)?],
+        scores: Scores::new()?,
+        temporal: Temporal::new(),
+        size,
+        depth,
+        room: Scaled::bytes(coded, depth)?,
+        decoded: 0,
+        failed: None,
+    };
+    let hash = source(src, target, params, limits, later, cancel, |f, buf| {
+        side.frame(&f, buf, cancel)
+    })?;
+    // One sample per kept frame: a sample left over fails at the first index past the last.
+    if side.failed.is_none() && side.units.next().is_some() {
+        side.failed = Some(side.decoded);
+    }
+    let decode = Check {
+        ran: true,
+        pass: side.failed.is_none(),
+        summary: [int(side.decoded), side.failed.map_or(-1, int)],
+    };
+    if !decode.pass {
+        return Ok(([SKIPPED, SKIPPED, hash, decode], None));
+    }
+    let s = side.scores.finish();
+    let figures = Figures {
+        p1: s.p1,
+        mean: s.mean,
+    };
+    let temporal = side.temporal.finish();
+    Ok(([s.check, temporal, hash, decode], Some(figures)))
+}
+
+/// The copy side of the reference path: the copy's video samples, its decoder, and what scores
+/// each pair.
+struct CopySide<'a, I, R> {
+    units: I,
+    reader: Shared<'a, R>,
+    dec: ::av1::Decoder,
+    conv: Converter,
+    scorer: Ssimulacra2,
+    /// The reference and the copy frame, converted.
+    rgb: [Vec<u16>; 2],
+    scores: Scores,
+    temporal: Temporal,
+    /// The copy's size, in luma samples, and the source depth.
+    size: (usize, usize),
+    depth: u8,
+    /// The bytes of the freed source picture, which a decoded copy frame takes.
+    room: usize,
+    /// Frames decoded, and the kept index of the first that failed.
+    decoded: u64,
+    failed: Option<u64>,
+}
+
+impl<I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> CopySide<'_, I, R> {
+    /// The copy's frame for the reference `f`: decoded, converted, scored. After a failed frame
+    /// the rest are not decoded.
+    fn frame(&mut self, f: &Frame<'_>, buf: Buffer<'_>, cancel: &AtomicBool) -> Result<(), Error> {
+        if self.failed.is_some() {
+            return Ok(());
+        }
+        let Some(out) = self.decode(buf, cancel)? else {
+            self.failed = Some(f.index);
+            return Ok(());
+        };
+        let scored = self.score(f, &out, cancel);
+        self.dec.recycle(out);
+        scored?;
+        self.decoded = self.decoded.saturating_add(1);
+        Ok(())
+    }
+
+    /// The next sample decoded: `None` when there is none, it does not decode, or it gives other
+    /// than one shown frame of the copy's size, 4:2:0 and the source depth in the room of the
+    /// freed source picture.
+    fn decode(
+        &mut self,
+        buf: Buffer<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<::av1::Frame>>, Error> {
+        let Some(s) = self.units.next() else {
+            return Ok(None);
+        };
+        let s = match s.map_err(boxes::iso_err) {
+            Ok(s) => s,
+            Err(Error::Container(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        read_into(&mut self.reader, s.range, buf.bytes, buf.free)?;
+        let out = match self
+            .dec
+            .decode_temporal_unit(buf.bytes, ::av1::Format::Section5, cancel)
+        {
+            Ok(out) => out,
+            Err(e) => {
+                av1_fatal(e)?;
+                return Ok(None);
+            }
+        };
+        let fits = match out.as_slice() {
+            [f] => {
+                let (w, h) = self.size;
+                let size = (usize_of(f.width)?, usize_of(f.height)?);
+                size == (w, h)
+                    && !f.mono_chrome
+                    && f.subsampling_x
+                    && f.subsampling_y
+                    && f.bit_depth == self.depth
+                    && f.planes.len() == 3
+                    && frame_bytes(f).is_some_and(|n| n <= self.room)
+            }
+            _ => false,
+        };
+        if !fits {
+            self.dec.recycle(out);
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    /// Converts the reference `f` and the copy's frame of `out`, scores them and gives the luma
+    /// to the temporal check.
+    fn score(
+        &mut self,
+        f: &Frame<'_>,
+        out: &[::av1::Frame],
+        cancel: &AtomicBool,
+    ) -> Result<(), Error> {
+        let copy = copy_frame(out, f.index)?;
+        self.convert(f, &copy, cancel)?;
+        let [a, b] = &self.rgb;
+        let score = self.scorer.score(Image::Rgb16(a), Image::Rgb16(b), cancel)?;
+        self.scores.push(score)?;
+        match (f.planes[0], copy.planes[0]) {
+            (Samples::U8(p), Samples::U8(q)) => {
+                self.temporal.push(&luma(p, f), &luma(q, &copy), cancel)
+            }
+            (Samples::U16(p), Samples::U16(q)) => {
+                self.temporal.push(&luma(p, f), &luma(q, &copy), cancel)
+            }
+            _ => Err(CHROMA),
+        }
+    }
+
+    /// The reference `f` and the copy's frame `copy` to RGB16.
+    fn convert(
+        &mut self,
+        f: &Frame<'_>,
+        copy: &Frame<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<(), Error> {
+        let [a, b] = &mut self.rgb;
+        self.conv.convert(f, a, cancel)?;
+        self.conv.convert(copy, b, cancel)
+    }
+}
+
+/// The luma plane `plane` of the frame `f`, rows packed.
+fn luma<'a, S>(plane: &'a [S], f: &Frame<'_>) -> Luma<'a, S> {
+    Luma {
+        plane,
+        stride: f.width,
+        w: f.width,
+        h: f.height,
+        depth: u32::from(f.depth),
+    }
+}
+
+/// The one decoded copy frame of `out` as a [`Frame`] of kept index `index`; its planes are
+/// rows packed (`stride == width` in av1-rs).
+fn copy_frame(out: &[::av1::Frame], index: u64) -> Result<Frame<'_>, Error> {
+    let [f] = out else {
+        return Err(Error::Malformed);
+    };
+    let [y, u, v] = f.planes.as_slice() else {
+        return Err(CHROMA);
+    };
+    let planes = [y, u, v].map(|p| match &p.data {
+        ::av1::PlaneData::U8(d) => Samples::U8(d),
+        ::av1::PlaneData::U16(d) => Samples::U16(d),
+    });
+    Ok(Frame {
+        index,
+        planes,
+        width: usize_of(f.width)?,
+        height: usize_of(f.height)?,
+        depth: f.bit_depth,
+    })
+}
+
+/// The bytes of a decoded copy frame's samples.
+fn frame_bytes(f: &::av1::Frame) -> Option<usize> {
+    f.planes.iter().try_fold(0usize, |n, p| {
+        let b = match &p.data {
+            ::av1::PlaneData::U8(v) => Some(v.capacity()),
+            ::av1::PlaneData::U16(v) => v.capacity().checked_mul(2),
+        };
+        n.checked_add(b?)
+    })
+}
+
 /// The source side of the reference path (`docs/reference.md`): the `reference.source_hash`
 /// check, and each kept frame given to `sink` in presentation order.
 ///
@@ -127,7 +428,7 @@ pub(crate) fn source<R: Read + Seek>(
     limits: &Limits,
     later: usize,
     cancel: &AtomicBool,
-    mut sink: impl FnMut(Frame<'_>) -> Result<(), Error>,
+    mut sink: impl FnMut(Frame<'_>, Buffer<'_>) -> Result<(), Error>,
 ) -> Result<Check, Error> {
     let split = Split::new(limits.max_alloc, params.short_side_cap.is_none())?;
     let mut budget = split.walks;
@@ -234,12 +535,20 @@ pub(crate) fn source<R: Read + Seek>(
         }
         drop(msgs);
         dec.push(&sample, i, cancel).map_err(hevc_err)?;
-        walk.drain(&mut dec, pulled, cancel, &mut sink)?;
+        let buf = Buffer {
+            bytes: &mut sample,
+            free: room.saturating_sub(scan.held()),
+        };
+        walk.drain(&mut dec, pulled, cancel, buf, &mut sink)?;
     }
     // `flush` takes no cancel flag.
     boxes::check(cancel)?;
     dec.flush().map_err(hevc_err)?;
-    walk.drain(&mut dec, pulled, cancel, &mut sink)?;
+    let buf = Buffer {
+        bytes: &mut sample,
+        free: room.saturating_sub(scan.held()),
+    };
+    walk.drain(&mut dec, pulled, cancel, buf, &mut sink)?;
     if walk.pulled != count {
         return Err(TIMING);
     }
@@ -317,23 +626,29 @@ impl<I: Iterator<Item = Result<i128, Error>>> Walk<I> {
         dec: &mut Decoder,
         room: usize,
         cancel: &AtomicBool,
-        sink: &mut impl FnMut(Frame<'_>) -> Result<(), Error>,
+        buf: Buffer<'_>,
+        sink: &mut impl FnMut(Frame<'_>, Buffer<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         while let Some((tag, pic)) = dec.pull() {
-            self.picture(tag, pic, room, cancel, sink)?;
+            let b = Buffer {
+                bytes: &mut *buf.bytes,
+                free: buf.free,
+            };
+            self.picture(tag, pic, room, cancel, b, sink)?;
         }
         Ok(())
     }
 
     /// The next picture: paired with its rank, checked against its hash, and if kept, scaled and
-    /// given to `sink` after the picture itself is freed.
+    /// given to `sink` with the sample buffer after the picture itself is freed.
     fn picture(
         &mut self,
         tag: u64,
         pic: ::hevc::Picture,
         room: usize,
         cancel: &AtomicBool,
-        sink: &mut impl FnMut(Frame<'_>) -> Result<(), Error>,
+        buf: Buffer<'_>,
+        sink: &mut impl FnMut(Frame<'_>, Buffer<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let kept = self.ranks.pair(tag)?;
         self.pulled = self.pulled.saturating_add(1);
@@ -350,7 +665,7 @@ impl<I: Iterator<Item = Result<i128, Error>>> Walk<I> {
         if kept {
             let frame = self.scale.frame(&pic, self.kept, cancel)?;
             drop(pic);
-            sink(frame)?;
+            sink(frame, buf)?;
             self.kept = self.kept.saturating_add(1);
         }
         Ok(())
@@ -666,7 +981,6 @@ fn scale_err(e: yuvscale::Error) -> Error {
 mod tests {
     use super::*;
     use crate::boxes::build::{be, entry, fbx, frag, head, moov, mvex, trak};
-    use crate::colour::Converter;
     use crate::md5::Md5;
     use crate::ssimulacra2::alloc_bytes;
 
@@ -1174,7 +1488,7 @@ mod tests {
             let t = timing_of(var, name, opt_in);
             let (target, kept) = (t.rate.target, t.rate.kept);
             let mut frames = 0u64;
-            let sink = |f: Frame<'_>| {
+            let sink = |f: Frame<'_>, _: Buffer<'_>| {
                 assert_eq!(
                     (f.index, f.width, f.height, f.depth),
                     (frames, size.0, size.1, depth)
@@ -1214,7 +1528,7 @@ mod tests {
         let limits = Limits::new(512 << 20);
         let target = timing_of(F, "m4a.mov", false).rate.target;
         let mut frames = 0u64;
-        let sink = |f: Frame<'_>| {
+        let sink = |f: Frame<'_>, _: Buffer<'_>| {
             frames += 1;
             if f.index == 4 {
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1237,7 +1551,7 @@ mod tests {
         let limits = Limits::new(1 << 20);
         let target = timing_of(F, "m4a.mov", false).rate.target;
         let mut frames = 0u64;
-        let sink = |_: Frame<'_>| {
+        let sink = |_: Frame<'_>, _: Buffer<'_>| {
             frames += 1;
             Ok(())
         };
@@ -1246,41 +1560,48 @@ mod tests {
         assert_eq!(frames, 0);
     }
 
-    /// The luma plane `y` of a frame of `size` luma samples, rows packed, at `depth` bits.
+    /// The bytes of the file `name` in the directory of the variable `var`.
     #[cfg(feature = "fixtures")]
-    fn luma<S>(y: &[S], (w, h): (usize, usize), depth: u8) -> crate::score::Luma<'_, S> {
-        crate::score::Luma {
-            plane: y,
-            stride: w,
-            w,
-            h,
-            depth: u32::from(depth),
-        }
+    fn bytes_of(var: &str, name: &str) -> Vec<u8> {
+        let dir = std::env::var_os(var).expect(var);
+        std::fs::read(std::path::Path::new(&dir).join(name)).expect(name)
     }
 
-    /// The rehearsal of step 4 of `docs/reference.md` on the real copies of `m4a_full` and
-    /// `m4_full`: `source` gives each kept frame to a sink that decodes the copy's next sample
-    /// with av1-rs (film grain and metadata off), converts both frames, scores them with
-    /// SSIMULACRA2 and feeds both accumulators. The log shows the figures, the floors, whether
-    /// each check would pass, and the wall time per frame of the conversion and of the score.
-    /// For information only: it fails only when a step returns an error.
+    /// The video samples of the movie `data`, in decode order.
+    #[cfg(feature = "fixtures")]
+    fn video_samples(data: &[u8]) -> Vec<&[u8]> {
+        let mut budget = 64 << 20;
+        let m = movie(&mut io::Cursor::new(data), &mut budget, &GO).unwrap();
+        let video = m.tracks.iter().find(|t| is_video(t)).unwrap();
+        let iso = boxes::iso_limits(budget);
+        let walk = video.samples(io::Cursor::new(data), &iso, &GO);
+        walk.map(|s| {
+            let e = s.unwrap().range;
+            &data[e.offset as usize..][..e.length as usize]
+        })
+        .collect()
+    }
+
+    /// The cost of each stage of the reference path on the real copies of `m4a_full` and
+    /// `m4_full` (`docs/reference.md`, Cost), with 1 and 4 threads, in milliseconds per kept frame:
+    /// the source decode alone (hevc-rs), the scale and the source hash (the source side less the
+    /// decode), the copy decode alone (av1-rs), the conversion of both frames and SSIMULACRA2 (on
+    /// the reference frames), and the whole path (`check`). Each copy passes every reference check;
+    /// the log also gives the figures against the floors.
     #[cfg(feature = "fixtures")]
     #[test]
-    fn fixture_copy_scores() {
+    fn fixture_reference_cost() {
         use std::time::{Duration, Instant};
 
-        use crate::score::{FLOORS, HIST_BYTES, Scores, Temporal};
-        use crate::{Image, Ssimulacra2};
+        use crate::score::FLOORS;
 
-        if cfg!(debug_assertions) {
-            println!("dev profile: the crate's own code is not optimised");
-        }
+        let profile = if cfg!(debug_assertions) { "dev" } else { "release" };
+        let arch = std::env::consts::ARCH;
+        println!("profile {profile}, {arch}");
         let params = Params {
             short_side_cap: Some(360),
             ..Params::default()
         };
-        let limits = Limits::new(840 << 20);
-        let split = Split::new(limits.max_alloc, false).unwrap();
         for (name, copy) in [
             ("m4a_full.mp4", "m4a_full.av1.mp4"),
             ("m4_full.mp4", "m4_full.av1.mp4"),
@@ -1288,106 +1609,131 @@ mod tests {
             let l = Limits::new(64 << 20);
             let timed = crate::timing::check(open(F, name), open(C, copy), false, &l, &GO);
             let target = timed.unwrap().rate.target;
-            // The source's colour codes and depth, and the copy's size.
-            let mut r = open(F, name);
+            let src_data = bytes_of(F, name);
+            let copy_data = bytes_of(C, copy);
+            let mut r = io::Cursor::new(&src_data);
             let mut budget = 64 << 20;
             let m = movie(&mut r, &mut budget, &GO).unwrap();
             let cap = params.short_side_cap;
-            let (src, _, _) = source_checks(&mut r, &m, cap, budget, true, &GO).unwrap();
+            let (src, _, hvcc) = source_checks(&mut r, &m, cap, budget, true, &GO).unwrap();
             let vui = &src.vui;
-            let full = vui.video_full_range;
             let (matrix, transfer) = (vui.matrix_coeffs, vui.transfer_characteristics);
-            let conv = Converter::new(matrix, transfer, full, src.depth, &limits).unwrap();
+            let full = vui.video_full_range;
             let (w, h) = (src.size.0 as usize, src.size.1 as usize);
-            let later = 12 * w * h + HIST_BYTES + conv.bytes();
-            let mut scorer = Ssimulacra2::new(w, h, &Limits::new(split.score)).unwrap();
-            let (mut a, mut b) = (vec![0u16; 3 * w * h], vec![0u16; 3 * w * h]);
-            let mut scores = Scores::new().unwrap();
-            let mut temporal = Temporal::new();
-            // The copy's samples, and its decoder with the copy decode part.
-            let dir = std::env::var_os(C).expect(C);
-            let data = std::fs::read(std::path::Path::new(&dir).join(copy)).unwrap();
-            let mut budget = 64 << 20;
-            let copy_movie = movie(&mut io::Cursor::new(&data), &mut budget, &GO).unwrap();
-            let video = copy_movie.tracks.iter().find(|t| is_video(t)).unwrap();
-            let iso = boxes::iso_limits(budget);
-            let walk = video.samples(io::Cursor::new(&data), &iso, &GO);
-            let mut units = walk.map(|s| s.unwrap().range);
-            let opts = ::av1::Options {
-                film_grain: false,
-                keep_metadata: false,
-                ..::av1::Options::default()
-            };
-            let al = ::av1::Limits {
-                max_alloc: split.copy,
-                max_threads: 1,
-                ..::av1::Limits::default()
-            };
-            let mut dec = ::av1::Decoder::new(opts, al);
-            let mut frames = 0u32;
-            let (mut converting, mut scoring) = (Duration::ZERO, Duration::ZERO);
-            let sink = |f: Frame<'_>| -> Result<(), Error> {
-                let e = units.next().expect("a copy sample for each kept frame");
-                let unit = &data[e.offset as usize..][..e.length as usize];
-                let out = dec
-                    .decode_temporal_unit(unit, ::av1::Format::Section5, &GO)
-                    .expect("copy decode");
-                let [decoded] = out.as_slice() else {
-                    panic!("{copy}: {} frames from one sample", out.len());
+            for threads in [1, 4] {
+                let limits = Limits {
+                    max_alloc: 840 << 20,
+                    max_threads: threads,
                 };
-                let [y, u, v] = decoded.planes.as_slice() else {
-                    panic!("{copy}: {} planes", decoded.planes.len());
+                let split = Split::new(limits.max_alloc, false).unwrap();
+                let ms = |d: Duration, n: u64| d.as_secs_f64() * 1000.0 / n.max(1) as f64;
+
+                // The source decode alone.
+                let opts = ::hevc::Options {
+                    metadata: false,
+                    uncropped: true,
+                    ..::hevc::Options::default()
                 };
-                let planes = [y, u, v].map(|p| match &p.data {
-                    ::av1::PlaneData::U8(d) => Samples::U8(d),
-                    ::av1::PlaneData::U16(d) => Samples::U16(d),
-                });
-                let copied = Frame {
-                    index: f.index,
-                    planes,
-                    width: decoded.width as usize,
-                    height: decoded.height as usize,
-                    depth: decoded.bit_depth,
+                let hl = ::hevc::Limits {
+                    max_alloc: split.source,
+                    max_threads: threads,
+                    ..::hevc::Limits::default()
+                };
+                let samples = video_samples(&src_data);
+                let start = Instant::now();
+                let mut dec = Decoder::with_hvcc(&hvcc, &opts, &hl).unwrap();
+                let mut pictures = 0u64;
+                for (i, s) in (0u64..).zip(&samples) {
+                    dec.push(s, i, &GO).unwrap();
+                    while dec.pull().is_some() {
+                        pictures += 1;
+                    }
+                }
+                dec.flush().unwrap();
+                while dec.pull().is_some() {
+                    pictures += 1;
+                }
+                let decode = start.elapsed();
+                drop(dec);
+
+                // The source side: decode, hash, crop and scale.
+                let start = Instant::now();
+                let mut kept = 0u64;
+                let sink = |_: Frame<'_>, _: Buffer<'_>| {
+                    kept += 1;
+                    Ok(())
+                };
+                let hash = source(open(F, name), target, &params, &limits, 0, &GO, sink).unwrap();
+                let side = start.elapsed();
+                assert_eq!(hash.summary[0], pictures as i64, "{name}");
+
+                // The conversion of two frames and SSIMULACRA2, on the reference frames.
+                let conv = Converter::new(matrix, transfer, full, src.depth, &limits).unwrap();
+                let mut scorer = Ssimulacra2::new(w, h, &Limits::new(split.score)).unwrap();
+                let (mut a, mut b) = (vec![0u16; 3 * w * h], vec![0u16; 3 * w * h]);
+                let (mut converting, mut scoring) = (Duration::ZERO, Duration::ZERO);
+                let sink = |f: Frame<'_>, _: Buffer<'_>| -> Result<(), Error> {
+                    let start = Instant::now();
+                    conv.convert(&f, &mut a, &GO)?;
+                    conv.convert(&f, &mut b, &GO)?;
+                    let converted = Instant::now();
+                    scorer.score(Image::Rgb16(&a), Image::Rgb16(&b), &GO)?;
+                    converting += converted - start;
+                    scoring += converted.elapsed();
+                    Ok(())
+                };
+                source(open(F, name), target, &params, &limits, 0, &GO, sink).unwrap();
+
+                // The copy decode alone.
+                let units = video_samples(&copy_data);
+                let opts = ::av1::Options {
+                    film_grain: false,
+                    keep_metadata: false,
+                    ..::av1::Options::default()
+                };
+                let al = ::av1::Limits {
+                    max_alloc: split.copy,
+                    max_threads: threads,
+                    ..::av1::Limits::default()
                 };
                 let start = Instant::now();
-                conv.convert(&f, &mut a, &GO)?;
-                conv.convert(&copied, &mut b, &GO)?;
-                let converted = Instant::now();
-                let score = scorer.score(Image::Rgb16(&a), Image::Rgb16(&b), &GO)?;
-                converting += converted - start;
-                scoring += converted.elapsed();
-                scores.push(score)?;
-                let (fs, cs) = ((f.width, f.height), (copied.width, copied.height));
-                match (f.planes[0], copied.planes[0]) {
-                    (Samples::U8(p), Samples::U8(q)) => {
-                        temporal.push(&luma(p, fs, f.depth), &luma(q, cs, copied.depth), &GO)?
-                    }
-                    (Samples::U16(p), Samples::U16(q)) => {
-                        temporal.push(&luma(p, fs, f.depth), &luma(q, cs, copied.depth), &GO)?
-                    }
-                    _ => return Err(CHROMA),
+                let mut dec = ::av1::Decoder::new(opts, al);
+                for u in &units {
+                    let out = dec.decode_temporal_unit(u, ::av1::Format::Section5, &GO);
+                    dec.recycle(out.unwrap());
                 }
-                frames += 1;
-                dec.recycle(out);
-                Ok(())
-            };
-            let hash = source(open(F, name), target, &params, &limits, later, &GO, sink).unwrap();
-            let s = scores.finish();
-            let t = temporal.finish();
-            let ([min, at], (p1, mean)) = (s.check.summary, (s.p1, s.mean));
-            let [step, step_at] = t.summary;
-            let (fmin, fp1, ft) = (FLOORS.min, FLOORS.p1, FLOORS.temporal);
-            let n = f64::from(frames.max(1));
-            let cm = converting.as_secs_f64() * 1000.0 / n;
-            let sm = scoring.as_secs_f64() * 1000.0 / n;
-            println!("{copy}: {frames} frames, hash {:?}", hash.summary);
-            println!("  SSIMULACRA2, hundredths: floors min {fmin}, p1 {fp1}");
-            println!("  min {min} (frame {at}), p1 {p1}, mean {mean}");
-            println!("  pass: {}", s.check.pass);
-            println!("  temporal max {step} (frame {step_at}), floor {ft}");
-            println!("  pass: {}", t.pass);
-            println!("  ms per frame: two conversions {cm:.1}, score {sm:.1}");
-            println!("  copy samples left: {}", units.count());
+                let copying = start.elapsed();
+                drop(dec);
+
+                // The whole path.
+                let start = Instant::now();
+                let got = check(open(F, name), open(C, copy), target, &params, &limits, &GO);
+                let whole = start.elapsed();
+                let (checks, figures) = got.unwrap();
+                let [ssim, temporal, hashed, decoded] = checks;
+                let figures = figures.unwrap();
+                println!(
+                    "{copy}, {threads} thread(s), {kept} of {pictures} pictures kept, ms per kept \
+                     frame: source decode {:.1}, scale and hash {:.1}, copy decode {:.1}, \
+                     conversion of both frames {:.1}, SSIMULACRA2 {:.1}, whole path {:.1}",
+                    ms(decode, kept),
+                    ms(side.saturating_sub(decode), kept),
+                    ms(copying, kept),
+                    ms(converting, kept),
+                    ms(scoring, kept),
+                    ms(whole, kept),
+                );
+                let (fmin, fp1, ft) = (FLOORS.min, FLOORS.p1, FLOORS.temporal);
+                println!(
+                    "  SSIMULACRA2 {:?} p1 {} mean {} (floors min {fmin}, p1 {fp1}); temporal \
+                     {:?} (floor {ft}); source hash {:?}; decode {:?}",
+                    ssim, figures.p1, figures.mean, temporal, hashed, decoded
+                );
+                for c in checks {
+                    assert!(c.ran && c.pass, "{copy}: {checks:?}");
+                }
+                assert_eq!(decoded.summary, [kept as i64, -1], "{copy}");
+            }
         }
     }
 

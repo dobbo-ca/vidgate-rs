@@ -635,7 +635,7 @@ pub(crate) fn hevc_err(e: ::hevc::Error) -> Error {
 }
 
 /// The av1-rs errors that stop the check: the cancel flag and the limits.
-fn av1_fatal(e: ::av1::Error) -> Result<(), Error> {
+pub(crate) fn av1_fatal(e: ::av1::Error) -> Result<(), Error> {
     match e {
         ::av1::Error::Cancelled => Err(Error::Cancelled),
         ::av1::Error::AllocLimit | ::av1::Error::OutOfMemory | ::av1::Error::MetadataLimit => {

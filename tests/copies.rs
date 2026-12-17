@@ -58,7 +58,8 @@ const TEN_BIT: [bool; 13] = [
     false, false, true, false, false, false, true, false, false, false, true, true, true,
 ];
 
-const LIMITS: Limits = Limits::new(64 << 20);
+/// The reference path of `check_av1` needs the default split (`docs/reference.md`, Memory).
+const LIMITS: Limits = Limits::new(840 << 20);
 
 /// The parameters vidcopy-rs made a copy with: its cap, no opt-in, quality 85, first try.
 fn params(cap: u32) -> Params {
@@ -281,8 +282,17 @@ fn check_av1_on_every_copy() {
         ] {
             assert!(c.ran && c.pass, "{name}: {r:?}");
         }
-        assert!(r.reference.iter().all(|c| !c.ran), "{name}");
-        assert!(!r.pass(), "{name}");
+        for c in r.reference {
+            assert!(c.ran && c.pass, "{name}: {r:?}");
+        }
+        let [ssim, temporal, _, decode] = r.reference;
+        assert_eq!(decode.summary, [i64::try_from(frames).unwrap(), -1], "{name}");
+        let s = r.ssimulacra2.unwrap_or_else(|| panic!("{name}: {r:?}"));
+        println!(
+            "{name}: SSIMULACRA2 {ssim:?} p1 {} mean {}, temporal {temporal:?}",
+            s.p1, s.mean
+        );
+        assert!(r.pass(), "{name}");
         // The writer's brand rule: `iso6` for the two copies with an AAC track, whose `roll`
         // group the copy carries as an `sbgp` in each audio `traf`; `iso5` for the others.
         assert_eq!(r.ftyp.summary, [0, 5 + i64::from(audio)], "{name}");

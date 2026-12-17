@@ -16,7 +16,7 @@ use crate::rate::RateClass;
 use crate::sha256::{self, Kernel};
 use crate::timing::{self, SKIPPED, Timing};
 use crate::tracks::{self, BoxPath, Tracks};
-use crate::{Check, Error, Limits, Params};
+use crate::{Check, Error, Limits, Params, reference};
 
 /// The `ftyp` of a copy with no sample groups and every `trun` of version 0: major brand
 /// `iso5`, minor version 0, compatible brands `iso5`, `iso6`, `av01`.
@@ -61,6 +61,16 @@ pub struct Codecs {
     pub audio: Vec<String>,
 }
 
+/// The figures of `reference.ssimulacra2` that are not in its summary, in hundredths of a score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Figures {
+    /// The lower edge of the first histogram bin at which the cumulative count reaches
+    /// `ceil(N / 100)`.
+    pub p1: i64,
+    /// `floor(100 * mean)` of the scores.
+    pub mean: i64,
+}
+
 /// The checks of one AV1 copy against its source (`docs/record.md`). `None` for `timing`,
 /// `tracks` or `av1` means the check did not run (every one of its checks `ran: false`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,10 +101,13 @@ pub struct Record {
     /// `ftyp`, or there is more than one; 1 the box is not the expected one byte for byte.
     /// `summary = [bits, 5 or 6]`, the major brand (`iso5` or `iso6`) the copy's boxes allow.
     pub ftyp: Check,
-    /// The reference checks: SSIMULACRA2 against the crate's own decode and scale of the
-    /// source, the temporal check, the source picture hash and the copy decode. Not in this
-    /// version: all `ran: false`.
+    /// The reference checks (`docs/reference.md`): SSIMULACRA2 against the crate's own decode
+    /// and scale of the source, the temporal check, the source picture hash and the copy decode.
+    /// All `ran: false` when `copy_readable` fails or `timing` did not run; `ssimulacra2` and
+    /// `temporal` also when `decode` fails.
     pub reference: [Check; 4],
+    /// The SSIMULACRA2 `p1` and `mean`; `None` when `reference.ssimulacra2` did not run.
+    pub ssimulacra2: Option<Figures>,
     /// The codecs strings of the copy; `None` when `copy_readable` fails.
     pub codecs: Option<Codecs>,
     /// The SHA-256 kernel in use ([`sha256::kernel`]).
@@ -230,6 +243,11 @@ impl Record {
             )?,
             None => f.write_str("null")?,
         }
+        f.write_str(",\"ssimulacra2\":")?;
+        match self.ssimulacra2 {
+            Some(s) => write!(f, "{{\"p1\":{},\"mean\":{}}}", s.p1, s.mean)?,
+            None => f.write_str("null")?,
+        }
         f.write_str(",\"checks\":{")?;
         for (i, (key, c)) in self.checks().iter().enumerate() {
             let comma = if i == 0 { "" } else { "," };
@@ -341,6 +359,7 @@ pub fn check_av1<S: Read + Seek, C: Read + Seek>(
         av1: None,
         ftyp: SKIPPED,
         reference: [SKIPPED; 4],
+        ssimulacra2: None,
         codecs: None,
         simd: sha256::kernel(limits),
     };
@@ -359,7 +378,30 @@ pub fn check_av1<S: Read + Seek, C: Read + Seek>(
     boxes::check(cancel)?;
     rec.source = hashed(&mut s, limits, cancel)?;
     rec.copy = hashed(&mut c, limits, cancel)?;
+    if let (true, Some(t), Some(k)) = (rec.copy_readable.pass, rec.timing, &rec.tracks) {
+        boxes::check(cancel)?;
+        let left = left(limits, k)?;
+        let target = t.rate.target;
+        let (checks, figures) = reference::check(&mut s, &mut c, target, params, &left, cancel)?;
+        (rec.reference, rec.ssimulacra2) = (checks, figures);
+    }
     Ok(rec)
+}
+
+/// `limits` less the `unequal` and `items` paths of `t`, which the record holds.
+fn left(limits: &Limits, t: &Tracks) -> Result<Limits, Error> {
+    let held = t
+        .unequal
+        .capacity()
+        .saturating_add(t.items.capacity())
+        .saturating_mul(size_of::<BoxPath>());
+    Ok(Limits {
+        max_alloc: limits
+            .max_alloc
+            .checked_sub(held)
+            .ok_or(Error::LimitExceeded)?,
+        ..*limits
+    })
 }
 
 /// The steps that read the copy, in order; `step` is set to the one running.
@@ -387,18 +429,7 @@ fn copy_steps<S: Read + Seek, C: Read + Seek>(
     boxes::check(cancel)?;
     *step = 3;
     let t = tracks::check(&mut *s, &mut *c, limits, cancel)?;
-    let held = t
-        .unequal
-        .capacity()
-        .saturating_add(t.items.capacity())
-        .saturating_mul(size_of::<BoxPath>());
-    let left = Limits {
-        max_alloc: limits
-            .max_alloc
-            .checked_sub(held)
-            .ok_or(Error::LimitExceeded)?,
-        ..*limits
-    };
+    let left = left(limits, &t)?;
     rec.tracks = Some(t);
     boxes::check(cancel)?;
     *step = 4;
@@ -1243,6 +1274,7 @@ mod tests {
             }),
             ftyp: ok(0, 5),
             reference: [SKIPPED; 4],
+            ssimulacra2: None,
             codecs: Some(Codecs {
                 video: "av01.0.01M.08".to_string(),
                 audio: vec!["mp4a.40.2".to_string(), "mp4a.40.5".to_string()],
@@ -1340,7 +1372,7 @@ mod tests {
             "\"pass\":false,",
             "\"rate\":{\"class\":\"cfr\",\"sn\":30,\"sd\":1,\"target\":null,\"kept\":3,",
             "\"short_gap\":0,\"g_min\":20,\"s_max\":3},",
-            "\"q_idx\":{\"min\":45,\"max\":83,\"lowered\":2},",
+            "\"q_idx\":{\"min\":45,\"max\":83,\"lowered\":2},\"ssimulacra2\":null,",
             "\"checks\":{\"copy_readable\":[true,true,0,-1],",
             "\"census.source\":[true,true,1,-1],\"census.copy\":[true,true,1,-1],",
             "\"timing.frame_count\":[true,true,3,3],\"timing.pts\":[true,true,0,-1],",

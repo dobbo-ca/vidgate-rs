@@ -27,8 +27,9 @@
 //!   flags, declared level, AV1 Annex A limits, byte-rate cap, `btrt` and metadata OBUs of a copy
 //!   against its source (`docs/av1.md`).
 //! - [`check_av1`]: every check above of one AV1 copy against its source, the `ftyp` brands,
-//!   the copy's RFC 6381 codecs strings, the sizes and SHA-256 of both files, as one [`Record`]
-//!   with a pass rule and a JSON form (`docs/record.md`).
+//!   the copy's RFC 6381 codecs strings, the sizes and SHA-256 of both files, and the reference
+//!   checks (`docs/reference.md`), as one [`Record`] with a pass rule and a JSON form
+//!   (`docs/record.md`).
 #![deny(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
@@ -49,9 +50,6 @@ pub mod av1;
 mod boxes;
 pub mod census;
 mod chan;
-// The conversion to the SSIMULACRA2 input (`docs/reference.md`, step 3). Its caller, the scoring
-// of `reference::check` inside `check_av1`, comes with step 4 of that plan.
-#[allow(dead_code)]
 mod colour;
 mod dolby;
 pub mod entry;
@@ -62,14 +60,8 @@ mod mp4a;
 mod other;
 pub mod rate;
 pub mod record;
-// The source side of the reference path (`docs/reference.md`, step 2). Its caller,
-// `reference::check` inside `check_av1`, comes with step 4 of that plan.
-#[allow(dead_code)]
 mod reference;
 pub mod scale;
-// The scores of the reference path (`docs/reference.md`, step 3). Their caller,
-// `reference::check` inside `check_av1`, comes with step 4 of that plan.
-#[allow(dead_code)]
 mod score;
 mod sei;
 pub mod sha256;
