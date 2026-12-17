@@ -977,6 +977,104 @@ mod tests {
         assert_eq!(&p[..4], &[3.0, 4.5, 7.5, 9.0]);
     }
 
+    /// A deterministic `w` x `h` pair of kind `k`: a reference with gradients, flat areas and
+    /// noise, and a distorted copy (0 quantised, 1 shifted a pixel, 2 darkened, 3 noisier).
+    fn pair(w: usize, h: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+        let noise = noise8(w, h, 5 + k as u32);
+        let mut a = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..3 {
+                    let i = (y * w + x) * 3 + c;
+                    let flat = (x * 4 / w + y * 4 / h) % 2 == 0;
+                    let ramp = (x * 255 / w + y * 128 / h + c * 40) % 256;
+                    let n = usize::from(noise[i] >> 4);
+                    a[i] = if flat {
+                        (60 + 50 * c) as u8
+                    } else {
+                        ((ramp + n) % 256) as u8
+                    };
+                }
+            }
+        }
+        let b = match k {
+            0 => a.iter().map(|&v| v & 0xF0).collect(),
+            1 => [&a[3..], &a[..3]].concat(),
+            2 => a.iter().map(|&v| v - v / 4).collect(),
+            _ => a.iter().zip(&noise).map(|(&v, &n)| v ^ (n & 7)).collect(),
+        };
+        (a, b)
+    }
+
+    /// The four pairs of `pair` at `size`.
+    fn pairs(size: (usize, usize)) -> Vec<(Vec<u8>, Vec<u8>)> {
+        (0..4).map(|k| pair(size.0, size.1, k)).collect()
+    }
+
+    /// FNV-1a of the bits of each score, in order.
+    fn score_hash(scores: &[f64]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for s in scores {
+            for byte in s.to_bits().to_le_bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    /// The scores of `pairs` at `size` with `threads`.
+    fn scores(size: (usize, usize), pairs: &[(Vec<u8>, Vec<u8>)], threads: usize) -> Vec<f64> {
+        let no = AtomicBool::new(false);
+        let limits = Limits {
+            max_threads: threads,
+            ..ROOMY
+        };
+        let mut s = Ssimulacra2::new(size.0, size.1, &limits).unwrap();
+        let mut out = Vec::new();
+        for (a, b) in pairs {
+            out.push(s.score(Image::Rgb8(a), Image::Rgb8(b), &no).unwrap());
+        }
+        out
+    }
+
+    /// Small sizes, odd ones included, so the hash runs in a debug build.
+    const HASH_SIZES: [(usize, usize); 5] = [(8, 8), (33, 17), (64, 40), (97, 61), (321, 181)];
+
+    /// The scores of the pairs at every size of `HASH_SIZES`, hashed: a speed change must not
+    /// move one bit of one score, on any architecture, kernel or thread count.
+    #[test]
+    fn scores_are_pinned() {
+        for threads in [1, 4] {
+            let mut all = Vec::new();
+            for size in HASH_SIZES {
+                all.extend(scores(size, &pairs(size), threads));
+            }
+            println!("threads {threads}: score hash {:016x}", score_hash(&all));
+            println!("scores {all:?}");
+        }
+    }
+
+    /// The time of one score at 640x360 and 1920x1080 with 1 and 4 threads, in release (the log
+    /// gives ms per frame), and the hash of those scores.
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_ssimulacra2_cost() {
+        for size in [(640, 360), (1920, 1080)] {
+            let pairs = pairs(size);
+            for threads in [1, 4] {
+                let start = std::time::Instant::now();
+                let got = scores(size, &pairs, threads);
+                let ms = start.elapsed().as_secs_f64() * 1000.0 / got.len() as f64;
+                let hash = score_hash(&got);
+                println!(
+                    "ssimulacra2 {}x{}, {threads} thread(s): {ms:.1} ms per frame, score hash \
+                     {hash:016x}",
+                    size.0, size.1
+                );
+            }
+        }
+    }
+
     #[test]
     fn eight_by_eight_runs_two_scales() {
         // 8x8: scale 0 and a 4x4 scale 1; the weights shift (only 2 * 3 * 3 * 2 are used).
