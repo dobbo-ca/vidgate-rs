@@ -20,8 +20,9 @@ score is 100 for identical images and falls as the distortion grows. It has no l
 not symmetric: `reference` is the tool's first argument.
 
 Errors: `TooSmall` (a side below 8), `SizeMismatch` (a wrong sample count), `LimitExceeded` (the
-buffers would pass `max_alloc`, or the allocator refused), `Cancelled` (the flag is checked before
-each scale and each plane).
+buffers and thread stacks would pass `max_alloc`, the allocator refused, or the OS refused a
+thread), `Cancelled` (the flag is checked before each scale, before each plane and every 64 rows
+of a plane).
 
 ## The algorithm as ported
 
@@ -92,9 +93,9 @@ A unit test asserts this.
 | `downsample` | `tools/ssimulacra2.cc` `Downsample` |
 | `recursive_gaussian`, `inv3x3` | `tools/gauss_blur.cc` `CreateRecursiveGaussian`; `lib/jxl/base/matrix_ops.h` `Inv3x3Matrix`, `Mul3x3Vector` |
 | `blur_row`, `step1`, `step4` | `tools/gauss_blur.cc` `FastGaussian1D` |
-| `blur_cols`, `vstep` | `tools/gauss_blur.cc` `FastGaussianVertical`, `VerticalStrip`, `VerticalBlock` |
-| `blur_plane` | `tools/gauss_blur.cc` `FastGaussian` |
-| `plane_norms` | `tools/ssimulacra2.cc` `SSIMMap`, `EdgeDiffMap` |
+| `col_step`, `vstep` (`blur_cols` in the tests) | `tools/gauss_blur.cc` `FastGaussianVertical`, `VerticalStrip`, `VerticalBlock` |
+| `plane_task` (`blur_plane` in the tests) | `tools/gauss_blur.cc` `FastGaussian` |
+| `norms_row`, `finish` (`plane_norms` in the tests) | `tools/ssimulacra2.cc` `SSIMMap`, `EdgeDiffMap` |
 | `final_score`, `WEIGHTS` | `tools/ssimulacra2.cc` `Msssim::Score` |
 
 ## Float choices
@@ -109,10 +110,14 @@ A unit test asserts this.
   to FMA. Rust never contracts on its own, and `mul_add` is always one rounding, so the score
   does not depend on the target features. Speed does: on baseline x86-64 each `mul_add` is a
   call to `fmaf` (about 124 million calls in one 640x360 score of 16-bit images). So `score`
-  runs an FMA kernel when the CPU has FMA, picked once at run time: the same code, inlined into
-  a `#[target_feature(enable = "fma")]` function, where each `mul_add` is one instruction with
-  the same result. `VIDGATE_SIMD=scalar` forces the plain code (`docs/safety.md`). On aarch64,
-  FMA is baseline.
+  runs an FMA kernel when the CPU has FMA, picked once at run time: each task of a score (each
+  band, plane task and downsample task) is a small struct whose `Job::go` is `#[inline(always)]`,
+  and runs through `x86::run`, which calls it inside a `#[target_feature(enable = "fma")]`
+  trampoline. `go` and the helpers it calls are all `#[inline(always)]`, so they compile there
+  with FMA, and each `mul_add` is one instruction with the same result. A closure would not do:
+  its body is a function of its own, compiled without FMA. A thread does not inherit target
+  features, so every task goes through the trampoline on its own thread. `VIDGATE_SIMD=scalar`
+  forces the plain code (`docs/safety.md`). On aarch64, FMA is baseline.
 - `-cbrt(bias)` is the f64 cube root rounded to f32. GCC folds libjxl's
   `-cbrtf(kOpsinAbsorbanceBias)` at compile time, correctly rounded.
 - The blur coefficients and the final `pow` come from the platform libm, which is glibc in CI
@@ -123,28 +128,67 @@ A unit test asserts this.
   never mix after XYB. The vertical pass runs row by row with per-column state. Its columns are
   independent, so the result matches libjxl's column strips.
 
+## Streaming and threads
+
+Each XYB plane (X, Y, B) is one sequential task, `plane_task`, which streams the five maps
+(`x1²`, `x2²`, `x1·x2`, `x1`, `x2`) through the blur by rows instead of holding whole blurred
+planes:
+
+- Step `s` (from 0 to `H + 3`) computes the products of row `s` and its horizontal pass, as
+  before, into a ring of 11 rows per map (row `y` in slot `y % 11`).
+- It then runs one vertical step over all columns of each map, with the per-column state of
+  `blur_cols`: output row `n = s - 4` reads rows `n - 6` and `n + 4` of the ring. A row above the
+  image adds nothing (the sum is the row below itself, not `0.0 +` it, which would turn -0.0 into
+  0.0); a row below the image adds 0.0. Slot `(s - 10) % 11` is never the slot `s % 11` just
+  written.
+- Row `n` of the five blurred maps then goes to the six f64 sums, pixel by pixel, as
+  `plane_norms` adds them; the norms end as before.
+
+So every value gets the same float operations in the same order, and each sum adds the pixels
+of its plane in the same order. The old whole-plane functions (`blur_cols`, `blur_plane`,
+`plane_norms`) stay in the tests as the oracle of `plane_task_matches_old`.
+
+A score uses `t = min(max(max_threads, 1), 8)` threads, the calling thread included, with
+`std::thread::scope`. Per scale:
+
+1. The downsample of the six linear planes for this scale, whole planes per task (an in-place
+   downsample cannot be split by rows), on up to `t` threads.
+2. `to_linear` (first scale only) and `to_xyb` in `t` bands of pixels.
+3. The three plane tasks on `k = min(t, 3)` threads; with fewer than three, one thread runs two
+   or three planes in turn.
+
+A scale below 4096 pixels runs on the calling thread. Any split gives the same bits: the pixel
+stages are per pixel, and each plane's sums stay in one task. More than 8 threads would add
+only stacks.
+
 ## Memory
 
 `Ssimulacra2::new` allocates everything once, checking `Limits::max_alloc` first. Each `score`
-reuses the buffers, and each scale downsamples in place.
+reuses the buffers, allocates nothing on the heap but the threads' own records, and each scale
+downsamples in place.
 
-| Buffer | Floats |
+| Buffer | Bytes |
 |---|---|
-| Linear RGB of both images | `6·W·H` |
-| XYB of both images | `6·W·H` |
-| Blurred `x1²`, `x2²`, `x1·x2`, `x1`, `x2` (one plane at a time) | `5·W·H` |
-| Blur temp | `W·H` |
-| Vertical blur state | `6·W` |
+| Linear RGB of both images | `24·W·H` |
+| XYB of both images | `24·W·H` |
+| Per plane task (`k` of them): the ring (5 maps x 11 rows), the vertical state (5 maps x 6 floats per column), the output row of each map and a product row | `364·W` |
+| Per thread past the first: a stack of 256 KiB, and 16 KiB for its records, guard page and thread-local storage | `278 528·(t - 1)` |
 
-The total is **`72·W·H + 24·W` bytes**, plus a 1 KiB table inside the struct:
+The total is **`48·W·H + 364·W·k + 278 528·(t - 1)` bytes**, with `t` and `k` as above, plus
+a 1 KiB table inside the struct. A plane task needs a few KiB of stack: its rows are on the heap.
+The 16 KiB per thread is an allowance for pages of 4 or 16 KiB; a system with 64 KiB pages
+uses more for each guard page. With one job in a phase (one thread, or a scale below 4096
+pixels) the score starts no thread and allocates nothing.
 
-| Size | Bytes |
-|---|---|
-| 640x360 | 16,604,160 (15.8 MiB) |
-| 1280x720 | 66,385,920 (63.3 MiB) |
-| 1920x1080 | 149,345,280 (142.4 MiB) |
+| Size | 1 thread | 8 threads or more |
+|---|---|---|
+| 640x360 | 11,292,160 (10.8 MiB) | 13,707,776 (13.1 MiB) |
+| 1280x720 | 44,702,720 (42.6 MiB) | 47,584,256 (45.4 MiB) |
+| 1920x1080 | 100,231,680 (95.6 MiB) | 103,579,136 (98.8 MiB) |
+| 2696x1080 | 140,741,984 (134.2 MiB) | 144,654,368 (138.0 MiB) |
 
-1920x1080 fits 160 MiB, and a unit test asserts it; the gate gives the scorer 200 MiB. libjxl's own
+1920x1080 fits 100 MiB with any thread count, and a unit test asserts it; the gate gives the
+scorer 138 MiB, the least whole MiB that holds 2696x1080 (`docs/reference.md`). libjxl's own
 peak is about 124 bytes per pixel.
 
 ## Tolerance

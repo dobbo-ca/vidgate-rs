@@ -218,8 +218,8 @@ revisions, file names, titles, locations, key strings, metadata values or error 
 The steps run one at a time and free their memory on return. Each gets `limits.max_alloc`; the
 AV1 step and the steps after it get it less the `unequal` and `items` paths the record already
 holds. The codecs strings take 16 bytes each. The `ftyp` check and the hashes allocate nothing.
-The reference checks take a fixed split of what is left (`docs/reference.md`, Memory): 840 MiB
-at the default caps and 1704 MiB with the full-resolution opt-in hold every source within
+The reference checks take a fixed split of what is left (`docs/reference.md`, Memory): 778 MiB
+at the default caps and 1483 MiB with the full-resolution opt-in hold every source within
 Level 5.1. The cancel flag is checked between the steps and inside every step.
 
 ## Tests

@@ -55,8 +55,8 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
 use std::sync::atomic::AtomicBool;
 use vidgate::{Image, Limits, Ssimulacra2};
 
-// Buffers for one frame size, allocated once: 72·W·H + 24·W bytes (142 MiB at 1080p).
-let mut scorer = Ssimulacra2::new(1920, 1080, &Limits::new(160 << 20))?;
+// Buffers for one frame size, allocated once: 48·W·H + 364·W bytes (96 MiB at 1080p).
+let mut scorer = Ssimulacra2::new(1920, 1080, &Limits::new(100 << 20))?;
 let cancel = AtomicBool::new(false);
 // Interleaved sRGB RGB, 8-bit (Image::Rgb8) or 16-bit (Image::Rgb16); reused for every pair.
 let score: f64 = scorer.score(Image::Rgb8(&reference), Image::Rgb8(&distorted), &cancel)?;

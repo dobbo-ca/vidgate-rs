@@ -7,8 +7,12 @@
 #![allow(clippy::excessive_precision)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{Scope, ScopedJoinHandle};
 
 use crate::{Error, Limits};
+
+#[cfg(target_arch = "x86_64")]
+use x86::run;
 
 /// One image of a pair: interleaved RGB, row-major with no padding, `3 * width * height`
 /// samples, sRGB-encoded (as the libjxl tool reads a PPM or PNG without colour chunks).
@@ -20,17 +24,52 @@ pub enum Image<'a> {
     Rgb16(&'a [u16]),
 }
 
-impl Image<'_> {
+impl<'a> Image<'a> {
     fn samples(&self) -> usize {
         match self {
             Image::Rgb8(d) => d.len(),
             Image::Rgb16(d) => d.len(),
         }
     }
+
+    /// Splits the first `n` pixels (all, if fewer) off the image.
+    fn split_front(&mut self, n: usize) -> Image<'a> {
+        let n = n.saturating_mul(3);
+        match self {
+            Image::Rgb8(d) => {
+                let all: &'a [u8] = *d;
+                let (front, back) = all.split_at(n.min(all.len()));
+                *d = back;
+                Image::Rgb8(front)
+            }
+            Image::Rgb16(d) => {
+                let all: &'a [u16] = *d;
+                let (front, back) = all.split_at(n.min(all.len()));
+                *d = back;
+                Image::Rgb16(front)
+            }
+        }
+    }
 }
 
+/// The most threads a score uses, the calling thread included: more would add only stacks.
+const MAX_THREADS: usize = 8;
+
+/// The stack of each thread a score starts. The tasks keep their rows on the heap and use a few
+/// KiB of stack.
+const STACK: usize = 256 << 10;
+
+/// What each thread a score starts takes besides its [`STACK`]: the records `std` allocates for
+/// it, its guard page and its thread-local storage. An allowance, not a measured size: it
+/// assumes pages of 4 or 16 KiB.
+const THREAD_EXTRA: usize = 16 << 10;
+
+/// Scales of fewer pixels run on the calling thread, where a thread costs more than it saves.
+/// The split never changes a value.
+const SMALL: usize = 64 * 64;
+
 /// The SSIMULACRA2 scorer for one frame size. It owns every buffer a score needs (about
-/// `72 * width * height` bytes, `docs/ssimulacra2.md`), allocated once by [`Ssimulacra2::new`] and
+/// `48 * width * height` bytes, `docs/ssimulacra2.md`), allocated once by [`Ssimulacra2::new`] and
 /// reused by every [`Ssimulacra2::score`].
 pub struct Ssimulacra2 {
     width: usize,
@@ -40,44 +79,43 @@ pub struct Ssimulacra2 {
     lin: [Vec<f32>; 2],
     /// Positive XYB of both images at the current scale, same layout.
     xyb: [Vec<f32>; 2],
-    /// One plane each: the blurred `x1*x1`, `x2*x2`, `x1*x2`, `x1` and `x2`.
-    planes: [Vec<f32>; 5],
-    /// The output of the horizontal blur pass.
-    temp: Vec<f32>,
-    /// The vertical pass state per column: the last two outputs of each of the three filters.
-    columns: Vec<[f32; 6]>,
+    /// The rows of each plane task; those past `min(threads, 3)` are empty.
+    bufs: [PlaneBufs; 3],
+    /// The threads a score uses, the calling thread included (`1..=MAX_THREADS`).
+    threads: usize,
     srgb8: [f32; 256],
     blur: Blur,
     neg_cbrt_bias: f32,
 }
 
 impl Ssimulacra2 {
-    /// The scorer for `width` x `height` pairs. Errors: [`Error::TooSmall`] below 8x8,
-    /// [`Error::LimitExceeded`] when the buffers would pass `limits.max_alloc`.
+    /// The scorer for `width` x `height` pairs, whose scores use `limits.max_threads` threads
+    /// (0 is read as 1, more than 8 as 8). Errors: [`Error::TooSmall`] below 8x8,
+    /// [`Error::LimitExceeded`] when the buffers and thread stacks would pass `limits.max_alloc`.
     pub fn new(width: usize, height: usize, limits: &Limits) -> Result<Self, Error> {
         if width < 8 || height < 8 {
             return Err(Error::TooSmall);
         }
-        let bytes = alloc_bytes(width, height).ok_or(Error::LimitExceeded)?;
+        let threads = limits.max_threads.clamp(1, MAX_THREADS);
+        let bytes = alloc_bytes(width, height, threads).ok_or(Error::LimitExceeded)?;
         if bytes > limits.max_alloc {
             return Err(Error::LimitExceeded);
         }
-        // Cannot overflow: alloc_bytes checked 72 * width * height.
+        // Cannot overflow: alloc_bytes checked 48 * width * height.
         let p = width * height;
+        let tasks = threads.min(3);
+        let task_width = |i: usize| if i < tasks { width } else { 0 };
         Ok(Self {
             width,
             height,
             lin: [zeroed(3 * p, 0.0)?, zeroed(3 * p, 0.0)?],
             xyb: [zeroed(3 * p, 0.0)?, zeroed(3 * p, 0.0)?],
-            planes: [
-                zeroed(p, 0.0)?,
-                zeroed(p, 0.0)?,
-                zeroed(p, 0.0)?,
-                zeroed(p, 0.0)?,
-                zeroed(p, 0.0)?,
+            bufs: [
+                PlaneBufs::new(task_width(0))?,
+                PlaneBufs::new(task_width(1))?,
+                PlaneBufs::new(task_width(2))?,
             ],
-            temp: zeroed(p, 0.0)?,
-            columns: zeroed(width, [0.0; 6])?,
+            threads,
             srgb8: std::array::from_fn(|i| srgb_to_linear(i as f32 * INV_255)),
             blur: recursive_gaussian(1.5),
             // libjxl's -cbrtf(bias) is folded at compile time (correctly rounded); the f64 cube
@@ -89,7 +127,8 @@ impl Ssimulacra2 {
     /// The SSIMULACRA2 score of `distorted` against `reference` (not symmetric): 100 for
     /// identical images, lower for worse, unbounded below. Errors: [`Error::SizeMismatch`] when
     /// an image does not hold `3 * width * height` samples, [`Error::Cancelled`] when `cancel`
-    /// is set (checked between steps).
+    /// is set (checked between steps and every 64 rows), [`Error::LimitExceeded`] when the OS
+    /// refuses a thread.
     pub fn score(
         &mut self,
         reference: Image<'_>,
@@ -97,17 +136,30 @@ impl Ssimulacra2 {
         cancel: &AtomicBool,
     ) -> Result<f64, Error> {
         #[cfg(target_arch = "x86_64")]
-        if let Some(got) = x86::score(self, reference, distorted, cancel) {
-            return got;
-        }
-        self.score_body(reference, distorted, cancel)
+        let fma = x86::available();
+        #[cfg(not(target_arch = "x86_64"))]
+        let fma = false;
+        self.score_with(fma, reference, distorted, cancel)
     }
 
-    /// The body of [`Ssimulacra2::score`], inlined into each kernel with the helpers below, so
-    /// each kernel compiles all of it with its own target features.
+    /// [`Ssimulacra2::score`], with the FMA kernel when `fma` is set and the CPU has FMA.
+    fn score_with(
+        &mut self,
+        fma: bool,
+        reference: Image<'_>,
+        distorted: Image<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<f64, Error> {
+        self.score_body(fma, reference, distorted, cancel)
+    }
+
+    /// The body of [`Ssimulacra2::score`]. Per scale: the downsample (whole planes, one task
+    /// each), then `to_linear` (first scale) and `to_xyb` in bands of pixels, then one task per
+    /// XYB plane. Each task runs through [`run`], on the calling thread or a new one.
     #[inline(always)]
     fn score_body(
         &mut self,
+        fma: bool,
         reference: Image<'_>,
         distorted: Image<'_>,
         cancel: &AtomicBool,
@@ -122,16 +174,14 @@ impl Ssimulacra2 {
             height,
             lin,
             xyb,
-            planes,
-            temp,
-            columns,
+            bufs,
+            threads,
             srgb8,
             blur,
             neg_cbrt_bias,
         } = self;
-        for (img, l) in [reference, distorted].into_iter().zip(lin.iter_mut()) {
-            to_linear(img, srgb8, l, p0);
-        }
+        let (lut, b, bias, threads) = (&*srgb8, &*blur, *neg_cbrt_bias, *threads);
+        let split = |p: usize| if p < SMALL { 1 } else { threads };
         let mut norms = [Norms::default(); 6];
         let mut count = 0;
         let (mut w, mut h) = (*width, *height);
@@ -142,53 +192,50 @@ impl Ssimulacra2 {
             }
             check(cancel)?;
             if scale > 0 {
-                for l in lin.iter_mut() {
-                    for plane in l.chunks_mut(p0) {
-                        downsample(plane, w, h);
-                    }
-                }
+                let mut six = planes(lin, p0, w * h);
+                let size = 6usize.div_ceil(split(w * h));
+                let jobs = six.chunks_mut(size).map(|g| DownJob(g, w, h));
+                parallel(fma, jobs, |()| {})?;
                 w = w.div_ceil(2);
                 h = h.div_ceil(2);
             }
             let p = w * h;
-            for (l, x) in lin.iter().zip(xyb.iter_mut()) {
-                to_xyb(l, x, p0, p, *neg_cbrt_bias);
-            }
+            let t = split(p);
+            let n = p.div_ceil(t);
+            let mut lin_rest = planes(lin, p0, p);
+            let mut xyb_rest = planes(xyb, p0, p);
+            let mut imgs = (scale == 0).then_some([reference, distorted]);
+            let bands = (0..t).map(|_| {
+                let img = imgs.as_mut().map(|i| split_images(i, n));
+                let l = lin_rest.each_mut().map(|s| split_front(s, n));
+                let x = xyb_rest.each_mut().map(|s| split_front(s, n));
+                BandJob(img, lut, l, x, bias)
+            });
+            parallel(fma, bands, |()| {})?;
             let [xa, xb] = xyb.each_ref();
-            for (c, (x1, x2)) in xa.chunks(p0).zip(xb.chunks(p0)).enumerate() {
-                check(cancel)?;
-                let (x1, x2) = (&x1[..p], &x2[..p]);
-                {
-                    let [s11, s22, s12, mu1, mu2] = planes.each_mut();
-                    let outs = s11
-                        .iter_mut()
-                        .zip(s22.iter_mut())
-                        .zip(s12.iter_mut())
-                        .zip(mu1.iter_mut().zip(mu2.iter_mut()));
-                    for ((&a, &b), (((o11, o22), o12), (m1, m2))) in x1.iter().zip(x2).zip(outs) {
-                        *o11 = a * a;
-                        *o22 = b * b;
-                        *o12 = a * b;
-                        *m1 = a;
-                        *m2 = b;
+            let mut pairs = xa.chunks_exact(p0).zip(xb.chunks_exact(p0));
+            let chans: [(&[f32], &[f32]); 3] = std::array::from_fn(|_| {
+                let (r, d) = pairs.next().unwrap_or_default();
+                (head(r, p), head(d, p))
+            });
+            let (xs, k) = (&chans, t.min(3));
+            let tasks = bufs
+                .iter_mut()
+                .take(k)
+                .enumerate()
+                .map(|(j, pb)| PlaneJob(b, xs, w, j, k, pb, cancel));
+            let mut got = [None; 3];
+            parallel(fma, tasks, |r: [Option<PlaneNorms>; 3]| {
+                for (g, r) in got.iter_mut().zip(r) {
+                    if r.is_some() {
+                        *g = r;
                     }
                 }
-                for buf in planes.iter_mut() {
-                    blur_plane(blur, &mut buf[..p], &mut temp[..p], w, columns);
-                }
-                let [s11, s22, s12, mu1, mu2] = planes.each_ref();
-                let (ssim, edge) = plane_norms(
-                    x1,
-                    x2,
-                    &mu1[..p],
-                    &mu2[..p],
-                    &s11[..p],
-                    &s22[..p],
-                    &s12[..p],
-                );
-                slot.ssim[2 * c] = ssim[0];
-                slot.ssim[2 * c + 1] = ssim[1];
-                slot.edge[4 * c..4 * c + 4].copy_from_slice(&edge);
+            })?;
+            let (ssims, _) = slot.ssim.as_chunks_mut::<2>();
+            let (edges, _) = slot.edge.as_chunks_mut::<4>();
+            for ((s, e), v) in ssims.iter_mut().zip(edges.iter_mut()).zip(got) {
+                (*s, *e) = v.unwrap_or_default();
             }
             count += 1;
         }
@@ -202,9 +249,8 @@ impl Ssimulacra2 {
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::sync::OnceLock;
-    use std::sync::atomic::AtomicBool;
 
-    use super::{Error, Image, Ssimulacra2};
+    use super::Job;
 
     /// FMA is usable and the plain code is not forced. `is_x86_feature_detected!("fma")` is true
     /// only when the OS saves the AVX state.
@@ -216,37 +262,187 @@ mod x86 {
         })
     }
 
-    /// The score with the FMA kernel; `None` when it is not [`available`].
+    /// Runs `job` inside [`with_fma`] when `fma` is set and FMA is [`available`], else as it is.
+    /// Every task goes through here on its own thread: a thread does not inherit the target
+    /// features of the function that starts it.
     #[allow(unsafe_code)]
-    pub(super) fn score(
-        s: &mut Ssimulacra2,
-        reference: Image<'_>,
-        distorted: Image<'_>,
-        cancel: &AtomicBool,
-    ) -> Option<Result<f64, Error>> {
-        if !available() {
-            return None;
+    #[inline(always)]
+    pub(super) fn run<J: Job>(fma: bool, job: J) -> J::Out {
+        if fma && available() {
+            // SAFETY: `available` detected `fma`, the only feature `with_fma` enables.
+            unsafe { with_fma(job) }
+        } else {
+            job.go()
         }
-        // SAFETY: `available` detected `fma`, the only feature `score_fma` enables.
-        Some(unsafe { score_fma(s, reference, distorted, cancel) })
     }
 
+    /// `job`, compiled with FMA: [`Job::go`] and the helpers it calls are `#[inline(always)]`.
     #[target_feature(enable = "fma")]
-    fn score_fma(
-        s: &mut Ssimulacra2,
-        reference: Image<'_>,
-        distorted: Image<'_>,
-        cancel: &AtomicBool,
-    ) -> Result<f64, Error> {
-        s.score_body(reference, distorted, cancel)
+    fn with_fma<J: Job>(job: J) -> J::Out {
+        job.go()
     }
 }
 
-/// Bytes the buffers of a `width` x `height` scorer take: 18 planes of f32 (linear RGB and XYB
-/// of both images, five blurred planes and the blur temp) and 24 bytes of blur state per column.
-pub(crate) fn alloc_bytes(width: usize, height: usize) -> Option<usize> {
-    let p = width.checked_mul(height)?;
-    p.checked_mul(72)?.checked_add(width.checked_mul(24)?)
+/// Runs `job`: on other architectures FMA is baseline (aarch64) or not used.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn run<J: Job>(_fma: bool, job: J) -> J::Out {
+    job.go()
+}
+
+/// A task of a score, run through [`run`]. Each `go` is `#[inline(always)]`, so it compiles into
+/// the FMA trampoline with all it calls; a closure would not, since its body is a function of
+/// its own.
+trait Job {
+    type Out;
+    fn go(self) -> Self::Out;
+}
+
+/// The downsample of some planes, `w` x `h`: [`down_work`].
+struct DownJob<'a, 'b>(&'a mut [&'b mut [f32]], usize, usize);
+
+impl Job for DownJob<'_, '_> {
+    type Out = Result<(), Error>;
+    #[inline(always)]
+    fn go(self) -> Self::Out {
+        let DownJob(planes, w, h) = self;
+        down_work(planes, w, h)
+    }
+}
+
+/// One band of pixels: [`band`].
+struct BandJob<'a>(
+    Option<[Image<'a>; 2]>,
+    &'a [f32; 256],
+    [&'a mut [f32]; 6],
+    [&'a mut [f32]; 6],
+    f32,
+);
+
+impl Job for BandJob<'_> {
+    type Out = Result<(), Error>;
+    #[inline(always)]
+    fn go(self) -> Self::Out {
+        let BandJob(img, lut, lin, xyb, bias) = self;
+        band(img, lut, lin, xyb, bias)
+    }
+}
+
+/// Plane task `j` of `k`: [`plane_work`].
+struct PlaneJob<'a>(
+    &'a Blur,
+    &'a [(&'a [f32], &'a [f32]); 3],
+    usize,
+    usize,
+    usize,
+    &'a mut PlaneBufs,
+    &'a AtomicBool,
+);
+
+impl Job for PlaneJob<'_> {
+    type Out = Result<[Option<PlaneNorms>; 3], Error>;
+    #[inline(always)]
+    fn go(self) -> Self::Out {
+        let PlaneJob(b, xs, w, j, k, bufs, cancel) = self;
+        plane_work(b, xs, w, j, k, bufs, cancel)
+    }
+}
+
+/// Runs each job through [`run`]: the first on the calling thread, the next ones (at most
+/// `MAX_THREADS - 1`) each on a new thread, any left after them on the calling thread; each
+/// result goes to `merge`. Errors: the first a job returns, or [`Error::LimitExceeded`] when
+/// the OS refuses a thread. A single job opens no scope, so it allocates nothing.
+fn parallel<J, R>(
+    fma: bool,
+    jobs: impl Iterator<Item = J>,
+    mut merge: impl FnMut(R),
+) -> Result<(), Error>
+where
+    J: Job<Out = Result<R, Error>> + Send,
+    R: Send,
+{
+    let mut jobs = jobs.peekable();
+    let Some(first) = jobs.next() else {
+        return Ok(());
+    };
+    if jobs.peek().is_none() {
+        merge(run(fma, first)?);
+        return Ok(());
+    }
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let mut handles: [Option<ScopedJoinHandle<'_, Result<R, Error>>>; MAX_THREADS - 1] =
+            std::array::from_fn(|_| None);
+        for (h, job) in handles.iter_mut().zip(jobs.by_ref()) {
+            *h = Some(spawn(scope, fma, job)?);
+        }
+        for job in std::iter::once(first).chain(jobs) {
+            merge(run(fma, job)?);
+        }
+        for h in handles.into_iter().flatten() {
+            merge(join(h)?);
+        }
+        Ok(())
+    })
+}
+
+/// Starts `job` through [`run`] on a new thread of `scope` with a [`STACK`] stack.
+fn spawn<'s, J>(
+    scope: &'s Scope<'s, '_>,
+    fma: bool,
+    job: J,
+) -> Result<ScopedJoinHandle<'s, J::Out>, Error>
+where
+    J: Job + Send + 's,
+    J::Out: Send + 's,
+{
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn_scoped(scope, move || run(fma, job))
+        .map_err(|_| Error::LimitExceeded)
+}
+
+/// The result of a task; a panic (no task has a path to one) is [`Error::LimitExceeded`].
+fn join<R>(h: ScopedJoinHandle<'_, Result<R, Error>>) -> Result<R, Error> {
+    h.join().unwrap_or(Err(Error::LimitExceeded))
+}
+
+/// Bytes a `width` x `height` scorer with `threads` threads takes: 12 planes of f32 (linear RGB
+/// and XYB of both images), the rows of each plane task (`min(t, 3)` of them, 91 floats per
+/// column: [`PlaneBufs`]) and a [`STACK`] and [`THREAD_EXTRA`] for each thread past the first,
+/// with `t = threads.clamp(1, 8)`.
+pub(crate) fn alloc_bytes(width: usize, height: usize, threads: usize) -> Option<usize> {
+    let t = threads.clamp(1, MAX_THREADS);
+    let images = width.checked_mul(height)?.checked_mul(48)?;
+    let tasks = width.checked_mul(364)?.checked_mul(t.min(3))?;
+    let stacks = (t - 1) * (STACK + THREAD_EXTRA);
+    images.checked_add(tasks)?.checked_add(stacks)
+}
+
+/// The first `p` values of the six planes of `v` (three per image, `p0` values each).
+fn planes(v: &mut [Vec<f32>; 2], p0: usize, p: usize) -> [&mut [f32]; 6] {
+    let [a, b] = v;
+    let all = a.chunks_exact_mut(p0).chain(b.chunks_exact_mut(p0));
+    let mut it = all.map(|c| c.get_mut(..p).unwrap_or_default());
+    std::array::from_fn(|_| it.next().unwrap_or_default())
+}
+
+/// Splits the first `n` values (all, if fewer) off `s`.
+fn split_front<'a>(s: &mut &'a mut [f32], n: usize) -> &'a mut [f32] {
+    let all = std::mem::take(s);
+    let mid = n.min(all.len());
+    let (front, back) = all.split_at_mut(mid);
+    *s = back;
+    front
+}
+
+/// Splits the first `n` pixels (all, if fewer) off each image.
+fn split_images<'a>(imgs: &mut [Image<'a>; 2], n: usize) -> [Image<'a>; 2] {
+    imgs.each_mut().map(|i| i.split_front(n))
+}
+
+/// The first `p` values of `v` (all of them, if fewer).
+fn head(v: &[f32], p: usize) -> &[f32] {
+    v.get(..p).unwrap_or(v)
 }
 
 fn zeroed<T: Clone>(n: usize, v: T) -> Result<Vec<T>, Error> {
@@ -254,6 +450,17 @@ fn zeroed<T: Clone>(n: usize, v: T) -> Result<Vec<T>, Error> {
     out.try_reserve_exact(n).map_err(|_| Error::LimitExceeded)?;
     out.resize(n, v);
     Ok(out)
+}
+
+/// Five zeroed vectors of `n` values.
+fn five<T: Clone>(n: usize, v: T) -> Result<[Vec<T>; 5], Error> {
+    Ok([
+        zeroed(n, v.clone())?,
+        zeroed(n, v.clone())?,
+        zeroed(n, v.clone())?,
+        zeroed(n, v.clone())?,
+        zeroed(n, v)?,
+    ])
 }
 
 fn check(cancel: &AtomicBool) -> Result<(), Error> {
@@ -308,11 +515,8 @@ fn srgb_to_linear(x: f32) -> f32 {
 }
 
 #[inline(always)]
-fn to_linear(img: Image<'_>, lut: &[f32; 256], lin: &mut [f32], p0: usize) {
-    let mut planes = lin.chunks_exact_mut(p0);
-    let (Some(r), Some(g), Some(b)) = (planes.next(), planes.next(), planes.next()) else {
-        return;
-    };
+fn to_linear(img: Image<'_>, lut: &[f32; 256], lin: &mut [&mut [f32]; 3]) {
+    let [r, g, b] = lin;
     let outs = r.iter_mut().zip(g.iter_mut().zip(b.iter_mut()));
     match img {
         Image::Rgb8(d) => {
@@ -387,24 +591,38 @@ fn xyb_pixel(r: f32, g: f32, b: f32, neg_cbrt_bias: f32) -> [f32; 3] {
 }
 
 #[inline(always)]
-fn to_xyb(lin: &[f32], xyb: &mut [f32], p0: usize, p: usize, neg_cbrt_bias: f32) {
-    let mut src = lin.chunks_exact(p0);
-    let mut dst = xyb.chunks_exact_mut(p0);
-    let (Some(r), Some(g), Some(b), Some(xo), Some(yo), Some(bo)) = (
-        src.next(),
-        src.next(),
-        src.next(),
-        dst.next(),
-        dst.next(),
-        dst.next(),
-    ) else {
-        return;
-    };
-    let ins = r.iter().zip(g.iter().zip(b));
+fn to_xyb(lin: &[&mut [f32]; 3], xyb: [&mut [f32]; 3], neg_cbrt_bias: f32) {
+    let [r, g, b] = lin;
+    let [xo, yo, bo] = xyb;
+    let ins = r.iter().zip(g.iter().zip(b.iter()));
     let outs = xo.iter_mut().zip(yo.iter_mut().zip(bo.iter_mut()));
-    for ((&r, (&g, &b)), (xo, (yo, bo))) in ins.zip(outs).take(p) {
+    for ((&r, (&g, &b)), (xo, (yo, bo))) in ins.zip(outs) {
         [*xo, *yo, *bo] = xyb_pixel(r, g, b, neg_cbrt_bias);
     }
+}
+
+/// One band of pixels of both images: linear RGB from the samples when `img` is set (the first
+/// scale), then XYB. `lin` and `xyb` hold the band of each plane, three per image.
+#[inline(always)]
+fn band(
+    img: Option<[Image<'_>; 2]>,
+    lut: &[f32; 256],
+    lin: [&mut [f32]; 6],
+    xyb: [&mut [f32]; 6],
+    bias: f32,
+) -> Result<(), Error> {
+    let [r0, g0, b0, r1, g1, b1] = lin;
+    let [x0, y0, z0, x1, y1, z1] = xyb;
+    let imgs = img.map_or([None, None], |[a, b]| [Some(a), Some(b)]);
+    let lins = [[r0, g0, b0], [r1, g1, b1]];
+    let xybs = [[x0, y0, z0], [x1, y1, z1]];
+    for ((img, mut lin), xyb) in imgs.into_iter().zip(lins).zip(xybs) {
+        if let Some(img) = img {
+            to_linear(img, lut, &mut lin);
+        }
+        to_xyb(&lin, xyb, bias);
+    }
+    Ok(())
 }
 
 // ---- Downsampling (tools/ssimulacra2.cc Downsample, 2x2) ----
@@ -430,6 +648,15 @@ fn downsample(plane: &mut [f32], w: usize, h: usize) {
             }
         }
     }
+}
+
+/// Downsamples each of `planes`, `w` x `h`, in place for the next scale.
+#[inline(always)]
+fn down_work(planes: &mut [&mut [f32]], w: usize, h: usize) -> Result<(), Error> {
+    for plane in planes {
+        downsample(plane, w, h);
+    }
+    Ok(())
 }
 
 // ---- Recursive Gaussian, sigma 1.5 (tools/gauss_blur.cc) ----
@@ -655,7 +882,8 @@ fn vstep(b: &Blur, s: &mut [f32; 6], sum: f32) -> f32 {
 
 /// `FastGaussianVertical`, row by row with per-column state (the columns are independent, so
 /// libjxl's column strips give the same values). Rows above the image add nothing; a missing
-/// row below adds 0.0 to the row above.
+/// row below adds 0.0 to the row above. The test oracle of [`col_step`].
+#[cfg(test)]
 #[inline(always)]
 fn blur_cols(b: &Blur, inp: &[f32], out: &mut [f32], w: usize, columns: &mut [[f32; 6]]) {
     let h = inp.len() / w;
@@ -685,13 +913,173 @@ fn blur_cols(b: &Blur, inp: &[f32], out: &mut [f32], w: usize, columns: &mut [[f
     }
 }
 
-/// `FastGaussian` of a `w`-wide plane in place: rows into `temp`, then columns back.
+/// `FastGaussian` of a `w`-wide plane in place: rows into `temp`, then columns back. The test
+/// oracle of [`plane_task`].
+#[cfg(test)]
 #[inline(always)]
 fn blur_plane(b: &Blur, buf: &mut [f32], temp: &mut [f32], w: usize, columns: &mut [[f32; 6]]) {
     for (src, dst) in buf.chunks(w).zip(temp.chunks_mut(w)) {
         blur_row(b, src, dst);
     }
     blur_cols(b, temp, buf, w, columns);
+}
+
+/// [`vstep`] of each column, with its input sum.
+#[inline(always)]
+fn vcols(b: &Blur, st: &mut [[f32; 6]], out: &mut [f32], sums: impl Iterator<Item = f32>) {
+    for ((s, o), sum) in st.iter_mut().zip(out.iter_mut()).zip(sums) {
+        *o = vstep(b, s, sum);
+    }
+}
+
+/// One row `n` of `blur_cols` for one map, over `w` columns: `top` and `bottom` are the
+/// horizontal pass rows `n - 6` and `n + 4`, when the image has them; `out` gets row `n`.
+#[inline(always)]
+fn col_step(
+    b: &Blur,
+    top: Option<&[f32]>,
+    bottom: Option<&[f32]>,
+    st: &mut [[f32; 6]],
+    out: &mut [f32],
+    w: usize,
+) {
+    match (top, bottom) {
+        (Some(t), Some(u)) => vcols(b, st, out, t.iter().zip(u).map(|(&t, &u)| t + u)),
+        // `u` itself, not `0.0 + u`, which turns -0.0 into 0.0.
+        (None, Some(u)) => vcols(b, st, out, u.iter().copied()),
+        (Some(t), None) => vcols(b, st, out, t.iter().map(|&t| t + 0.0)),
+        (None, None) => vcols(b, st, out, std::iter::repeat_n(0.0, w)),
+    }
+}
+
+/// Rows of the horizontal pass a plane task keeps per map: the vertical pass of row `n` reads
+/// rows `n - 6` and `n + 4`, so 11 rows are live, row `y` in slot `y % RING`.
+const RING: usize = 11;
+
+/// The rows of one plane task, for the five maps in the order `x1*x1`, `x2*x2`, `x1*x2`, `x1`,
+/// `x2`: `91 * width` floats in all.
+#[derive(Default)]
+struct PlaneBufs {
+    /// The horizontal pass of the last [`RING`] rows.
+    ring: [Vec<f32>; 5],
+    /// The vertical pass state per column: the last two outputs of each of the three filters.
+    state: [Vec<[f32; 6]>; 5],
+    /// The vertical pass output of the current row.
+    out: [Vec<f32>; 5],
+    /// A product row before its horizontal pass.
+    prod: Vec<f32>,
+}
+
+impl PlaneBufs {
+    /// The rows for planes up to `width` wide; none for width 0.
+    fn new(width: usize) -> Result<Self, Error> {
+        Ok(Self {
+            ring: five(RING * width, 0.0)?,
+            state: five(width, [0.0; 6])?,
+            out: five(width, 0.0)?,
+            prod: zeroed(width, 0.0)?,
+        })
+    }
+}
+
+/// The norms of one plane: the SSIM 1-norm and 4-norm, then the artifact and detail-lost ones.
+type PlaneNorms = ([f64; 2], [f64; 4]);
+
+/// Row `y` of a `w`-wide plane, if it has one.
+#[inline(always)]
+fn row(v: &[f32], w: usize, y: usize) -> Option<&[f32]> {
+    v.get(y * w..(y + 1) * w)
+}
+
+/// Row `y` of both planes, if they have one.
+#[inline(always)]
+fn rows<'a>(a: &'a [f32], b: &'a [f32], w: usize, y: usize) -> Option<(&'a [f32], &'a [f32])> {
+    row(a, w, y).zip(row(b, w, y))
+}
+
+/// `a * b` per value, into `out`, which is returned.
+#[inline(always)]
+fn product<'a>(a: &[f32], b: &[f32], out: &'a mut [f32]) -> &'a [f32] {
+    for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+        *o = a * b;
+    }
+    out
+}
+
+/// The norms of one XYB plane, `w` wide (`x1` of the reference, `x2` of the distorted image):
+/// `blur_plane` of the five maps then `plane_norms`, streamed by rows. Step `s` runs the
+/// horizontal pass of row `s` into the ring, the vertical pass of row `s - 4` (from rows
+/// `s - 10` and `s`) and adds row `s - 4` to the sums, so each value gets the same float
+/// operations in the same order, and each sum adds its pixels in the same order.
+#[inline(always)]
+fn plane_task(
+    b: &Blur,
+    x1: &[f32],
+    x2: &[f32],
+    w: usize,
+    bufs: &mut PlaneBufs,
+    cancel: &AtomicBool,
+) -> Result<PlaneNorms, Error> {
+    for s in bufs.state.iter_mut() {
+        s.fill([0.0; 6]);
+    }
+    let prod = bufs.prod.get_mut(..w).unwrap_or_default();
+    let h = x1.len() / w;
+    let mut acc = [0.0f64; 6];
+    for step in 0..h + 4 {
+        if step.is_multiple_of(64) {
+            check(cancel)?;
+        }
+        if let Some((r1, r2)) = rows(x1, x2, w, step) {
+            let slot = step % RING;
+            for (m, ring) in bufs.ring.iter_mut().enumerate() {
+                let src = match m {
+                    0 => product(r1, r1, prod),
+                    1 => product(r2, r2, prod),
+                    2 => product(r1, r2, prod),
+                    3 => r1,
+                    _ => r2,
+                };
+                if let Some(dst) = ring.get_mut(slot * w..(slot + 1) * w) {
+                    blur_row(b, src, dst);
+                }
+            }
+        }
+        // Slot `(step - 10) % RING` is never the slot just written, `step % RING`.
+        let top = step.checked_sub(10).map(|y| y % RING);
+        let bottom = (step < h).then_some(step % RING);
+        let maps = bufs.ring.iter().zip(&mut bufs.state).zip(&mut bufs.out);
+        for ((ring, st), out) in maps {
+            let t = top.and_then(|y| row(ring, w, y));
+            let u = bottom.and_then(|y| row(ring, w, y));
+            col_step(b, t, u, st, out, w);
+        }
+        if let Some((r1, r2)) = step.checked_sub(4).and_then(|y| rows(x1, x2, w, y)) {
+            norms_row(r1, r2, &bufs.out, &mut acc);
+        }
+    }
+    Ok(finish(acc, x1.len()))
+}
+
+/// Plane task `j` of `k`: each plane `c` of `planes` with `c % k == j`, in order.
+#[inline(always)]
+fn plane_work(
+    b: &Blur,
+    planes: &[(&[f32], &[f32]); 3],
+    w: usize,
+    j: usize,
+    k: usize,
+    bufs: &mut PlaneBufs,
+    cancel: &AtomicBool,
+) -> Result<[Option<PlaneNorms>; 3], Error> {
+    let mut out = [None; 3];
+    for (c, (o, &(x1, x2))) in out.iter_mut().zip(planes).enumerate() {
+        if c % k == j {
+            check(cancel)?;
+            *o = Some(plane_task(b, x1, x2, w, bufs, cancel)?);
+        }
+    }
+    Ok(out)
 }
 
 // ---- Maps, norms and score (tools/ssimulacra2.cc) ----
@@ -714,6 +1102,8 @@ fn quartic(mut x: f64) -> f64 {
 }
 
 /// `SSIMMap` and `EdgeDiffMap` of one plane, in one pass (separate accumulators, row-major).
+/// The test oracle of [`norms_row`] and [`finish`].
+#[cfg(test)]
 #[inline(always)]
 fn plane_norms(
     x1: &[f32],
@@ -765,6 +1155,62 @@ fn plane_norms(
             (one_per_pixels * e[1]).sqrt().sqrt(),
             one_per_pixels * e[2],
             (one_per_pixels * e[3]).sqrt().sqrt(),
+        ],
+    )
+}
+
+/// `SSIMMap` and `EdgeDiffMap` of one row: each pixel's terms added to the sums `acc` (SSIM
+/// 1-norm and 4-norm, artifact 1-norm and 4-norm, detail lost 1-norm and 4-norm), with `maps`
+/// the blurred rows in the order of [`PlaneBufs`].
+#[inline(always)]
+fn norms_row(x1: &[f32], x2: &[f32], maps: &[Vec<f32>; 5], acc: &mut [f64; 6]) {
+    let [s11, s22, s12, mu1, mu2] = maps;
+    let [s0, s1, e0, e1, e2, e3] = acc;
+    let sigmas = s11.iter().zip(s22).zip(s12);
+    for (((&a, &b), (&m1, &m2)), ((&v11, &v22), &v12)) in
+        x1.iter().zip(x2).zip(mu1.iter().zip(mu2)).zip(sigmas)
+    {
+        let mu11 = m1 * m1;
+        let mu22 = m2 * m2;
+        let mu12 = m1 * m2;
+        let num_m = (1.0f64 - f64::from((m1 - m2) * (m1 - m2))) as f32;
+        let num_s = 2.0f32 * (v12 - mu12) + C2;
+        let denom_s = (v11 - mu11) + (v22 - mu22) + C2;
+        // std::max(d, 0.0) keeps a NaN; so do these ifs.
+        let mut d = 1.0f64 - f64::from(num_m * num_s / denom_s);
+        if d < 0.0 {
+            d = 0.0;
+        }
+        *s0 += d;
+        *s1 += quartic(d);
+        let d1 = (1.0f64 + f64::from((b - m2).abs())) / (1.0 + f64::from((a - m1).abs())) - 1.0;
+        let mut artifact = d1;
+        if artifact < 0.0 {
+            artifact = 0.0;
+        }
+        *e0 += artifact;
+        *e1 += quartic(artifact);
+        let mut detail_lost = -d1;
+        if detail_lost < 0.0 {
+            detail_lost = 0.0;
+        }
+        *e2 += detail_lost;
+        *e3 += quartic(detail_lost);
+    }
+}
+
+/// The norms of a plane from the sums of [`norms_row`] over its `pixels` pixels.
+#[inline(always)]
+fn finish(acc: [f64; 6], pixels: usize) -> PlaneNorms {
+    let [s0, s1, e0, e1, e2, e3] = acc;
+    let one_per_pixels = 1.0 / pixels as f64;
+    (
+        [one_per_pixels * s0, (one_per_pixels * s1).sqrt().sqrt()],
+        [
+            one_per_pixels * e0,
+            (one_per_pixels * e1).sqrt().sqrt(),
+            one_per_pixels * e2,
+            (one_per_pixels * e3).sqrt().sqrt(),
         ],
     )
 }
@@ -914,21 +1360,74 @@ mod tests {
 
     #[test]
     fn limits_are_checked_before_allocating() {
-        let bytes = alloc_bytes(64, 48).unwrap();
-        assert_eq!(bytes, 72 * 64 * 48 + 24 * 64);
-        let tight = Limits::new(bytes);
-        assert!(Ssimulacra2::new(64, 48, &tight).is_ok());
-        let under = Limits::new(bytes - 1);
-        assert_eq!(
-            Ssimulacra2::new(64, 48, &under).err(),
-            Some(Error::LimitExceeded)
-        );
+        for threads in [0, 1, 2, 3, 4, 7, 8, 9, usize::MAX] {
+            let t = threads.clamp(1, 8);
+            let want = 48 * 64 * 48 + 364 * 64 * t.min(3) + (t - 1) * (272 << 10);
+            let bytes = alloc_bytes(64, 48, threads).unwrap();
+            assert_eq!(bytes, want, "{threads} thread(s)");
+            let limits = |max_alloc| Limits {
+                max_alloc,
+                max_threads: threads,
+            };
+            assert!(Ssimulacra2::new(64, 48, &limits(bytes)).is_ok());
+            assert_eq!(
+                Ssimulacra2::new(64, 48, &limits(bytes - 1)).err(),
+                Some(Error::LimitExceeded)
+            );
+        }
         assert_eq!(
             Ssimulacra2::new(usize::MAX, 8, &ROOMY).err(),
             Some(Error::LimitExceeded)
         );
-        // 1080p fits 160 MiB (the gate's part is 200).
-        assert!(alloc_bytes(1920, 1080).unwrap() <= 160 << 20);
+        // 1080p fits 100 MiB with any thread count (the gate's part is 138).
+        assert!(alloc_bytes(1920, 1080, usize::MAX).unwrap() <= 100 << 20);
+    }
+
+    /// The streamed plane task gives the norms of the whole-plane blur of the five maps and
+    /// `plane_norms`, bit for bit, on random planes with exact zeros, negative zeros and values
+    /// near 1, in rows narrower than its buffers and as wide.
+    #[test]
+    fn plane_task_matches_old() {
+        let b = recursive_gaussian(1.5);
+        let no = AtomicBool::new(false);
+        let mut seed = 9u32;
+        let mut value = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match seed >> 28 {
+                0 => 0.0f32,
+                1 => -0.0,
+                2 => 1.0 - f32::EPSILON * (seed & 0xff) as f32,
+                _ => (seed >> 8) as f32 / (1u32 << 24) as f32,
+            }
+        };
+        let mul = |a: &[f32], c: &[f32]| -> Vec<f32> {
+            a.iter().zip(c).map(|(x, y)| x * y).collect()
+        };
+        let mut bufs = PlaneBufs::new(321).unwrap();
+        for w in (4..=40).step_by(3).chain([97, 321]) {
+            for h in (4..=24).step_by(5).chain([61]) {
+                let p = w * h;
+                let x1: Vec<f32> = (0..p).map(|_| value()).collect();
+                let x2: Vec<f32> = (0..p).map(|_| value()).collect();
+                let got = plane_task(&b, &x1, &x2, w, &mut bufs, &no).unwrap();
+                let mut maps = [
+                    mul(&x1, &x1),
+                    mul(&x2, &x2),
+                    mul(&x1, &x2),
+                    x1.clone(),
+                    x2.clone(),
+                ];
+                let mut temp = vec![0.0f32; p];
+                let mut columns = vec![[0.0f32; 6]; w];
+                for m in maps.iter_mut() {
+                    blur_plane(&b, m, &mut temp, w, &mut columns);
+                }
+                let [s11, s22, s12, mu1, mu2] = &maps;
+                let want = plane_norms(&x1, &x2, mu1, mu2, s11, s22, s12);
+                let bits = |(s, e): PlaneNorms| (s.map(f64::to_bits), e.map(f64::to_bits));
+                assert_eq!(bits(got), bits(want), "{w}x{h}");
+            }
+        }
     }
 
     #[test]
@@ -1183,25 +1682,30 @@ mod tests {
         }
     }
 
-    /// The FMA kernel runs when the CPU has FMA and gives the plain code's scores, bit for bit;
-    /// `VIDGATE_SIMD=scalar` turns it off.
+    /// The FMA kernel runs when the CPU has FMA and gives the plain code's scores, bit for bit,
+    /// on one thread and on three; `VIDGATE_SIMD=scalar` turns it off.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn fma_kernel_matches_scalar() {
         let scalar = std::env::var("VIDGATE_SIMD").is_ok_and(|v| v == "scalar");
         assert_eq!(x86::available(), !scalar && is_x86_feature_detected!("fma"));
         let no = AtomicBool::new(false);
-        for size in [(33, 17), (97, 61)] {
-            let mut s = Ssimulacra2::new(size.0, size.1, &ROOMY).unwrap();
-            for (a, b) in pairs(size) {
-                let (wa, wb) = (wide(&a), wide(&b));
-                for (x, y) in [
-                    (Image::Rgb8(&a), Image::Rgb8(&b)),
-                    (Image::Rgb16(&wa), Image::Rgb16(&wb)),
-                ] {
-                    let plain = s.score_body(x, y, &no).map(f64::to_bits);
-                    if let Some(fast) = x86::score(&mut s, x, y, &no) {
-                        assert_eq!(fast.map(f64::to_bits), plain, "{size:?}");
+        for threads in [1, 3] {
+            let limits = Limits {
+                max_threads: threads,
+                ..ROOMY
+            };
+            for size in [(33, 17), (97, 61)] {
+                let mut s = Ssimulacra2::new(size.0, size.1, &limits).unwrap();
+                for (a, b) in pairs(size) {
+                    let (wa, wb) = (wide(&a), wide(&b));
+                    for (x, y) in [
+                        (Image::Rgb8(&a), Image::Rgb8(&b)),
+                        (Image::Rgb16(&wa), Image::Rgb16(&wb)),
+                    ] {
+                        let plain = s.score_with(false, x, y, &no).map(f64::to_bits);
+                        let fast = s.score_with(true, x, y, &no).map(f64::to_bits);
+                        assert_eq!(fast, plain, "{size:?}, {threads} thread(s)");
                     }
                 }
             }

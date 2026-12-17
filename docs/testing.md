@@ -39,7 +39,9 @@ In `src/ssimulacra2.rs`:
   8-bit `v` and 16-bit `257·v` give the same score within 1e-3.
 - **Errors.** `TooSmall` below 8x8, `SizeMismatch` for a wrong sample count, `LimitExceeded` one
   byte under the buffer size and on size overflow, and `Cancelled`. The test also checks the
-  memory formula `72·W·H + 24·W` and that 1080p fits 160 MiB.
+  memory formula `48·W·H + 364·W·k + 278 528·(t - 1)` for each thread count and that 1080p fits
+  100 MiB. `plane_task_matches_old` checks the streamed plane task against the whole-plane blur
+  and norms, bit for bit.
 - **Blur coefficients.** `n2`, `d1`, `mul_in`, `mul_prev` and `mul_prev2` of all three filters
   are checked against the `CreateRecursiveGaussian` formula, evaluated in double precision
   outside the crate. The test also checks the shifted tables, and that `d1` of the third filter
