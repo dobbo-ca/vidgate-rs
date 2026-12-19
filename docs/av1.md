@@ -34,14 +34,15 @@ above 100 or an `r` above 2 is `InvalidParams`, before anything is read.
 
 `q_idx` is report-only: no check reads it. It holds the lowest and highest `base_q_idx` (AV1
 5.9.12) of the copy's frame headers, `show_existing_frame` left out, and `lowered`, the frames
-whose `base_q_idx` is not the one of `params.q`: the frames the byte-rate cap encoded at a lower
+whose `base_q_idx` is not the one of `params.q`: the frames the encoder rate cap coded at a lower
 quality (with `r` above 0 the encoder starts below `q`, so every frame). It is `None` when no
 frame header was read. The `base_q_idx` of a quality `q` is av1-rs's encoder mapping for 4:2:0
 (a private function there; the crate keeps a copy with golden vectors): with `k` 45 at 8 bits
 and 51 at 10 (the source depth), `255 - (255 - k) * q / 85` up to 85 and
-`k - (k - 1) * (q - 85) / 15` above, in integers, `q` above 100 taken as 100. Quality 85 and the
-byte-rate cap's steps below it (70, 55, 40, 25) give 45, 83, 120, 157 and 194 at 8 bits and 51,
-87, 123, 159 and 195 at 10.
+`k - (k - 1) * (q - 85) / 15` above, in integers, `q` above 100 taken as 100. Quality 85 and
+70, 55, 40 and 25 below it give 45, 83, 120, 157 and 194 at 8 bits and 51, 87, 123, 159 and 195
+at 10. Quality 75 and the encoder rate cap's steps below it (60, 45) give 70, 107 and 144 at 8
+bits and 75, 111 and 147 at 10.
 
 A problem in the source is an `Err`; a problem in the copy is a failed `Check` (except a copy
 that cannot be read: `Container`, `Malformed`, `Io`, `LimitExceeded`, `Cancelled`). A copy

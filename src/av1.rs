@@ -108,8 +108,8 @@ pub struct QIdx {
     pub min: u8,
     /// The highest `base_q_idx`.
     pub max: u8,
-    /// The frames whose `base_q_idx` is not the one of [`Params::q`]: the frames the byte-rate
-    /// cap encoded at a lower quality (with [`Params::r`] above 0, every frame).
+    /// The frames whose `base_q_idx` is not the one of [`Params::q`]: the frames the rate
+    /// cap coded at a lower quality (with [`Params::r`] above 0, every frame).
     pub lowered: u64,
 }
 
