@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "av1"
-version = "0.3.0"
-source = "git+https://github.com/dobbo-ca/av1-rs?rev=d6793b434497d73062b8103c72a7657b1db5ca0a#d6793b434497d73062b8103c72a7657b1db5ca0a"
+version = "0.4.0"
+source = "git+https://github.com/dobbo-ca/av1-rs?rev=20c373042cb2ee6fd0cc06a16200950b8200c7cb#20c373042cb2ee6fd0cc06a16200950b8200c7cb"
 dependencies = [
  "isobmff",
 ]

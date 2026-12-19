@@ -262,6 +262,10 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
   refused: with samples 20 and 40 swapped, `decode` fails at a kept frame of 20 or more and the
   scores do not run; with samples 56 and 57 swapped, and with the last two (58 and 59),
   `decode`, `ssimulacra2` or `temporal` fails. The log prints each result.
+- `fixture_copy_bad_tile_exit`: one padding bit set after the last tile of one frame of the copy
+  (spec 8.2.4) changes no frame av1-rs decodes by default, where it counts the tile; with
+  `tile_exit_check` the frame is `Invalid`, and `decode` fails at that sample, so the scores do
+  not run.
 - `fixture_reference_limits_and_cancel`: a `max_alloc` of 1 MiB is `LimitExceeded`, and a set
   cancel flag is `Cancelled`.
 - `fixture_reference_cost`: `check` over `m4a_full` and `m4_full` and their copies with 1 and 4

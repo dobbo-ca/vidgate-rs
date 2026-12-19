@@ -404,6 +404,7 @@ fn copies_match_dav1d() {
         let opts = av1::Options {
             film_grain: false,
             keep_metadata: false,
+            tile_exit_check: true,
             ..av1::Options::default()
         };
         let mut dec = av1::Decoder::new(opts, av1::Limits::default());

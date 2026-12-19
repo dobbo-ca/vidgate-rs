@@ -135,7 +135,9 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
 - The copy's video samples in decode order, one temporal unit each, through
   `av1::Decoder::decode_temporal_unit` with film grain off and metadata not kept; frames are
   recycled. av1-rs decodes the intra and inter frames of a profile 0 stream, so a copy may be
-  coded inter (a key frame, then inter frames that refer to the frames before them).
+  coded inter (a key frame, then inter frames that refer to the frames before them). The decode
+  refuses a frame with a tile that fails the exit check of spec 8.2.4 (av1-rs
+  `tile_exit_check`), as libaom does, so such a copy fails the decode check.
 - The sink of the source side decodes the copy's next sample for each kept frame, so the copy is
   read in step with the source and no frame waits.
 - The check passes when every unit decodes, each gives one shown frame, the frame count equals
