@@ -1878,11 +1878,12 @@ mod tests {
         );
     }
 
-    /// A copy with a sample dropped, repeated or swapped. Every av1-rs sample is a shown key
-    /// frame of the same size, so a dropped sample shifts the later ones onto the wrong frames
-    /// and only the last kept frame finds none: the decode check fails there and the scores are
-    /// skipped. A sample left over fails past the last kept frame. A swap decodes and scores
-    /// worse than the copy.
+    /// A copy with a sample dropped, repeated or swapped. Every av1-rs sample is a shown frame
+    /// (one key frame, then inter frames), so a dropped sample shifts the later ones onto the
+    /// wrong frames and only the last kept frame finds none: the decode check fails there and
+    /// the scores are skipped. A sample left over fails past the last kept frame. A swap puts
+    /// inter frames on the wrong references: either the decode check fails (and the scores are
+    /// skipped), or the copy decodes and scores worse than the copy.
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_copy_samples_changed() {
@@ -1925,12 +1926,14 @@ mod tests {
             Box::new(v.into_iter())
         });
         println!("unchanged: ssim {ssim:?}, temporal {temporal:?}");
-        println!("swapped: ssim {s:?}, temporal {t:?}, figures {figures:?}");
-        assert!(d.pass && figures.is_some());
-        assert!(s.summary[1] == 20 || s.summary[1] == 40, "{s:?}");
-        assert!(s.summary[0] < ssim.summary[0], "{s:?} {ssim:?}");
-        assert!([20, 21, 40, 41].contains(&t.summary[1]), "{t:?}");
-        assert!(t.summary[0] > temporal.summary[0], "{t:?} {temporal:?}");
+        println!("swapped: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
+        if d.pass {
+            assert!(figures.is_some());
+            assert!(s.summary[0] < ssim.summary[0], "{s:?} {ssim:?}");
+            assert!(t.summary[0] > temporal.summary[0], "{t:?} {temporal:?}");
+        } else {
+            assert!(d.ran && !s.ran && !t.ran && figures.is_none(), "{d:?}");
+        }
     }
 
     /// A memory limit below the walks part is `LimitExceeded`; a set cancel flag is `Cancelled`.

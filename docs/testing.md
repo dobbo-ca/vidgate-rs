@@ -255,11 +255,12 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
   `m4a.mov` fails `source_hash` at `[120, 0]`; the unchanged file is `[120, -1]`.
 - `fixture_copy_samples_changed`: `check_with` over `m4a_full` and its copy with the copy's
   samples changed. The unchanged copy passes. With sample 10 dropped, the later samples shift
-  onto the wrong frames (every av1-rs sample is a shown key frame of the same size) and only the
-  last kept frame finds none: `decode` fails at `[kept - 1, kept - 1]` and `ssimulacra2` and
-  `temporal` do not run. With the first sample repeated at the end, `decode` fails at
-  `[kept, kept]`. With samples 20 and 40 swapped, `decode` passes and both scores are worse,
-  with the minimum at frame 20 or 40.
+  onto the wrong frames (every av1-rs sample is a shown frame: one key frame, then inter
+  frames) and only the last kept frame finds none: `decode` fails at `[kept - 1, kept - 1]` and
+  `ssimulacra2` and `temporal` do not run. With the first sample repeated at the end, `decode`
+  fails at `[kept, kept]`. With samples 20 and 40 swapped, the inter frames decode on the wrong
+  references: either `decode` fails and the scores do not run, or it passes and both scores
+  are worse; the log prints which.
 - `fixture_reference_limits_and_cancel`: a `max_alloc` of 1 MiB is `LimitExceeded`, and a set
   cancel flag is `Cancelled`.
 - `fixture_reference_cost`: `check` over `m4a_full` and `m4_full` and their copies with 1 and 4
