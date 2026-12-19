@@ -6,8 +6,9 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 
 - `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
   separately from the pipeline), then runs `cargo fmt --check`, `cargo clippy --all-targets
-  --all-features -- -D warnings`, `cargo test`, and the unit tests again with
-  `VIDGATE_SIMD=scalar` (the scalar SHA-256 kernel and scalar SSIMULACRA2).
+  --all-features -- -D warnings`, `cargo test`, `tests/decode_peak.rs` again with `--nocapture`
+  (its peak lines), and the unit tests again with `VIDGATE_SIMD=scalar` (the scalar SHA-256
+  kernel and scalar SSIMULACRA2).
 - `arm64` installs the toolchain of `rust-toolchain.toml` with rustup and runs the unit tests
   natively on arm64 (the aarch64 SHA2 kernel and the NEON SSIMULACRA2 kernels), then again
   with `VIDGATE_SIMD=scalar`.
@@ -80,15 +81,21 @@ checks and the track and box checks have them in `src/timing.rs`, `src/tracks.rs
 `src/dolby.rs`, each with a copy written by isobmff-rs's `MovieWriter`, listed in
 `docs/timing.md` and `docs/tracks.md`; the source refusals of `src/other.rs` have source-only
 byte-builder tests, listed in `docs/tracks.md`. The AV1 bitstream checks have them in `src/av1.rs`, with
-copies of av1-rs encodes and hand-written AV1 headers, the AV1 Annex A vectors, and the SEI
+copies of av1-rs encodes (stills, and inter copies from its video encoder, the dev-dependency
+feature `unstable-video`) and hand-written AV1 headers, the AV1 Annex A vectors, and the SEI
 and metadata vectors (with `src/sei.rs`: MDCV, CLL, the type table, dropped frames,
 presentation order, and a prefix SEI 132 that counts toward the cap but is not a hash), listed
-with every check bit in `docs/av1.md`. The record has them in
-`src/record.rs` (`copy_readable`, the `ftyp` rule, the codecs strings, the pass rule and the
-JSON form), listed in `docs/record.md`. The reference path's source side has them in
-`src/reference.rs` (the split, ranks and pairing, crop offsets, the crop and scale and the
-uncropped hash of a synthetic picture, the buffers charged before the first push, and the
-budget table of level 5.1 with the conversion's tables), `src/hash.rs` and `src/md5.rs`.
+with every check bit in `docs/av1.md`. The inter copy tests are `inter_copy_passes` (key and
+inter units with persisting metadata pass), `late_metadata_on_an_inter_unit` (`frames` bit 7)
+and `persisting_change_on_an_inter_unit` (a repeat passes, a change fails `metadata` bit 1);
+`frames_bits` holds the switch frame and the first unit without a sequence header. The record
+has them in `src/record.rs` (`copy_readable`, the `ftyp` rule, the codecs strings, the pass rule
+and the JSON form), listed in `docs/record.md`; there `inter_copy_decodes` runs the reference
+decode check over a copy coded inter by av1-rs's video encoder (all three units decode). The
+reference path's source side has them in `src/reference.rs` (the split, ranks and pairing, crop
+offsets, the crop and scale and the uncropped hash of a synthetic picture, the buffers charged
+before the first push, and the budget table of level 5.1 with the conversion's tables),
+`src/hash.rs` and `src/md5.rs`.
 
 The conversion to the SSIMULACRA2 input has them in `src/colour.rs`: `pow` and `exp` known
 answers (evaluated with `bc`) and agreement with the platform library, the refused codes, every
@@ -104,6 +111,28 @@ and a quality step above `T`).
 `src/sha256.rs` has the NIST CAVP and FIPS 180-2 vectors, every split of a message, `hash` over a
 reader (cancel and a failed read), and the kernel parity and dispatch tests listed in
 `docs/safety.md`.
+
+## Copy decode peak heap (`tests/decode_peak.rs`, job `test`)
+
+A counting global allocator measures the peak heap of av1-rs's decoder over an inter copy, with
+the options and limits of the reference path: film grain off, metadata not kept, 8 workers (the
+most it gets), and the default copy decode part (176 MiB) as `max_alloc`. The copy is 12 frames
+from av1-rs's video encoder (the dev-dependency feature `unstable-video`; `Speed::Fast`, quality
+30, no key frame after the first), so the reference slots are full. The peak is read from the
+decode alone: the counter is reset to the heap in use after the copy is built. Two tests, run one
+at a time: `decode_peak_386x7682` (10 bit, the worst copy of the default caps) and
+`decode_peak_1920x1080` (10 bit). Each prints one line and fails when the peak is above the part:
+
+```
+decode peak 386x7682: <peak> of <part> (spare <bytes>, <pct>%)
+```
+
+The job `test` (the `ci` target of `.github/ci/Dockerfile`) runs it in `cargo test --locked`,
+where a passing test prints nothing, so a step after that runs the file again with `--nocapture`
+and the log carries the lines. The peak is checked against the part; `docs/reference.md`
+(Memory) has the estimate of the worst stream. The encoder holds 4 distinct frames in its 8
+slots and codes 4 tiles at both sizes, with no loop restoration, so the peak is that of 4
+distinct references, the current frame and 4 tile workers, not the estimate's case.
 
 ## Fixtures (`tests/census.rs`, `tests/entry.rs`, job `fixtures`)
 

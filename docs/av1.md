@@ -47,9 +47,9 @@ A problem in the source is an `Err`; a problem in the copy is a failed `Check` (
 that cannot be read: `Container`, `Malformed`, `Io`, `LimitExceeded`, `Cancelled`). A copy
 without exactly one video track with one `av01` entry and a parsed `av1C` fails `config` bit 0,
 and the other checks do not run (`ran: false`). When the reader refuses a copy unit, `frames`
-fails, the bitstream walk stops there, and `flags`, `limits` and `metadata` do not run; `level`
-and `btrt` still cover every sample. The source is read to its end in every case, so a source
-error in a late sample is always an `Err`.
+fails, the bitstream walk stops there (a switch frame stops it too), and `flags`, `limits` and
+`metadata` do not run; `level` and `btrt` still cover every sample. The source is read to its
+end in every case, so a source error in a late sample is always an `Err`.
 
 | Check | `summary[0]` | `summary[1]` |
 |---|---|---|
@@ -159,13 +159,14 @@ chroma depths, or another depth: `Unsupported(ChromaOrDepth)`; another cropped s
 | Bit | Fails when |
 |---|---|
 | 0 | the reader refuses a unit (an inter frame whose header is broken or has no valid reference too) |
-| 1 | an inter or switch frame; the walk stops there, as at bit 0 |
+| 1 | a switch frame; the walk stops there, as at bit 0 (inter frames are accepted) |
 | 2 | a hidden key frame |
 | 3 | a `show_existing_frame` of a key or intra-only frame |
 | 4 | a unit without exactly one shown frame |
 | 5 | the own OBU walk fails: an OBU past the sample, a truncated LEB128, or an OBU other than a sequence header, frame header, tile group, metadata, frame or redundant frame header (a temporal delimiter, a tile list, padding) |
 | 6 | the own walk's frame or metadata OBU count differs from the reader's |
-| 7 | a metadata OBU not after a sequence header and before the first frame OBU |
+| 7 | a metadata OBU after the first frame or frame header OBU of its sample, or before the sequence header OBU of a sample that has one (a sample without one may carry metadata OBUs before its frame) |
+| 8 | the first sample has no sequence header OBU |
 
 **`flags`**: the fragment sample flags (ISO/IEC 14496-12 8.8.3.1) against the unit.
 
@@ -305,6 +306,19 @@ every copy sample and at every source NAL unit.
 - A unit of key or intra-only frames is expected to depend on no sample, even when its only
   frame is a `show_existing_frame` of a frame from an earlier sample; `frames` bit 3 fails
   such a unit.
+- A copy may code inter frames (av1-rs's video encoder does, from a key frame at an interval).
+  The first unit and every sync sample carry the sequence header (a key unit without one is
+  non-sync); an inter unit is not sync, depends on a sample (`sample_depends_on` 1), and its
+  `sample_is_depended_on` is 1 (depended on) when `refresh_frame_flags` is not 0, else 2 (not
+  depended on). A sequence header on a sample must equal `configOBUs` (`config` bit 5). The
+  persisting messages are on every unit, so an inter unit carries a repeat of them; a change is
+  allowed on a sync key frame only (`metadata` bit 1). A switch frame is still refused
+  (`frames` bit 1).
+- The byte-rate cap (`limits` bit 9) covers every sample, inter units included: for each sample
+  the bytes of the samples whose decode time lies in `(t - ts, t]`, times 8, are at most
+  `MainMbps` of the level. A copy has no Dolby Vision signal (`tracks::check` refuses it), so
+  no other cap applies. The window runs over decode times, which are the presentation times of
+  a copy without reordering.
 - A range extension tool in the SPS or PPS is `ChromaOrDepth`; the multilayer, 3D and SCC
   extensions are `Codec`. The hevc-rs size limits are `Size`.
 - An SEI NAL unit, in a sample or in the `hvcC`, that is not one or more whole
@@ -340,7 +354,8 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
   `configOBUs`, an `av1C` level, a frame with `temporal_id` 1, a 10-bit source, a sample with
   another sequence header, film grain and superres in `configOBUs`; each `colour` bit; a 34-wide
   frame, superres, a render size, the entry size and the sequence header's largest size; a
-  truncated metadata OBU, an inter frame header cut short, an inter and a switch frame, a hidden key
+  truncated metadata OBU, an inter frame header cut short, a switch frame (an inter frame
+  passes), a first sample without a sequence header, a hidden key
   frame shown by `show_existing_frame`, two
   frames in a unit, a temporal delimiter, a metadata OBU after the frame; the sync,
   `sample_depends_on` and `sample_is_depended_on` flags (bits 0 and 4 on the rule alone, since the
@@ -351,6 +366,11 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
   frame headers in a window at 2.0 pass and 151 fail bit 2; the decode rate, tile counts, tile
   rate and tile size rate; the tile geometry rules; the lookahead gaps; the window bounds and a
   full ring.
+- Inter copies, coded by av1-rs's video encoder (the dev-dependency feature `unstable-video`):
+  `inter_copy_passes` (key units with the sequence header and inter units without it, both
+  with the MDCV and CLL, pass every check); `late_metadata_on_an_inter_unit` (`frames` bit 7);
+  `persisting_change_on_an_inter_unit` (a CLL repeat on an inter unit passes, a changed CLL
+  fails `metadata` bit 1).
 - The profile rule (Main Intra, Main 10 Intra, `lower_bit_rate` either, Main 12 Intra and Main
   Still Picture refused) and `hvcC` bytes against the SPS.
 - The own OBU walk, `max_alloc` 0, the budget one byte below what the check needs, and the
@@ -403,9 +423,10 @@ Every check bit and the test that covers it (`src/av1.rs` unless named):
 | `config` | 6, 7 | `config_bits` (film grain, superres) |
 | `colour` | 0 to 3 | `colour_bits` |
 | `size` | 0 to 4 | `size_bits` |
-| `frames` | 0, 1 | `frames_bits` (truncated metadata OBU, inter and switch frame) |
+| `frames` | 0, 1 | `frames_bits` (truncated metadata OBU, switch frame; an inter frame passes) |
 | `frames` | 2, 3 | `frames_bits` (hidden key frame shown by `show_existing_frame`) |
-| `frames` | 4, 5, 7 | `frames_bits` (two frames, temporal delimiter, late metadata OBU) |
+| `frames` | 4, 5, 7 | `frames_bits` (two frames, temporal delimiter, late metadata OBU), `late_metadata_on_an_inter_unit`, `own_obu_walk` |
+| `frames` | 8 | `frames_bits` (first sample without a sequence header) |
 | `frames` | 6 | `frames_bits` (a metadata OBU outside the operating point) |
 | `flags` | 0, 4 | `flags_bits` (the rule alone) |
 | `flags` | 1, 2, 3 | `flags_bits`; bit 1 also `metadata_copy_failures` |
@@ -416,5 +437,5 @@ Every check bit and the test that covers it (`src/av1.rs` unless named):
 | `limits` | 10 | `annex_a_window_rules` (full ring) |
 | `btrt` | 0 to 3 | `btrt_rules`, `btrt_bits_of_the_copy` |
 | `metadata` | 0 | `metadata_copy_failures`, `frames_bits`, `dropped_frames_carry_persisting_messages`, `persisting_messages_follow_presentation_order` |
-| `metadata` | 1 | `metadata_copy_failures` |
+| `metadata` | 1 | `metadata_copy_failures`, `persisting_change_on_an_inter_unit` |
 | `metadata` | 2 | `metadata_copy_failures`, `dropped_frames_carry_persisting_messages` |

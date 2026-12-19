@@ -134,8 +134,8 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
 
 - The copy's video samples in decode order, one temporal unit each, through
   `av1::Decoder::decode_temporal_unit` with film grain off and metadata not kept; frames are
-  recycled. av1-rs decodes intra frames only until its inter decode lands (it returns
-  `InterFrame`), which is enough for the all-intra copies of this milestone.
+  recycled. av1-rs decodes the intra and inter frames of a profile 0 stream, so a copy may be
+  coded inter (a key frame, then inter frames that refer to the frames before them).
 - The sink of the source side decodes the copy's next sample for each kept frame, so the copy is
   read in step with the source and no frame waits.
 - The check passes when every unit decodes, each gives one shown frame, the frame count equals
@@ -236,11 +236,11 @@ later from results on real videos:
 
 - `Limits` gains `max_threads` (finite default 1). The stages run one after another per frame,
   so each library call gets `max_threads` threads; none runs beside another. The SSIMULACRA2
-  scorer gets them too and uses at most 8.
+  scorer and the AV1 decoder get them too and use at most 8 (`ssimulacra2::MAX_THREADS`).
   `Limits::new(max_alloc)` sets 1. Above 1, yuvscale-rs runs its bands on its process-wide pool,
   at most `max_threads - 1` of its workers per call.
 - **Split.** The base is `max_alloc` less what the record already holds (the `unequal` paths, as
-  `check_av1` does for its other steps). It is split in the parts of the table below, 778 at the
+  `check_av1` does for its other steps). It is split in the parts of the table below, 794 at the
   default caps and 1483 with the full-resolution opt-in (`short_side_cap: None`). Each library gets
   its share as its own `max_alloc`; a library's alloc error is `LimitExceeded`. `Split::new` gives
   each part as `base * part / total`, rounded down, with checked arithmetic.
@@ -248,15 +248,16 @@ later from results on real videos:
   part holds. The bytes are the most each part needs, read from the sources at the pinned commits
   and searched over the picture sizes of that level (at most 8 912 896 luma samples, no side above
   8444). One part is 1 MiB. Unit tests check that the parts marked `*` hold their worst case, and
-  that the copy decode part holds the largest figure of its rows. For the walks part that worst
-  case is a landscape copy (see its note below).
+  that the copy decode part holds the largest figure of its rows; `tests/decode_peak.rs` also
+  measures the decoder's peak heap against that part. For the walks part that worst case is a
+  landscape copy (see its note below).
 
   | Part | Default | Worst source or copy | Bytes | Full | Worst source or copy | Bytes |
   |---|---|---|---|---|---|---|
   | Source decode `*` | 352 | 1256x7096, 10 bit, 12 pictures, CTB 32, an access unit of the whole CPB | 359 727 826 | 352 | the same | 359 727 826 |
   | Scale `*` | 32 | 8440x1056 to 8424x1054, 8 or 10 bit | 18 132 792 | 8 | 8440x1056 unchanged, siting type 3 or 5 to 0 | 4 551 328 |
-  | Copy decode, intra | 160 | 7538x386, 10 bit, 8 pictures kept, 4 threads | 138 271 388 | 512 | 7680x1154, the same | 353 928 864 |
-  | Copy decode, inter (forecast) | 160 | 386x7544, 10 bit, 8 references, 4 threads | 150 236 779 | 512 | 1170x7576, the same | 390 148 189 |
+  | Copy decode, intra | 176 | 7538x386, 10 bit, 8 pictures kept, 4 threads | 138 271 388 | 512 | 7680x1154, the same | 353 928 864 |
+  | Copy decode, inter | 176 | 386x7682, 10 bit, 8 references and the current frame, 8 workers | 171 548 672 | 512 | 1154x7722, the same | 424 902 656 |
   | SSIMULACRA2 `*` | 138 | copy 2696x1080, 8 threads | 144 654 368 | 419 | 8192x1088, 8 threads | 438 714 368 |
   | Walks and buffers `*` | 96 | 8 912 896 coded samples to 2696x1080, 10 bit | 93 087 272 | 192 | 8192x1088, 10 bit | 183 105 512 |
 
@@ -269,8 +270,20 @@ later from results on real videos:
   - *Copy decode*: the figure is for intra-only frames with all eight slots full. A copy of shown key
     frames keeps no earlier frame while it decodes and needs at most 45 472 412 bytes at the default
     caps and 118 999 092 at full resolution. av1-rs pads the planes to blocks of 128, so a long and
-    thin copy needs more than a 2696x1080 one. The inter figures are a forecast from av1-rs's
-    design, since it decodes no inter frames yet.
+    thin copy needs more than a 2696x1080 one. The inter figures are av1-rs's documented
+    estimate for a decoder that holds 8 distinct reference frames and decodes a ninth (av1-rs's
+    `docs/inter-decode.md`, section 3.2, and `docs/limits.md`): 41 bytes per luma sample and
+    about 20 bytes per 4x4 block of mode info, of the frame with its sides rounded up to 128
+    (512x7808 and 1280x7808), and 330 752 bytes of prediction scratch for each worker, at most 8
+    workers (the decoder gets `max_threads` capped at 8, as SSIMULACRA2 does). A 10-bit frame
+    costs the same as an 8-bit one (`u16` samples). The estimate is 171 548 672 bytes at the
+    default caps and 424 902 656 at full resolution, which leaves 13 000 704 bytes (7.0%) and
+    111 968 256 (20.9%) to spare. The estimate covers any stream the decoder accepts.
+    `tests/decode_peak.rs` measures the real peak heap of the decode, with up to 8 workers, of
+    what the pinned av1-rs video encoder makes at 386x7682 and at 1920x1080, and fails above
+    the part. That encoder holds at most 4 distinct frames, codes 4 tiles at both sizes and no
+    loop restoration or superres, so the measured peak is below the estimate's case. The CI log
+    has a line for each, in the form `decode peak WxH: <peak> of <part> (spare <bytes>, <pct>%)`.
   - *SSIMULACRA2*: `48 * W * H + 364 * W * k + 278 528 * (t - 1)` bytes, with `t` the threads
     (`max_threads` from 1 to 8) and `k = min(t, 3)` (`docs/ssimulacra2.md`, Memory); the figures
     are for 8 threads or more, the most. 138 MiB is the least whole MiB that holds 2696x1080 and
@@ -298,7 +311,7 @@ later from results on real videos:
 
   The memory is not the only limit: a copy of more than 2 359 296 luma samples (2184x1080) is above
   AV1 level 4.1, so it fails the `level` check today (`docs/level.md`).
-- **What the caller gives.** `max_alloc` 778 MiB at the default caps and 1483 MiB at full
+- **What the caller gives.** `max_alloc` 794 MiB at the default caps and 1483 MiB at full
   resolution. The limit of the process must be above that. Less memory is `LimitExceeded`, which is
   an `Err` and gives no record, never a check that passes.
 - **The source decode part.** hevc-rs keeps two sets of planes: the references, and the output

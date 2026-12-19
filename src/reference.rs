@@ -38,7 +38,7 @@ const WALK: usize = 32 << 10;
 
 /// The memory parts at the default caps (`docs/reference.md`, Split): source decode, scale, copy
 /// decode, SSIMULACRA2, walks and buffers.
-const PARTS: [usize; 5] = [352, 32, 160, 138, 96];
+const PARTS: [usize; 5] = [352, 32, 176, 138, 96];
 
 /// The parts with the full-resolution opt-in (`short_side_cap: None`).
 const PARTS_FULL: [usize; 5] = [352, 8, 512, 419, 192];
@@ -198,7 +198,7 @@ fn check_with<S: Read + Seek, C: Read + Seek>(
     };
     let al = ::av1::Limits {
         max_alloc: split.copy,
-        max_threads: limits.max_threads.max(1),
+        max_threads: limits.max_threads.clamp(1, crate::ssimulacra2::MAX_THREADS),
         ..::av1::Limits::default()
     };
     let mut side = CopySide {
@@ -1016,12 +1016,12 @@ mod tests {
     #[test]
     fn split_parts() {
         let parts = |s: Split| [s.source, s.scale, s.copy, s.score, s.walks];
-        assert_eq!(parts(Split::new(778, false).unwrap()), PARTS);
+        assert_eq!(parts(Split::new(794, false).unwrap()), PARTS);
         assert_eq!(parts(Split::new(1483, true).unwrap()), PARTS_FULL);
         for full in [false, true] {
             let want = if full { PARTS_FULL } else { PARTS };
             let total: u128 = want.iter().map(|&p| p as u128).sum();
-            for base in [0, 1, 777, 779, 1482, 64 << 20, 1 << 30, usize::MAX] {
+            for base in [0, 1, 793, 795, 1482, 64 << 20, 1 << 30, usize::MAX] {
                 let got = parts(Split::new(base, full).unwrap());
                 let exact = want.map(|p| (base as u128 * p as u128 / total) as usize);
                 assert_eq!(got, exact, "{base} {full}");
@@ -1145,11 +1145,11 @@ mod tests {
         let hlg = Converter::new(9, 18, false, 10, &Limits::new(usize::MAX)).unwrap();
         assert_eq!(hlg.bytes(), 524_296);
         for (full, coded, size, total, need, least) in [
-            (false, (3840, 2160), (1920, 1080), 778, 56_591_496, 41),
-            (false, (4096, 2160), (2048, 1080), 778, 60_323_976, 38),
-            (false, (3840, 1600), (2592, 1080), 778, 61_026_696, 37),
-            (false, (1600, 3840), (1080, 2592), 778, 61_026_696, 37),
-            (false, (4096, 2176), (2696, 1080), 778, 71_018_184, 28),
+            (false, (3840, 2160), (1920, 1080), 794, 56_591_496, 41),
+            (false, (4096, 2160), (2048, 1080), 794, 60_323_976, 38),
+            (false, (3840, 1600), (2592, 1080), 794, 61_026_696, 37),
+            (false, (1600, 3840), (1080, 2592), 794, 61_026_696, 37),
+            (false, (4096, 2176), (2696, 1080), 794, 71_018_184, 28),
             (true, (3840, 2160), (3840, 2160), 1483, 149_903_496, 48),
             (true, (4096, 2160), (4096, 2160), 1483, 159_856_776, 39),
             (true, (8192, 1088), (8192, 1088), 1483, 161_036_424, 38),
@@ -1206,12 +1206,18 @@ mod tests {
         assert_eq!(count(6 * 4096), Err(Error::LimitExceeded));
     }
 
-    /// The copy decode part holds the largest figure of its rows in `docs/reference.md`, the inter
-    /// forecast: 150 236 779 bytes at the default caps and 390 148 189 at full resolution.
+    /// The copy decode part holds the largest figure of its rows in `docs/reference.md`, av1-rs's
+    /// estimate for an inter copy: 41 bytes per padded luma sample, about 20 bytes per 4x4 block
+    /// of mode info and 330 752 bytes of scratch for each of 8 workers. The worst copy pads to
+    /// 512x7808 at the default caps (386x7682) and 1280x7808 at full resolution (1154x7722);
+    /// `tests/decode_peak.rs` measures the real peak against the part.
     #[test]
     fn copy_decode_part_holds_its_worst_case() {
-        assert!(Split::new(778 << 20, false).unwrap().copy >= 150_236_779);
-        assert!(Split::new(1483 << 20, true).unwrap().copy >= 390_148_189);
+        let need = |w: usize, h: usize| 41 * w * h + 20 * (w / 4) * (h / 4) + 8 * 330_752;
+        assert_eq!(need(512, 7808), 171_548_672);
+        assert_eq!(need(1280, 7808), 424_902_656);
+        assert!(Split::new(794 << 20, false).unwrap().copy >= need(512, 7808));
+        assert!(Split::new(1483 << 20, true).unwrap().copy >= need(1280, 7808));
     }
 
     /// The SSIMULACRA2 part holds the copy of a 3840x1600 source, landscape and portrait, with
@@ -1669,7 +1675,7 @@ mod tests {
             let (w, h) = (src.size.0 as usize, src.size.1 as usize);
             for threads in [1, 4] {
                 let limits = Limits {
-                    max_alloc: 778 << 20,
+                    max_alloc: 794 << 20,
                     max_threads: threads,
                 };
                 let split = Split::new(limits.max_alloc, false).unwrap();
@@ -1884,7 +1890,7 @@ mod tests {
             short_side_cap: Some(360),
             ..Params::default()
         };
-        let limits = Limits::new(778 << 20);
+        let limits = Limits::new(794 << 20);
         let target = full_target();
         let run = |units: fn(Units<'_>) -> Units<'_>| {
             let (src, copy) = (open(F, "m4a_full.mp4"), open(C, "m4a_full.av1.mp4"));
@@ -1944,7 +1950,7 @@ mod tests {
         let got = run(Limits::new(1 << 20), &GO);
         assert_eq!(got, Some(Error::LimitExceeded));
         let stop = AtomicBool::new(true);
-        let got = run(Limits::new(778 << 20), &stop);
+        let got = run(Limits::new(794 << 20), &stop);
         assert_eq!(got, Some(Error::Cancelled));
     }
 
