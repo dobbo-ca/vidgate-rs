@@ -1882,8 +1882,8 @@ mod tests {
 
     /// A copy with a sample dropped, repeated or swapped. Every av1-rs sample is a shown frame
     /// (one key frame, then inter frames), so a dropped sample shifts the later ones onto the
-    /// wrong frames and only the last kept frame finds none: the decode check fails there and
-    /// the scores are skipped. A sample left over fails past the last kept frame. A swap puts
+    /// wrong frames, and the frame after the gap fails the tile exit check: the decode check
+    /// fails there and the scores are skipped. A sample left over fails past the last kept frame. A swap puts
     /// inter frames on the wrong references and is refused: samples 20 and 40 fail the decode
     /// check, and samples 56 and 57, and the last two, fail the decode check or a score.
     #[cfg(feature = "fixtures")]
@@ -1908,7 +1908,9 @@ mod tests {
             let all = u.enumerate().filter(|(i, _)| *i != 10);
             Box::new(all.map(|(_, s)| s))
         });
-        assert_eq!(d.summary, [kept - 1, kept - 1]);
+        // The frame after the gap reads the CDFs and references of the wrong frame: its tiles
+        // fail the exit check (spec 8.2.4), so the decode stops there, not at the frame count.
+        assert_eq!(d.summary, [10, 10]);
         assert!(d.ran && !d.pass && !s.ran && !t.ran && figures.is_none());
 
         let ([s, t, _, d], figures) = run(|u| {
