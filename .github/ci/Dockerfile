@@ -26,6 +26,11 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo clippy --locked --all-targets --all-features -- -D warnings
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo test --locked
+# The peak heap of the copy decode again, with its output shown: the log carries the peak, the part
+# and the spare (tests/decode_peak.rs). The target dir builds the dev profile, where av1 is
+# optimised ([profile.dev.package.av1]).
+RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
+    find src examples tests -type f -exec touch {} + && cargo test --locked --test decode_peak -- --nocapture --test-threads=1
 # The unit tests again on the scalar kernels (SHA-256 and SSIMULACRA2).
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && VIDGATE_SIMD=scalar cargo test --locked --lib

@@ -34,6 +34,10 @@ The kernels get those arrays in safe code: the message block (`&[u8; 64]`) throu
 destructuring the `[u32; 8]` into two `[u32; 4]`. No input value reaches an index or a length
 inside a kernel: the block count is the length of a `&[[u8; 64]]` slice.
 
+Outside the crate, the test binary `tests/decode_peak.rs` has one `unsafe impl GlobalAlloc`, a
+counting allocator that passes every call to `System` with the same layout and pointer and only
+adds or subtracts the size from two atomic counters.
+
 ## Tests
 
 - `kernels_match_scalar`: every hardware kernel the CPU has gives the scalar state, bit for bit,

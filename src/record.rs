@@ -794,7 +794,7 @@ mod tests {
     use super::*;
     use crate::Feature;
     use crate::av1::QIdx;
-    use crate::av1::tests::{decodable_pair, pair};
+    use crate::av1::tests::{decodable, decodable_pair, pair, video, video_copy};
     use crate::boxes::build::{bx, entry as visual, fbx, moov, trak};
     use crate::rate::Stats;
     use std::io::Cursor;
@@ -891,6 +891,22 @@ mod tests {
             audio: Vec::new(),
         };
         assert_eq!(r.codecs, Some(codecs));
+    }
+
+    /// A copy coded inter by av1-rs's video encoder (a key unit, then an inter unit, then a key
+    /// unit) passes the AV1 checks, and the reference decode check decodes all three units.
+    #[test]
+    fn inter_copy_decodes() {
+        let src = decodable();
+        let (units, av1c) = video(&[Vec::new(), Vec::new(), Vec::new()]);
+        assert!(units[0].0 && !units[1].0);
+        let copy = video_copy(&src, &units, &av1c);
+        let r = run(&src, &copy).unwrap();
+        let a = r.av1.unwrap();
+        for c in [a.config, a.size, a.frames, a.flags, a.limits] {
+            assert!(c.ran && c.pass, "{a:?}");
+        }
+        assert_eq!(r.reference[3], ok(3, -1), "{:?}", r.reference);
     }
 
     /// An `ES_Descriptor` in an `esds` with the object type `object` and the

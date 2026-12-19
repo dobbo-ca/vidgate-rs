@@ -39,6 +39,7 @@ const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
 /// `frame_type` (AV1 6.8.2).
 const KEY_FRAME: u8 = 0;
 const INTRA_ONLY_FRAME: u8 = 2;
+const SWITCH_FRAME: u8 = 3;
 /// `sample_is_non_sync_sample` (ISO/IEC 14496-12 8.8.3.1).
 const NON_SYNC: u32 = 0x0001_0000;
 /// `sample_depends_on`, `sample_is_depended_on` and `sample_is_non_sync_sample`.
@@ -68,11 +69,12 @@ pub struct Av1 {
     /// copy size; 1 superres; 2 a render size differs from the frame size; 3 the sample entry
     /// size; 4 the sequence header's largest frame size.
     pub size: Check,
-    /// The frame structure. Bits: 0 the reader refuses a unit; 1 an inter or switch frame;
-    /// 2 a hidden key frame; 3 a `show_existing_frame` of a key or intra-only frame; 4 a unit
-    /// without exactly one shown frame; 5 the own OBU walk fails; 6 the own walk's frame or
-    /// metadata OBU count differs from the reader's; 7 a metadata OBU not between the sequence
-    /// header and the frame.
+    /// The frame structure. Bits: 0 the reader refuses a unit; 1 a switch frame; 2 a hidden
+    /// key frame; 3 a `show_existing_frame` of a key or intra-only frame; 4 a unit without
+    /// exactly one shown frame; 5 the own OBU walk fails; 6 the own walk's frame or metadata
+    /// OBU count differs from the reader's; 7 a metadata OBU after the first frame or frame
+    /// header OBU or before the sequence header of its unit; 8 the first unit has no sequence
+    /// header.
     pub frames: Check,
     /// The sample flags. Bits: 0 no fragment flags; 1 the sync bit; 2 `sample_depends_on`;
     /// 3 `sample_is_depended_on`; 4 another flag bit set.
@@ -159,9 +161,8 @@ pub(crate) struct Source {
 ///
 /// A copy that breaks a rule fails a [`Check`]. With no single `av01` video track with an
 /// `av1C`, `config` fails and the other checks do not run. When the reader refuses a unit or finds
-/// an inter or switch frame,
-/// `frames` fails, the bitstream walk stops there and `flags`, `limits` and `metadata` do not
-/// run. The source is read to its end in every case.
+/// a switch frame, `frames` fails, the bitstream walk stops there and `flags`, `limits` and
+/// `metadata` do not run. The source is read to its end in every case.
 ///
 /// Errors: first [`Error::InvalidParams`] for `params`; then, for the source, in this order:
 /// `Unsupported(VideoTrackCount)` for not exactly one video track;
@@ -358,8 +359,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
                 w.frames.fail(7, at);
             }
             match reader.read_unit(&buf, ::av1::Format::Section5, cancel) {
-                // The reader takes inter and switch frames; a copy has none.
-                Ok(u) if !intra(&u) => {
+                // The reader takes switch frames; a copy has none.
+                Ok(u) if switch(&u) => {
                     w.frames.fail(1, at);
                     w.broken = true;
                 }
@@ -780,7 +781,7 @@ struct Walk<'a> {
     limits: Fails,
     /// The sequence header of `configOBUs`, else of the first unit that has one.
     seq: Option<SequenceFacts>,
-    /// The reader refused a unit or found an inter or switch frame: the bitstream walk stopped.
+    /// The reader refused a unit or found a switch frame: the bitstream walk stopped.
     broken: bool,
     /// The `base_q_idx` of [`Params::q`].
     q: u8,
@@ -841,6 +842,11 @@ impl Walk<'_> {
                 self.config.fail(5, at);
             }
         }
+        // The first unit starts the stream, so it carries the sequence header; later units may
+        // not (an inter copy has it on key units only).
+        if at == Some(0) && u.sequence_headers.is_empty() {
+            self.frames.fail(8, at);
+        }
         fail_mask(&mut self.frames, frame_bits(u), at);
         if o.frames != u.frames.len() || o.metadata != u.metadata.len() {
             self.frames.fail(6, at);
@@ -889,6 +895,11 @@ fn keyed(u: &UnitFacts) -> bool {
     key && after_seq
 }
 
+/// A frame of `u` is a switch frame.
+fn switch(u: &UnitFacts) -> bool {
+    u.frames.iter().any(|x| x.info.frame_type == SWITCH_FRAME)
+}
+
 /// Every frame of `u` is a key or intra-only frame.
 fn intra(u: &UnitFacts) -> bool {
     u.frames
@@ -932,7 +943,8 @@ struct Obus {
     /// The bytes of the `OBU_FRAME`, `OBU_FRAME_HEADER`, `OBU_TILE_GROUP` and `OBU_METADATA`
     /// OBUs, headers included (`CompressedSize` plus 128, AV1 Annex A.3).
     bytes: u64,
-    /// Every metadata OBU comes after a sequence header OBU and before the first frame OBU.
+    /// Every metadata OBU comes before the first frame or frame header OBU, and
+    /// after the sequence header OBU when the sample has one.
     placed: bool,
 }
 
@@ -945,7 +957,7 @@ fn obus(data: &[u8], mut meta: impl FnMut(&[u8])) -> Obus {
         bytes: 0,
         placed: true,
     };
-    let (mut pos, mut seq, mut frame) = (0usize, false, false);
+    let (mut pos, mut frame) = (0usize, false);
     while let Some(&h) = data.get(pos) {
         let start = pos;
         pos = pos.saturating_add(if h & 0x04 != 0 { 2 } else { 1 });
@@ -969,7 +981,11 @@ fn obus(data: &[u8], mut meta: impl FnMut(&[u8])) -> Obus {
         };
         let len = (end - start) as u64;
         match (h >> 3) & 0x0F {
-            OBU_SEQUENCE_HEADER => seq = true,
+            OBU_SEQUENCE_HEADER => {
+                if o.metadata > 0 {
+                    o.placed = false;
+                }
+            }
             OBU_FRAME_HEADER | OBU_FRAME => {
                 o.frames += 1;
                 frame = true;
@@ -980,7 +996,7 @@ fn obus(data: &[u8], mut meta: impl FnMut(&[u8])) -> Obus {
                 o.metadata += 1;
                 o.bytes = o.bytes.saturating_add(len);
                 meta(data.get(pos..end).unwrap_or_default());
-                if !seq || frame {
+                if frame {
                     o.placed = false;
                 }
             }
@@ -1365,7 +1381,10 @@ pub(crate) mod tests {
         mp4a_with, nclc, nclx, trak_timed,
     };
     use crate::sei::tests::{bt2020, bt2020_av1, mdcv_bytes};
-    use ::av1::{ColorInfo, EncodeOptions, Encoded, Image, Layout, VideoTiming};
+    use ::av1::{
+        ColorInfo, EncodeOptions, Encoded, Image, Layout, Metadata, VideoEncoder, VideoFormat,
+        VideoFrame, VideoOptions, VideoTiming,
+    };
     use std::io::Cursor;
 
     static GO: AtomicBool = AtomicBool::new(false);
@@ -1382,6 +1401,9 @@ pub(crate) mod tests {
 
     /// `video_flags(true, true, false)`: sync, depends on no sample, may be depended on.
     const KEY: u32 = 0x0240_0000;
+
+    /// `video_flags(false, false, false)`: not sync, depends on a sample, may be depended on.
+    const INTER: u32 = 0x0141_0000;
 
     const BT709: ColorInfo = ColorInfo {
         color_primaries: 1,
@@ -2333,15 +2355,24 @@ pub(crate) mod tests {
             assert_eq!((a.flags, a.limits, a.metadata), (SKIPPED, SKIPPED, SKIPPED));
             pass_but(&a, &["frames", "flags", "limits", "metadata"]);
         }
-        // An inter and a switch frame whose headers read (bit 1) stop the walk too.
-        for switch in [false, true] {
-            let mut c = toy(&seq, 0, &key);
-            c.samples[1].0 = toy_inter(switch);
-            let a = run(&c);
-            assert_eq!(a.frames, fails(2, 1));
-            assert_eq!((a.flags, a.limits, a.metadata), (SKIPPED, SKIPPED, SKIPPED));
-            pass_but(&a, &["frames", "flags", "limits", "metadata"]);
-        }
+        // A switch frame whose header reads (bit 1) stops the walk too.
+        let mut c = toy(&seq, 0, &key);
+        c.samples[1].0 = toy_inter(true);
+        let a = run(&c);
+        assert_eq!(a.frames, fails(2, 1));
+        assert_eq!((a.flags, a.limits, a.metadata), (SKIPPED, SKIPPED, SKIPPED));
+        pass_but(&a, &["frames", "flags", "limits", "metadata"]);
+        // An inter frame is accepted: not sync, depends on a sample, may be depended on.
+        let mut c = toy(&seq, 0, &key);
+        c.samples[1] = (toy_inter(false), 20, INTER);
+        pass_but(&run(&c), &[]);
+        // The first unit without a sequence header (bit 8).
+        let mut c = toy(&seq, 0, &key);
+        c.samples[0].0 = toy_frame(0, true, 0, None, None);
+        let a = run(&c);
+        assert_eq!(a.frames, fails(256, 0));
+        assert_eq!(a.flags, fails(2, 0));
+        pass_but(&a, &["frames", "flags"]);
         // Bit 6: operating point 0 of `operating_point_idc` 0x101 holds temporal layer 0 only,
         // so the reader drops a metadata OBU of `temporal_id` 1 that the own walk counts. The
         // sequence header fails `config` bit 3, and the OBU `metadata` bit 0.
@@ -2386,6 +2417,9 @@ pub(crate) mod tests {
         // Before the sequence header or after the frame it is not placed.
         assert!(!walk(&[&meta[..], s].concat()).placed);
         assert!(!walk(&[s, &meta[..]].concat()).placed);
+        // A sample without a sequence header (an inter unit) may carry metadata before its frame.
+        assert!(walk(&[&meta[..], &s[h..]].concat()).placed);
+        assert!(!walk(&[&s[h..], &meta[..]].concat()).placed);
         // A size past the sample, a truncated LEB128, padding and tile list OBUs.
         assert!(!walk(&s[..s.len() - 1]).ok);
         assert!(!walk(&[0x32, 0x80]).ok);
@@ -2836,6 +2870,137 @@ pub(crate) mod tests {
         let src = sei_source(hvcc_with(&[pre]), &[first, second, third], 20, None);
         let f0 = vec![private(5, info), private(136, info), private(5, near)];
         (src, [f0, vec![private(5, info)], vec![]])
+    }
+
+    /// The metadata OBU of `metadata_type` and `payload`, as av1-rs's video encoder takes it.
+    fn meta(metadata_type: u64, payload: &[u8]) -> Metadata {
+        Metadata {
+            metadata_type,
+            payload: payload.to_vec(),
+        }
+    }
+
+    /// The MDCV of [`hdr`] and the CLL `cll`.
+    fn hdr_meta(cll: &[u8]) -> Vec<Metadata> {
+        vec![meta(2, &bt2020_av1()), meta(1, cll)]
+    }
+
+    /// Three 32x24 frames at 30 fps coded by av1-rs's video encoder, a key frame at most every
+    /// second frame, frame `i` with the metadata `md[i]`: each unit's `key` and sample, and the
+    /// `av1C` with the sequence header.
+    pub(crate) fn video(md: &[Vec<Metadata>]) -> (Vec<(bool, Vec<u8>)>, Vec<u8>) {
+        let format = VideoFormat {
+            width: 32,
+            height: 24,
+            bit_depth: 8,
+            layout: Layout::Yuv420,
+            color: BT709,
+        };
+        let opts = VideoOptions {
+            quality: 85,
+            speed: ::av1::Speed::Default,
+            timing: VideoTiming {
+                timescale: 600,
+                min_gap: Some(20),
+                max_frames_per_second: 3,
+            },
+            key_interval: 2,
+            rate_cap: None,
+        };
+        let limits = ::av1::Limits::default();
+        let mut e = VideoEncoder::new(&format, &opts, &limits).unwrap();
+        let mut units = Vec::new();
+        for (t, m) in (0u16..).zip(md) {
+            let y: Vec<u16> = (0..32 * 24).map(|i| (i % 32) * 4 + t * 8 + 16).collect();
+            let uv = vec![128u16; 16 * 12];
+            let frame = VideoFrame {
+                image: Image {
+                    width: 32,
+                    height: 24,
+                    bit_depth: 8,
+                    layout: Layout::Yuv420,
+                    planes: [&y, &uv, &uv],
+                    strides: [32, 16, 16],
+                    color: BT709,
+                },
+                pts: u64::from(t) * 20,
+                force_key: false,
+                metadata: m,
+            };
+            let u = e.encode(&frame, &limits, &GO).unwrap();
+            units.push((u.key, u.sample().to_vec()));
+        }
+        (units, [&e.av1c()[..], e.sequence_header()].concat())
+    }
+
+    /// A copy of the units of [`video`] for `src`: key units sync, the others inter.
+    pub(crate) fn video_copy(src: &[u8], units: &[(bool, Vec<u8>)], av1c: &[u8]) -> Vec<u8> {
+        let mut c = spec(&enc());
+        c.av1c = av1c.to_vec();
+        c.samples = units
+            .iter()
+            .map(|(key, s)| (s.clone(), 20, if *key { KEY } else { INTER }))
+            .collect();
+        write(src, &c)
+    }
+
+    /// A source of three pictures with an MDCV and a CLL in its `hvcC`, and the CLL `cll` in
+    /// picture 1: a repeat of the CLL of the `hvcC`, or a change.
+    fn cll_source(cll: &[u8; 4]) -> Vec<u8> {
+        let pre = sei_nal(39, &[(137, &bt2020()[..]), (144, &CLL[..])]);
+        let update = sei_nal(39, &[(144, &cll[..])]);
+        let (plain, second) = (au(&[&SLICE[..]]), au(&[&update[..], &SLICE[..]]));
+        sei_source(hvcc_with(&[pre]), &[plain.clone(), second, plain], 20, None)
+    }
+
+    /// A copy coded inter by av1-rs's video encoder, with the persisting messages on every
+    /// unit, passes every check; the key units carry the sequence header and the others do not.
+    #[test]
+    fn inter_copy_passes() {
+        let src = cll_source(&CLL);
+        let m = hdr_meta(&CLL);
+        let (units, av1c) = video(&[m.clone(), m.clone(), m]);
+        assert!(units[0].0 && units.iter().any(|u| !u.0));
+        for (key, s) in &units {
+            assert_eq!((s[0] >> 3) & 0x0F == OBU_SEQUENCE_HEADER, *key);
+        }
+        let a = go(&src, &video_copy(&src, &units, &av1c)).unwrap();
+        pass_but(&a, &[]);
+        assert_eq!(a.frames, ok(0, -1));
+        assert_eq!(a.flags, ok(0, -1));
+        assert_eq!(a.metadata, ok(0, -1));
+        assert!(a.q_idx.is_some());
+    }
+
+    /// A metadata OBU after the frame OBU of an inter unit fails `frames` bit 7.
+    #[test]
+    fn late_metadata_on_an_inter_unit() {
+        let src = cll_source(&CLL);
+        let m = hdr_meta(&CLL);
+        let (mut units, av1c) = video(&[m.clone(), m.clone(), m]);
+        let at = units.iter().position(|u| !u.0).unwrap();
+        units[at].1.extend(obu(OBU_METADATA, &private(5, b"late")));
+        let a = go(&src, &video_copy(&src, &units, &av1c)).unwrap();
+        let i = i64::try_from(at).unwrap();
+        assert_eq!(a.frames, fails(128, i));
+        assert_eq!(a.metadata, fails(1, i));
+        pass_but(&a, &["frames", "metadata"]);
+    }
+
+    /// A persisting message that changes on an inter unit fails `metadata` bit 1; an exact repeat
+    /// on it passes.
+    #[test]
+    fn persisting_change_on_an_inter_unit() {
+        let new: [u8; 4] = [0x03, 0xE9, 0x01, 0x90];
+        for cll in [CLL, new] {
+            let src = cll_source(&cll);
+            let (units, av1c) = video(&[hdr_meta(&CLL), hdr_meta(&cll), hdr_meta(&cll)]);
+            assert!(!units[1].0);
+            let a = go(&src, &video_copy(&src, &units, &av1c)).unwrap();
+            let want = if cll == CLL { ok(0, -1) } else { fails(2, 1) };
+            assert_eq!(a.metadata, want, "{cll:?}");
+            pass_but(&a, &["metadata"]);
+        }
     }
 
     /// An exact repeat of a 5 or 136 on one picture is expected once; a repeat on a later

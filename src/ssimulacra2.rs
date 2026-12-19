@@ -53,8 +53,8 @@ impl<'a> Image<'a> {
     }
 }
 
-/// The most threads a score uses, the calling thread included: more would add only stacks.
-const MAX_THREADS: usize = 8;
+/// The most threads a score or the copy decode uses, the calling thread included.
+pub(crate) const MAX_THREADS: usize = 8;
 
 /// The stack of each thread a score starts. The tasks keep their rows on the heap and use a few
 /// KiB of stack.
