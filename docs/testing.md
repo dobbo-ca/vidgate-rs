@@ -260,8 +260,8 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
   `ssimulacra2` and `temporal` do not run. With the first sample repeated at the end, `decode`
   fails at `[kept, kept]`. A swap puts inter frames on the wrong references, and the copy is
   refused: with samples 20 and 40 swapped, `decode` fails at a kept frame of 20 or more and the
-  scores do not run; with samples 56 and 57 swapped, `decode`, `ssimulacra2` or `temporal`
-  fails. The log prints each result.
+  scores do not run; with samples 56 and 57 swapped, and with the last two (58 and 59),
+  `decode`, `ssimulacra2` or `temporal` fails. The log prints each result.
 - `fixture_reference_limits_and_cancel`: a `max_alloc` of 1 MiB is `LimitExceeded`, and a set
   cancel flag is `Cancelled`.
 - `fixture_reference_cost`: `check` over `m4a_full` and `m4_full` and their copies with 1 and 4

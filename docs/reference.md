@@ -218,8 +218,7 @@ the table with the extension's fixtures.
 - The check passes when `|d(f) - d(f - 1)| <= T` for every `f > 0`.
 - `summary = [max |d(f) - d(f - 1)|, the f of that maximum, or -1 with one frame]`.
 - Why: a copy whose quality steps between frames (the encoder rate cap can move one frame from
-  q75 to q60) shows as pumping; this check sees it. The all-intra copy report gives the
-  per-frame `d(f)` around each such step.
+  q75 to q60) shows as pumping; this check sees it.
 
 ## Floors
 

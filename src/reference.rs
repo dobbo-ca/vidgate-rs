@@ -1883,7 +1883,7 @@ mod tests {
     /// wrong frames and only the last kept frame finds none: the decode check fails there and
     /// the scores are skipped. A sample left over fails past the last kept frame. A swap puts
     /// inter frames on the wrong references and is refused: samples 20 and 40 fail the decode
-    /// check, and samples 56 and 57 fail the decode check or a score.
+    /// check, and samples 56 and 57, and the last two, fail the decode check or a score.
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_copy_samples_changed() {
@@ -1940,6 +1940,21 @@ mod tests {
             Box::new(v.into_iter())
         });
         println!("swapped 56, 57: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
+        assert!(
+            d.ran && s.ran == d.pass && t.ran == d.pass,
+            "{d:?} {s:?} {t:?}"
+        );
+        assert!(!(d.pass && s.pass && t.pass), "{d:?} {s:?} {t:?}");
+
+        // The last two kept frames, with no frame after them to stop the decode: still
+        // refused, by the decode check or a score.
+        assert_eq!(kept, 60);
+        let ([s, t, _, d], figures) = run(|u| {
+            let mut v: Vec<_> = u.collect();
+            v.swap(58, 59);
+            Box::new(v.into_iter())
+        });
+        println!("swapped last two: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
         assert!(
             d.ran && s.ran == d.pass && t.ran == d.pass,
             "{d:?} {s:?} {t:?}"
