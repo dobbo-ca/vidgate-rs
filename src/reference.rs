@@ -1940,7 +1940,10 @@ mod tests {
             Box::new(v.into_iter())
         });
         println!("swapped 56, 57: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
-        assert!(d.ran && s.ran == d.pass && t.ran == d.pass, "{d:?} {s:?} {t:?}");
+        assert!(
+            d.ran && s.ran == d.pass && t.ran == d.pass,
+            "{d:?} {s:?} {t:?}"
+        );
         assert!(!(d.pass && s.pass && t.pass), "{d:?} {s:?} {t:?}");
     }
 
