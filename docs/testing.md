@@ -138,7 +138,7 @@ distinct references, the current frame and 4 tile workers, not the estimate's ca
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`12fdb3bf43b4afb662ad2bfcc9ce5e9ed0aa7fa8` (a file fetch, not a Cargo dependency). The `fixtures`
+`9244402390a68d04b67114fd0b9fc06ee66f4a4e` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, the pins of vidcopy-rs's own fixture
 stage), and the script checks every file against `SHA256SUMS`, so a different file fails the job.
@@ -160,7 +160,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `12fdb3bf43b4afb662ad2bfcc9ce5e9ed0aa7fa8` (the same commit as the fixture recipe) and
+commit `9244402390a68d04b67114fd0b9fc06ee66f4a4e` (the same commit as the fixture recipe) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
@@ -191,7 +191,7 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   summaries `[60, 0]`, `[60, 0]`, `[30, 0]`, `[120, 0]`, `[60, 0]`, `[3, 0]` and `[3, 0]`, then
   `[3, 0]` for each of the six (samples scanned);
 - `av1::check` of each copy against its source fixture with the parameters it was made with
-  (cap 360, and 180 for `tapt`, without the rate opt-in, quality 85, first try): every check
+  (cap 360, and 180 for `tapt`, without the rate opt-in, quality 75, first try): every check
   runs and passes, `metadata` included (the source SEI as metadata OBUs), and the `level`
   summary is `[0, 1]` (level 2.1) for the six 640x360 copies and `[0, 0]` (level 2.0, the lowest
   level the level table allows for the small `tapt` copy and the six 320x180 colour copies). The
@@ -200,20 +200,21 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   `bt601_625`, 6, 6, 6 for `bt601_525` and 9, 16, 9 for the three PQ copies;
 - `check_av1` of each copy against its source fixture with the same parameters: an `Ok` record
   whose every check runs, the four reference checks included, with `source_hash` and `decode`
-  passing (`decode` is `[frames, -1]`); the log gives the SSIMULACRA2 and temporal summaries and
-  figures of each copy. Every check passes and so does `pass()`. (The `pq_sei` and `pq_boxes`
-  sources carry x265's info SEI in the `hvcC` and again in band on the first picture; the copy
-  carries it once, `docs/av1.md`, Metadata.) `ftyp` is `iso5` (`[0, 5]`) for the video-only
-  copies and `iso6` (`[0, 6]`) for the two `_full` copies, whose AAC `roll` group the copy
-  carries as an `sbgp` in each audio `traf`. The `q_idx` minimum and maximum are on the quality
-  ladder of the copy's depth (45, 83, 120, 157, 194 at 8 bits; 51, 87, 123, 159, 195 for the
-  10-bit `hdr`, `hdr_boxes`, `pq`, `pq_sei` and `pq_boxes`), `lowered` is at most the frame
-  count, and the sizes are the file lengths. The video codecs string is `av01.0.LLM.DD` with
-  the copy's declared level (`01`, `00` for `tapt` and the six colour copies) and depth (`08`,
-  `10` for the five 10-bit copies); the two `_full` copies have one audio string, `mp4a.40.2`
-  (ffmpeg's AAC encoder writes AAC-LC), the others none. No metadata item path is kept, since
-  the copy's metadata equals the source's, and the copy's item count is 0: the fixtures set no
-  tag (the MOV ones drop all metadata, the MP4 ones are written bit-exact).
+  passing (`decode` is `[frames, -1]`); the log gives, for each copy, `pass()`, the copy and
+  source byte sizes, and the SSIMULACRA2 and temporal summaries and figures. Every check passes
+  and so does `pass()`. (The `pq_sei` and `pq_boxes` sources carry x265's info SEI in the
+  `hvcC` and again in band on the first picture; the copy carries it once, `docs/av1.md`,
+  Metadata.) `ftyp` is `iso5` (`[0, 5]`) for the video-only copies and `iso6` (`[0, 6]`) for the
+  two `_full` copies, whose AAC `roll` group the copy carries as an `sbgp` in each audio `traf`.
+  The `q_idx` minimum and maximum are on the steps of the encoder rate cap at the copy's depth
+  (quality 75, 60 and 45: 70, 107, 144 at 8 bits; 75, 111, 147 for the 10-bit `hdr`,
+  `hdr_boxes`, `pq`, `pq_sei` and `pq_boxes`), `lowered` is at most the frame count, and the
+  sizes are the file lengths. The video codecs string is `av01.0.LLM.DD` with the copy's
+  declared level (`01`, `00` for `tapt` and the six colour copies) and depth (`08`, `10` for the
+  five 10-bit copies); the two `_full` copies have one audio string, `mp4a.40.2` (ffmpeg's AAC
+  encoder writes AAC-LC), the others none. No metadata item path is kept, since the copy's
+  metadata equals the source's, and the copy's item count is 0: the fixtures set no tag (the MOV
+  ones drop all metadata, the MP4 ones are written bit-exact).
 - `copies_match_dav1d`: the `dav1d` stage decodes every copy with ffmpeg 5.1.3 `-c:v libdav1d`
   (film grain off, no edit list, every frame kept) to raw planar 4:2:0 in the stream's own pixel
   format (`yuv420p`, or `yuv420p10le` for the five 10-bit copies), one `<copy>.yuv` each in

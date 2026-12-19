@@ -61,12 +61,12 @@ const TEN_BIT: [bool; 13] = [
 /// The reference path of `check_av1` needs the default split (`docs/reference.md`, Memory).
 const LIMITS: Limits = Limits::new(794 << 20);
 
-/// The parameters vidcopy-rs made a copy with: its cap, no opt-in, quality 85, first try.
+/// The parameters vidcopy-rs made a copy with: its cap, no opt-in, quality 75, first try.
 fn params(cap: u32) -> Params {
     Params {
         short_side_cap: Some(cap),
         full_frame_rate: false,
-        q: 85,
+        q: 75,
         r: 0,
     }
 }
@@ -293,19 +293,21 @@ fn check_av1_on_every_copy() {
             "{name}"
         );
         let s = r.ssimulacra2.unwrap_or_else(|| panic!("{name}: {r:?}"));
+        let (pass, bytes, src) = (r.pass(), r.copy.size, r.source.size);
+        print!("{name}: pass {pass}, bytes {bytes} source {src}, ");
         println!(
-            "{name}: SSIMULACRA2 {ssim:?} p1 {} mean {}, temporal {temporal:?}",
+            "SSIMULACRA2 {ssim:?} p1 {} mean {}, temporal {temporal:?}",
             s.p1, s.mean
         );
         assert!(r.pass(), "{name}: {r:?}");
         // The writer's brand rule: `iso6` for the two copies with an AAC track, whose `roll`
         // group the copy carries as an `sbgp` in each audio `traf`; `iso5` for the others.
         assert_eq!(r.ftyp.summary, [0, 5 + i64::from(audio)], "{name}");
-        // Quality 85 and the byte-rate cap's steps below it, at the copy's bit depth.
-        let ladder: [u8; 5] = if TEN_BIT[i] {
-            [51, 87, 123, 159, 195]
+        // Quality 75 and the encoder rate cap's steps below it (60, 45), at the copy's bit depth.
+        let ladder: [u8; 3] = if TEN_BIT[i] {
+            [75, 111, 147]
         } else {
-            [45, 83, 120, 157, 194]
+            [70, 107, 144]
         };
         let q = a.q_idx.unwrap_or_else(|| panic!("{name}: {a:?}"));
         assert!(
