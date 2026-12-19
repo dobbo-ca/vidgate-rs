@@ -194,6 +194,7 @@ fn check_with<S: Read + Seek, C: Read + Seek>(
     let opts = ::av1::Options {
         film_grain: false,
         keep_metadata: false,
+        tile_exit_check: true,
         ..::av1::Options::default()
     };
     let al = ::av1::Limits {
@@ -1746,6 +1747,7 @@ mod tests {
                 let opts = ::av1::Options {
                     film_grain: false,
                     keep_metadata: false,
+                    tile_exit_check: true,
                     ..::av1::Options::default()
                 };
                 let al = ::av1::Limits {
@@ -1878,12 +1880,13 @@ mod tests {
         );
     }
 
-    /// A copy with a sample dropped, repeated or swapped. Every av1-rs sample is a shown frame
-    /// (one key frame, then inter frames), so a dropped sample shifts the later ones onto the
-    /// wrong frames and only the last kept frame finds none: the decode check fails there and
-    /// the scores are skipped. A sample left over fails past the last kept frame. A swap puts
-    /// inter frames on the wrong references and is refused: samples 20 and 40 fail the decode
-    /// check, and samples 56 and 57, and the last two, fail the decode check or a score.
+    /// A copy with a sample dropped, repeated, swapped or replaced. Every av1-rs sample is a
+    /// shown frame (one key frame, then inter frames), so a dropped sample shifts the later ones
+    /// onto the wrong frames, and the frame after the gap fails the tile exit check: the decode
+    /// check fails there and the scores are skipped. A copy one sample short fails at the last
+    /// kept frame, and a sample left over past it. A swap puts inter frames on the wrong
+    /// references, and the first swapped frame fails the tile exit check. The key frame put in
+    /// place of the last sample decodes, and a score refuses it.
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_copy_samples_changed() {
@@ -1906,6 +1909,14 @@ mod tests {
             let all = u.enumerate().filter(|(i, _)| *i != 10);
             Box::new(all.map(|(_, s)| s))
         });
+        // The frame after the gap reads the CDFs and references of the wrong frame: its tiles
+        // fail the exit check (spec 8.2.4), so the decode stops there, not at the frame count.
+        assert_eq!(d.summary, [10, 10]);
+        assert!(d.ran && !d.pass && !s.ran && !t.ran && figures.is_none());
+
+        // One sample short: the copy runs out at the last kept frame.
+        assert_eq!(kept, 60);
+        let ([s, t, _, d], figures) = run(|u| Box::new(u.take(59)));
         assert_eq!(d.summary, [kept - 1, kept - 1]);
         assert!(d.ran && !d.pass && !s.ran && !t.ran && figures.is_none());
 
@@ -1932,34 +1943,111 @@ mod tests {
         assert!(d.ran && !d.pass && d.summary[1] >= 20, "{d:?}");
         assert!(!s.ran && !t.ran && figures.is_none(), "{s:?} {t:?}");
 
-        // Two inter frames near the end, with few frames after them to stop the decode: still
-        // refused, by the decode check or a score.
+        // Two inter frames near the end, and the last two: the first swapped frame reads the
+        // wrong references and fails the tile exit check (spec 8.2.4).
         let ([s, t, _, d], figures) = run(|u| {
             let mut v: Vec<_> = u.collect();
             v.swap(56, 57);
             Box::new(v.into_iter())
         });
         println!("swapped 56, 57: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
-        assert!(
-            d.ran && s.ran == d.pass && t.ran == d.pass,
-            "{d:?} {s:?} {t:?}"
-        );
-        assert!(!(d.pass && s.pass && t.pass), "{d:?} {s:?} {t:?}");
-
-        // The last two kept frames, with no frame after them to stop the decode: still
-        // refused, by the decode check or a score.
-        assert_eq!(kept, 60);
+        assert_eq!(d.summary, [56, 56]);
+        assert!(d.ran && !d.pass && !s.ran && !t.ran && figures.is_none());
         let ([s, t, _, d], figures) = run(|u| {
             let mut v: Vec<_> = u.collect();
             v.swap(58, 59);
             Box::new(v.into_iter())
         });
         println!("swapped last two: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
+        assert_eq!(d.summary, [58, 58]);
+        assert!(d.ran && !d.pass && !s.ran && !t.ran && figures.is_none());
+
+        // The key frame in place of the last sample: every frame decodes, so the scores run,
+        // and the last frame, a picture of frame 0, is refused by a score.
+        let ([s, t, _, d], figures) = run(|u| {
+            let mut v: Vec<_> = u.collect();
+            if let Some(&Ok(k)) = v.first() {
+                v[59] = Ok(k);
+            }
+            Box::new(v.into_iter())
+        });
+        println!("key frame last: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
+        assert!(d.ran && d.pass && s.ran && t.ran, "{d:?} {s:?} {t:?}");
+        assert!(!(s.pass && t.pass), "{s:?} {t:?}");
+    }
+
+    /// One padding bit set after the last tile of one frame of the copy (spec 8.2.4, the exit
+    /// process of the symbol decoder) changes no sample: av1-rs decodes the same frames and counts
+    /// the tile, and with `tile_exit_check` refuses the frame. The copy decode then fails at that
+    /// frame, and the scores do not run.
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_copy_bad_tile_exit() {
+        let dir = std::env::var_os(C).expect(C);
+        let orig = std::fs::read(std::path::Path::new(&dir).join("m4a_full.av1.mp4")).unwrap();
+        let ranges: Vec<_> = {
+            let mut budget = 64 << 20;
+            let m = movie(&mut io::Cursor::new(&orig), &mut budget, &GO).unwrap();
+            let video = m.tracks.iter().find(|t| is_video(t)).unwrap();
+            let iso = boxes::iso_limits(budget);
+            let walk = video.samples(io::Cursor::new(&orig), &iso, &GO);
+            walk.map(|s| s.unwrap().range).collect()
+        };
+        // The last byte of a sample ends its last tile: the trailing bit, then zero padding.
+        // With bit 0 clear, that bit is padding.
+        let found = ranges.iter().enumerate().skip(1).find_map(|(i, e)| {
+            let at = usize::try_from(e.offset + e.length).ok()?.checked_sub(1)?;
+            if orig[at] & 1 == 0 {
+                Some((i, at))
+            } else {
+                None
+            }
+        });
+        let (k, at) = found.expect("a sample whose last byte has bit 0 clear");
+        let mut changed = orig.clone();
+        changed[at] |= 1;
+
+        let decode = |data: &[u8], strict: bool| {
+            let opts = ::av1::Options {
+                film_grain: false,
+                keep_metadata: false,
+                tile_exit_check: strict,
+                ..::av1::Options::default()
+            };
+            let mut dec = ::av1::Decoder::new(opts, ::av1::Limits::default());
+            let units = video_samples(data);
+            let out: Vec<_> = units
+                .into_iter()
+                .map(|u| dec.decode_temporal_unit(u, ::av1::Format::Section5, &GO))
+                .collect();
+            (out, dec.tile_exits())
+        };
+        let (want, exits) = decode(&orig, false);
+        assert!(want.iter().all(Result::is_ok) && exits.1 == 0, "{exits:?}");
+        let (got, bad) = decode(&changed, false);
+        assert!(got == want, "the changed bit changes the frames");
+        assert!(bad.1 > 0, "{bad:?}");
+        let (strict, _) = decode(&changed, true);
+        assert!(strict[..k].iter().all(Result::is_ok));
+        let e = strict[k].as_ref().err();
+        assert!(matches!(e, Some(::av1::Error::Invalid(_))), "{e:?}");
+
+        let params = Params {
+            short_side_cap: Some(360),
+            ..Params::default()
+        };
+        let limits = Limits::new(794 << 20);
+        let (src, copy) = (open(F, "m4a_full.mp4"), io::Cursor::new(changed));
+        let target = full_target();
+        let got = check_with(src, copy, target, &params, &limits, &GO, |u| u);
+        let ([s, t, _, d], figures) = got.unwrap();
+        println!("bad tile exit in sample {k}: decode {d:?}, ssim {s:?}, temporal {t:?}");
         assert!(
-            d.ran && s.ran == d.pass && t.ran == d.pass,
-            "{d:?} {s:?} {t:?}"
+            d.ran && !d.pass && !s.ran && !t.ran && figures.is_none(),
+            "{d:?}"
         );
-        assert!(!(d.pass && s.pass && t.pass), "{d:?} {s:?} {t:?}");
+        // The copy has one sample per kept frame: k frames decode, the frame k fails.
+        assert_eq!(d.summary, [k as i64, k as i64]);
     }
 
     /// A memory limit below the walks part is `LimitExceeded`; a set cancel flag is `Cancelled`.

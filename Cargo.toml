@@ -9,13 +9,13 @@ publish = false
 
 [dependencies]
 isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "bfbd0fa1416e2c4a3de692be81c809fac7853b40" }
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "d6793b434497d73062b8103c72a7657b1db5ca0a" }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "20c373042cb2ee6fd0cc06a16200950b8200c7cb" }
 hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "a8d415ad0b6ec8e1cd68ab720524a484074ac720" }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b91c7b71d3557f8c15af8a565249d81" }
 
 # The tests build inter copies with av1-rs's video encoder.
 [dev-dependencies]
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "d6793b434497d73062b8103c72a7657b1db5ca0a", features = ["unstable-video"] }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "20c373042cb2ee6fd0cc06a16200950b8200c7cb", features = ["unstable-video"] }
 
 [features]
 # The fixture tests (tests/census.rs, tests/entry.rs, tests/copies.rs and the `fixture_` unit tests)
