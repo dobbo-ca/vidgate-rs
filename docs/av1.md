@@ -34,7 +34,7 @@ above 100 or an `r` above 2 is `InvalidParams`, before anything is read.
 
 `q_idx` is report-only: no check reads it. It holds the lowest and highest `base_q_idx` (AV1
 5.9.12) of the copy's frame headers, `show_existing_frame` left out, and `lowered`, the frames
-whose `base_q_idx` is not the one of `params.q`: the frames the byte-rate cap encoded at a lower
+whose `base_q_idx` is not the one of `params.q`: the frames the encoder rate cap coded at a lower
 quality (with `r` above 0 the encoder starts below `q`, so every frame). It is `None` when no
 frame header was read. The `base_q_idx` of a quality `q` is av1-rs's encoder mapping for 4:2:0
 (a private function there; the crate keeps a copy with golden vectors): with `k` 45 at 8 bits

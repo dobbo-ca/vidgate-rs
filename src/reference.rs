@@ -1882,8 +1882,8 @@ mod tests {
     /// (one key frame, then inter frames), so a dropped sample shifts the later ones onto the
     /// wrong frames and only the last kept frame finds none: the decode check fails there and
     /// the scores are skipped. A sample left over fails past the last kept frame. A swap puts
-    /// inter frames on the wrong references: either the decode check fails (and the scores are
-    /// skipped), or the copy decodes and scores worse than the copy.
+    /// inter frames on the wrong references and is refused: samples 20 and 40 fail the decode
+    /// check, and samples 56 and 57 fail the decode check or a score.
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_copy_samples_changed() {
@@ -1920,20 +1920,28 @@ mod tests {
         assert_eq!(d.summary, [kept, kept]);
         assert!(d.ran && !d.pass && !s.ran && !t.ran && figures.is_none());
 
+        println!("unchanged: ssim {ssim:?}, temporal {temporal:?}");
         let ([s, t, _, d], figures) = run(|u| {
             let mut v: Vec<_> = u.collect();
             v.swap(20, 40);
             Box::new(v.into_iter())
         });
-        println!("unchanged: ssim {ssim:?}, temporal {temporal:?}");
-        println!("swapped: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
-        if d.pass {
-            assert!(figures.is_some());
-            assert!(s.summary[0] < ssim.summary[0], "{s:?} {ssim:?}");
-            assert!(t.summary[0] > temporal.summary[0], "{t:?} {temporal:?}");
-        } else {
-            assert!(d.ran && !s.ran && !t.ran && figures.is_none(), "{d:?}");
-        }
+        println!("swapped 20, 40: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
+        // Refused: the decode check fails at or after frame 20 (frames 0 to 19 are the copy's
+        // own), so the scores do not run.
+        assert!(d.ran && !d.pass && d.summary[1] >= 20, "{d:?}");
+        assert!(!s.ran && !t.ran && figures.is_none(), "{s:?} {t:?}");
+
+        // Two inter frames near the end, with few frames after them to stop the decode: still
+        // refused, by the decode check or a score.
+        let ([s, t, _, d], figures) = run(|u| {
+            let mut v: Vec<_> = u.collect();
+            v.swap(56, 57);
+            Box::new(v.into_iter())
+        });
+        println!("swapped 56, 57: decode {d:?}, ssim {s:?}, temporal {t:?}, figures {figures:?}");
+        assert!(d.ran && s.ran == d.pass && t.ran == d.pass, "{d:?} {s:?} {t:?}");
+        assert!(!(d.pass && s.pass && t.pass), "{d:?} {s:?} {t:?}");
     }
 
     /// A memory limit below the walks part is `LimitExceeded`; a set cancel flag is `Cancelled`.
