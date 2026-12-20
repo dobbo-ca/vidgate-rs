@@ -52,6 +52,7 @@ pub mod census;
 mod chan;
 mod colour;
 mod dolby;
+mod dovi_carry;
 pub mod entry;
 mod hash;
 pub mod level;
@@ -213,8 +214,10 @@ pub enum Feature {
     /// `stdp`, `subs`, `stps`, `stsh`, `saiz`, `saio`) or a sample group box in a fragment, or a
     /// `minf` `hdlr` that is not a QuickTime data handler (`dhlr`).
     SampleTable,
-    /// A Dolby Vision sample entry, configuration box, HEVC RPU NAL unit or AV1 metadata OBU; for
-    /// [`av1::check`], an ITU-T T.35 SEI message with the Dolby Vision prefix.
+    /// A Dolby Vision sample entry, configuration box, HEVC RPU NAL unit or AV1 metadata OBU,
+    /// except in a Dolby Vision 8.4 source, whose configuration, base layer and per-sample RPU
+    /// must pass the rules of `docs/tracks.md` (source check 6) instead; for [`av1::check`], an
+    /// ITU-T T.35 SEI message with the Dolby Vision prefix.
     DolbyVision,
     /// A video sample entry other than HEVC, AVC or AV1, or an HEVC entry without a readable
     /// `hvcC`; for [`av1::check`], any source entry other than HEVC, or an HEVC extension hevc-rs

@@ -36,6 +36,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "dovi"
+version = "0.1.0"
+source = "git+https://github.com/dobbo-ca/dovi-rs?rev=3fe7e1ea96471beadb1f91366925cf329c15425a#3fe7e1ea96471beadb1f91366925cf329c15425a"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -79,6 +84,7 @@ name = "vidgate"
 version = "0.1.0"
 dependencies = [
  "av1",
+ "dovi",
  "hevc",
  "isobmff",
  "yuvscale",

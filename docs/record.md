@@ -119,7 +119,10 @@ and 9 AV1 checks, `ftyp` and the 4 reference checks, has `ran` and `pass`. A che
 run fails the record. The rate figures, `q_idx`, the metadata item paths and count, the codecs
 strings, the hashes and `simd` are facts, not inputs.
 Checks that do not apply to a copy (no audio, no `tapt`, ...) run and pass. A Dolby Vision
-source is an `Err` (`Unsupported(DolbyVision)`).
+source other than a Dolby Vision 8.4 source is an `Err` (`Unsupported(DolbyVision)`). A Dolby
+Vision 8.4 source passes the source checks, but its record fails: `tracks.dolby` does not run
+(`[false,false,0,1]`), because the Dolby Vision checks of a copy are not written yet
+(`docs/tracks.md`, source check 6).
 
 ## `ftyp`
 

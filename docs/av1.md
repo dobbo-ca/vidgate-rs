@@ -250,7 +250,7 @@ Each picture, in presentation order and dropped pictures too, updates the persis
 | 144 CLL, 4 bytes | type 1, persisting; another size: `Malformed` |
 | 147, 148 | private type 6, `[payloadType] ++ payload`, persisting |
 | 5, 136 | private type 6, `[payloadType] ++ payload`, this picture only |
-| 4 with T.35 prefix `B5 00 3B` | `Unsupported(DolbyVision)` |
+| 4 with T.35 prefix `B5 00 3B` | `Unsupported(DolbyVision)`, in a Dolby Vision 8.4 source too: it carries its RPUs in NAL units of type 62, not in SEI (`docs/tracks.md`, source check 6) |
 | any other | `Unsupported(Sei)` |
 
 The MDCV (H.265 D.2.28 to AV1 5.8.4) takes the primaries from the order green, blue, red to red,
@@ -317,9 +317,11 @@ every copy sample and at every source NAL unit.
   (`frames` bit 1).
 - The byte-rate cap (`limits` bit 9) covers every sample, inter units included: for each sample
   the bytes of the samples whose decode time lies in `(t - ts, t]`, times 8, are at most
-  `MainMbps` of the level. A copy has no Dolby Vision signal (`tracks::check` refuses it), so
-  no other cap applies. The window runs over decode times, which are the presentation times of
-  a copy without reordering.
+  `MainMbps` of the level. No other cap applies yet: the copy of a source without Dolby Vision
+  has no Dolby Vision signal (the `dolby` check of `tracks::check`), and the record of a Dolby
+  Vision 8.4 source fails until the Dolby Vision copy checks, which bring the Dolby Vision
+  main-tier cap of the copy's level, are written (`docs/tracks.md`, source check 6). The window
+  runs over decode times, which are the presentation times of a copy without reordering.
 - A range extension tool in the SPS or PPS is `ChromaOrDepth`; the multilayer, 3D and SCC
   extensions are `Codec`. The hevc-rs size limits are `Size`.
 - An SEI NAL unit, in a sample or in the `hvcC`, that is not one or more whole

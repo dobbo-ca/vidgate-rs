@@ -5,10 +5,11 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 `ubuntu-24.04-arm` without Docker; so does `cost-arm64`.
 
 - `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
-  separately from the pipeline), then runs `cargo fmt --check`, `cargo clippy --all-targets
-  --all-features -- -D warnings`, `cargo test`, `tests/decode_peak.rs` again with `--nocapture`
-  (its peak lines), and the unit tests again with `VIDGATE_SIMD=scalar` (the scalar SHA-256
-  kernel and scalar SSIMULACRA2).
+  separately from the pipeline) and that no file under `src/` other than `src/dovi_carry.rs`
+  names the `dovi` crate (`dovi::`, `dovi as`, `extern crate dovi`), then runs
+  `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`,
+  `tests/decode_peak.rs` again with `--nocapture` (its peak lines), and the unit tests again with
+  `VIDGATE_SIMD=scalar` (the scalar SHA-256 kernel and scalar SSIMULACRA2).
 - `arm64` installs the toolchain of `rust-toolchain.toml` with rustup and runs the unit tests
   natively on arm64 (the aarch64 SHA2 kernel and the NEON SSIMULACRA2 kernels), then again
   with `VIDGATE_SIMD=scalar`.
@@ -138,15 +139,21 @@ distinct references, the current frame and 4 tile workers, not the estimate's ca
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`9244402390a68d04b67114fd0b9fc06ee66f4a4e` (a file fetch, not a Cargo dependency). The `fixtures`
+`6546d0f979d3430993747ef713001280726a3122` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
-snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, the pins of vidcopy-rs's own fixture
-stage), and the script checks every file against `SHA256SUMS`, so a different file fails the job.
+snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, and dovi_tool 2.3.4 from its GitHub release,
+checked by SHA-256: the pins of vidcopy-rs's own fixture stage), and the script checks every file
+against `SHA256SUMS`, so a different file fails the job. The `copies` stage keeps its own pin of
+vidcopy-rs (below), so the copies do not move with the recipe.
 The fixtures are small synthetic HEVC movies from ffmpeg's `testsrc2`: MOV files of video only,
 with PCM audio and with two video tracks, MP4 files with AAC audio and `udta`/`meta`, an HLG file,
 a file with a `tapt`, an HLG file with `mdcv` and `clli` boxes, files with BT.601 625-line and
 525-line colour codes, PQ files whose HDR metadata is in SEI messages, in boxes, or in both, and
 two PQ files whose SEI differs from the boxes (`pq_boxes_differ.mov`, `pq_mdcv_differ.mov`).
+Six Dolby Vision MP4 files are 256x144 HLG with an RPU in every sample: two 8.4 sources at 24 and
+60 frames per second (`dv84.mp4`, `dv84_60.mp4`), and four that a source check refuses
+(`dv81.mp4`, `dv84_hev1.mp4`, `dv84_nal63.mp4`, `dv84_8bit.mp4`); only `tests/copies.rs` and
+the reference path read them.
 
 The `fixture-tests` stage puts them in `/fixtures` (`VIDGATE_FIXTURES`) and runs the two tests,
 which need the `fixtures` feature, so a plain `cargo test` skips them:
@@ -160,7 +167,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `9244402390a68d04b67114fd0b9fc06ee66f4a4e` (the same commit as the fixture recipe) and
+commit `9244402390a68d04b67114fd0b9fc06ee66f4a4e` (not the commit of the fixture recipe) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
@@ -230,14 +237,25 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
 - `colour_refusals`: `check_av1` of `pq_mdcv_differ.mov` and `pq_boxes_differ.mov`, each against
   the `pq_boxes` copy (these sources have no copy of their own), is
   `Err(Unsupported(Colour))`: their MDCV or CLL SEI differs from their `mdcv` or `clli` box.
+- `dolby_vision_sources`: `dv84.mp4` and `dv84_60.mp4` have one `hvc1` entry with one `dvvC`
+  that passes the sample-entry walk, and `check_av1` of each against the `hdr` copy (they have
+  no copy of their own) is an `Ok` record that fails, with `tracks.dolby` not run
+  (`[false, false, 0, 1]`, `docs/tracks.md`, source check 6). `dv81.mp4` (an 8.1
+  configuration), `dv84_hev1.mp4`, `dv84_nal63.mp4` (a NAL unit of type 63 in the last sample)
+  and `dv84_8bit.mp4` (an 8-bit base layer) are each `Err(Unsupported(DolbyVision))`. The error
+  does not say which rule refused; that the positives carry the same RPUs shows the RPU rules
+  alone do not refuse the negatives, and the configuration and per-sample rules have unit tests
+  in `src/dovi_carry.rs`.
 
 ## Reference path (`src/reference.rs`, `src/md5.rs`, job `fixtures`)
 
 The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `fixtures` feature:
 
-- `reference::source` over `m4`, `m4a`, `hdr` (cap 360), `tapt` (cap 180) and `m4` with both
-  opt-ins on two threads: every picture matches its x265 MD5 hash SEI (`[N, -1]`), and the kept
-  frames are as many as `timing::check` keeps, in order, at the copy's size and the source depth.
+- `reference::source` over `dv84`, `dv84_60`, `m4`, `m4a`, `hdr` (cap 360), `tapt` (cap 180) and
+  `m4` with both opt-ins on two threads: every picture matches its x265 MD5 hash SEI (`[N, -1]`),
+  and the kept frames are as many as `timing::check` keeps, in order, at the copy's size and the
+  source depth. For the two Dolby Vision 8.4 sources every sample's RPU passes the source rules
+  and is held until its picture comes out.
 - The same over the two movies of the `hash-fixtures` stage (`VIDGATE_HASH`), both coded with a
   conformance window (asserted): 204x64 with x265's CRC at 8 bits, and 204x116 with its checksum
   at 10 bits, at 60 frames per second, scaled to a short side of 58. The CRC movie is one row of

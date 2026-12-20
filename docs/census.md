@@ -69,8 +69,9 @@ For each sample entry of each video track (handler `vide`), from the raw bytes o
    types, order, offsets and lengths. Otherwise `Fail::Differs`. A `children()` bug that drops a
    child (for example an ICC `colr`) would otherwise hide from the allow-list in the next step.
 3. **Allow-list, each type at most once,** on the own list: the codec configuration (`hvcC`,
-   `avcC` or `av1C`, which count as one type), the Dolby Vision configuration (`dvcC` or `dvvC`,
-   which count as one type), `colr` of type `nclx` or `nclc`,
+   `avcC` or `av1C`, which count as one type), the Dolby Vision configurations `dvcC` and `dvvC`
+   (two types: which of them a source or copy may have is for `tracks::check` to say),
+   `colr` of type `nclx` or `nclc`,
    `pasp`, `clap`, `mdcv`, `clli`, `amve`, `btrt`, and `fiel` with one field (progressive). Any
    other child (an ICC or other `colr`, an interlaced `fiel`, `gama`, `uuid`, vendor and unknown
    types) is `Fail::NotAllowed`; a second child of a listed type is `Fail::Repeated`.
