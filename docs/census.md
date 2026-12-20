@@ -59,7 +59,12 @@ For each sample entry of each video track (handler `vide`), from the raw bytes o
 1. **Own list.** Skip the box header and the 78 bytes of SampleEntry and VisualSampleEntry fields
    (8.5.2.2, 12.1.3.2), then a size/type loop to the end of the entry. An entry shorter than its
    fixed fields, a child of size 0, size 1 (largesize), size below 8 or past the end of the entry,
-   or fewer than 8 bytes after the last child is `Fail::BoxSize`; the walk stops there.
+   1 to 7 bytes after the last child other than the QuickTime terminator is `Fail::BoxSize`; the
+   walk stops there. The terminator, exactly 4 zero bytes counted in the entry size, ends the walk
+   and passes (Apple QuickTime File Format, Video sample description: "more than or fewer than
+   these four optional bytes ... indicates a malformed sample description"). It cannot hold a box
+   header, so it cannot hide a child from the allow-list. isobmff-rs `children()` also stops
+   before it.
 2. **Same as isobmff-rs.** isobmff-rs `children()` over the same extent must give the same list:
    types, order, offsets and lengths. Otherwise `Fail::Differs`. A `children()` bug that drops a
    child (for example an ICC `colr`) would otherwise hide from the allow-list in the next step.
@@ -84,7 +89,9 @@ allocator), `Cancelled`, `Io`, or `Container` with its error class.
 ## Tests
 
 Unit tests with byte builders (`src/boxes.rs`, `src/census.rs`, `src/entry.rs`): box sizes 0, 1
-and below 8, a box past its parent, a 4-byte terminator; each table form, and the `tkhd` id
+and below 8, a box past its parent, the 4-byte QuickTime terminator (passes) and the tails of
+1, 3, 5 and 7 zero bytes and a 4-byte tail not all zero (fail), an iPhone layout (`hvcC`, `colr`, terminator)
+through the walk and the isobmff-rs comparison; each table form, and the `tkhd` id
 of version 0 and 1; counts that do not fit
 (`stsz` and `trun`); a census over `moov` tables and fragments with every default rule, a `moof`
 before `moov`, a `traf` of an unknown track (fails); `max_alloc` and cancel; every allow-list rule,
