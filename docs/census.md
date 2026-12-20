@@ -90,7 +90,7 @@ allocator), `Cancelled`, `Io`, or `Container` with its error class.
 
 Unit tests with byte builders (`src/boxes.rs`, `src/census.rs`, `src/entry.rs`): box sizes 0, 1
 and below 8, a box past its parent, the 4-byte QuickTime terminator (passes) and the tails of
-1, 3, 5 and 7 zero bytes and 4 non-zero bytes (fail), an iPhone layout (`hvcC`, `colr`, terminator)
+1, 3, 5 and 7 zero bytes and a 4-byte tail not all zero (fail), an iPhone layout (`hvcC`, `colr`, terminator)
 through the walk and the isobmff-rs comparison; each table form, and the `tkhd` id
 of version 0 and 1; counts that do not fit
 (`stsz` and `trun`); a census over `moov` tables and fragments with every default rule, a `moof`
