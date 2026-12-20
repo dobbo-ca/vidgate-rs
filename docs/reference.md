@@ -348,6 +348,20 @@ later from results on real videos:
 
   At Level 6 and above MaxDpbSize is 16 for a 4K picture. A stream that uses all of it needs 32
   pictures, 780 to 840 MiB, and is `LimitExceeded`: the budget does not cover it.
+- **Dolby Vision 8.4 sources** (`docs/tracks.md`, source check 6). The source walk reads each
+  sample's RPU from the sample buffer, checks it as `tracks::check` does, and holds it by its
+  decode index until its picture comes out, so the RPUs leave in presentation order. As each
+  leaves, the scene-cut rule runs: a scene cut on a dropped frame moves to the next kept frame,
+  which must have DM data, else `Unsupported(DolbyVision)`. At most 32 are held (a sample read
+  with 32 held is `Unsupported(DolbyVision)`, before its RPU is parsed), each charged at 1 MiB,
+  the limit of one dovi-rs call: their 32 MiB are taken from the **source decode part**, the
+  part that holds the source pictures, for a Dolby Vision source only. hevc-rs then gets
+  320 MiB at 794 or 1483 MiB (less than 32 MiB is `LimitExceeded`). That holds 12 pictures of
+  3840x2160 with a coded picture of 19 000 000 bytes and 1 MiB more, not one of the whole 22 MB
+  CPB, and not the 4096-wide sizes of the table above with the whole CPB: such a source is
+  `LimitExceeded` (a unit test keeps the 3840x2160 figures). The walks part is charged 128 KiB
+  for the RPU NAL unit buffer and the payload dovi-rs unescapes from it (64 KiB each), and the
+  32 entries of the held RPU list.
 - **The crate's own buffers**, charged to the walks-and-buffers part: the uncropped pulled source
   picture (it leaves hevc-rs's ledger on `pull`; reserved up front from the coded size of the
   `hvcC`), the sample buffer for `push` (grown to the largest sample so far and charged as it

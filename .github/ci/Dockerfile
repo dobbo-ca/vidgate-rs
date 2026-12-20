@@ -1,8 +1,8 @@
 # CI image: every check runs inside this Dockerfile, so CI and a local `docker buildx build` run the
-# same steps. The dependencies, isobmff-rs, av1-rs, hevc-rs and yuvscale-rs, are git dependencies
-# pinned by rev in public GitHub repos (yuvscale-rs brings rayon from crates.io, pinned by the
-# lockfile). They are fetched in their own layer from the manifest and lockfile alone, so only a
-# change to those fetches again; every later step runs offline.
+# same steps. The dependencies, isobmff-rs, av1-rs, hevc-rs, yuvscale-rs and dovi-rs, are git
+# dependencies pinned by rev in public GitHub repos (yuvscale-rs brings rayon from crates.io,
+# pinned by the lockfile). They are fetched in their own layer from the manifest and lockfile
+# alone, so only a change to those fetches again; every later step runs offline.
 # The base images are the Docker Official Images, by digest, from Amazon ECR Public: CI does not pull
 # them from Docker Hub.
 FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS toolchain
@@ -41,8 +41,30 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples -type f -exec touch {} + \
     && cargo build --locked --release --example score && cp target/release/examples/score /usr/local/bin/vidgate-score
 
+# dovi_tool 2.3.4 (MIT, tag commit 614c816b6446) from the GitHub release, the static musl build
+# for the build architecture, checked by SHA-256. CI only: it makes the Dolby Vision fixtures and is
+# never linked into the crate. The binary is found by name, at the tarball root or in a directory.
+# The same stage as vidcopy-rs's, on the same Rust image by digest.
+FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS dovi-tool
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) arch=x86_64; sha=1844258e13c26607b32224bf1fa82b595d3b35949f5467405fda560daad32b3f ;; \
+      arm64) arch=aarch64; sha=b4f22a7db56954efe4ed8d02276d0f991799e84602f3584711be6c9df950cb15 ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    name="dovi_tool-2.3.4-$arch-unknown-linux-musl.tar.gz"; \
+    curl -fsSL -o "/tmp/$name" "https://github.com/quietvoid/dovi_tool/releases/download/2.3.4/$name"; \
+    echo "$sha  /tmp/$name" | sha256sum -c -; \
+    mkdir /tmp/dt && tar -xzf "/tmp/$name" -C /tmp/dt; \
+    bin=$(find /tmp/dt -type f -name dovi_tool | head -n 1); \
+    [ -n "$bin" ]; \
+    install -m 0755 "$bin" /usr/local/bin/dovi_tool; \
+    dovi_tool --version
+
 # The image tools, pinned: the Debian 12.0 image with apt on the snapshot of the 12.0 release, so
-# ffmpeg (5.1.3) and x265 (3.5) never move (tests/oracle/run.sh and the fixtures).
+# ffmpeg (5.1.3) and x265 (3.5) never move (tests/oracle/run.sh and the fixtures), and dovi_tool
+# 2.3.4 (the Dolby Vision fixtures of the recipe below).
 FROM public.ecr.aws/docker/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS fixture-tools
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
@@ -50,6 +72,7 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg=7:5.1.3-1 libx265-199=3.5-2+b1 \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=dovi-tool /usr/local/bin/dovi_tool /usr/local/bin/dovi_tool
 
 # ssimulacra2 from libjxl v0.11.2 (BSD-3-Clause, commit 332feb17d173), the oracle (CI only, never
 # linked into the crate). Only that tool is built, static, with highway, brotli and skcms from the
@@ -96,7 +119,7 @@ FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309ac
 RUN mkdir /recipe \
     && for f in make.sh SHA256SUMS; do \
          curl -fsSL -o "/recipe/$f" \
-           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/9244402390a68d04b67114fd0b9fc06ee66f4a4e/tests/fixtures/$f"; \
+           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/6546d0f979d3430993747ef713001280726a3122/tests/fixtures/$f"; \
        done
 
 # The fixtures, made by that script with the tools of the fixture-tools stage and checked against

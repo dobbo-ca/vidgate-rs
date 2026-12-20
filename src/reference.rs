@@ -17,6 +17,7 @@ use yuvscale::{ChromaLoc, Filter, Frame420, Frame420Mut, Scaler, Spec};
 use crate::av1::{av1_fatal, hevc_err, read_into, source_checks};
 use crate::boxes::{self, Shared};
 use crate::colour::Converter;
+use crate::dovi_carry::{self, Rpu};
 use crate::hash::{self, Kind, PictureHash, Samples};
 use crate::rate::{self, Keep, Order};
 use crate::record::Figures;
@@ -441,7 +442,15 @@ fn frame_bytes(f: &::av1::Frame) -> Option<usize> {
 /// cancel flag is read before each sample and before the flush, and by every library call that
 /// takes one.
 ///
+/// A Dolby Vision 8.4 source (an `hvc1` entry with a `dvcC` or `dvvC`): each sample's RPU is read
+/// and checked as `tracks::check` does (`docs/tracks.md`, source check 6) and held by its decode
+/// index until its picture comes out, so the RPUs leave in presentation order. At most 32 are
+/// held. Their worst case, 32 MiB (1 MiB, the limit of one dovi-rs call, each), is taken from the
+/// source decode part, and the 64 KiB RPU NAL unit buffer is charged to the walks part.
+///
 /// Errors, for the source: those of the source checks and the SEI scan of `av1::check`;
+/// `Unsupported(DolbyVision)` for a Dolby Vision 8.4 sample that breaks a rule, or a 33rd RPU
+/// held; `LimitExceeded` for a source decode part below 32 MiB with a Dolby Vision source;
 /// `Unsupported(Timing)` for a timescale of 0, a reorder deeper than 16 frames, a picture out of
 /// presentation order, or other than one picture per sample; `Unsupported(Sei)` for a reserved
 /// `hash_type` or a hash past the 1 MiB per-picture cap; `Malformed` for a hash payload of the
@@ -472,6 +481,8 @@ pub(crate) fn source<R: Read + Seek>(
     if video.timescale == 0 {
         return Err(TIMING);
     }
+    // The NAL unit length size of a Dolby Vision 8.4 source.
+    let dv = video.entries.first().and_then(dovi_carry::nal_size);
     let size = (usize_of(src.size.0)?, usize_of(src.size.1)?);
     let cropped = (usize_of(src.cropped.0)?, usize_of(src.cropped.1)?);
 
@@ -485,6 +496,13 @@ pub(crate) fn source<R: Read + Seek>(
     let mut held = Vec::new();
     held.try_reserve_exact(sei::HELD)
         .map_err(|_| Error::LimitExceeded)?;
+    let mut rpus = Vec::new();
+    if dv.is_some() {
+        rate::charge::<u8>(2 * dovi_carry::NAL_MAX, &mut budget)?;
+        rate::charge::<(u64, Rpu)>(dovi_carry::BUFFERED, &mut budget)?;
+        rpus.try_reserve_exact(dovi_carry::BUFFERED)
+            .map_err(|_| Error::LimitExceeded)?;
+    }
 
     // The scaler, with its own part.
     let loc = src.vui.chroma_sample_loc_type_top;
@@ -504,14 +522,18 @@ pub(crate) fn source<R: Read + Seek>(
     };
     let scaler = Scaler::new(&spec, &sl, cancel).map_err(scale_err)?;
 
-    // The decoder, with its own part.
+    // The decoder, with its own part, less the held RPUs of a Dolby Vision source.
     let opts = ::hevc::Options {
         metadata: false,
         uncropped: true,
         ..::hevc::Options::default()
     };
+    let part = split
+        .source
+        .checked_sub(dv.map_or(0, |_| dovi_carry::BUFFER))
+        .ok_or(Error::LimitExceeded)?;
     let hl = ::hevc::Limits {
-        max_alloc: split.source,
+        max_alloc: part,
         max_threads: limits.max_threads,
         ..::hevc::Limits::default()
     };
@@ -526,6 +548,8 @@ pub(crate) fn source<R: Read + Seek>(
     let mut walk = Walk {
         ranks: Ranks::new(times, order, keep)?,
         held,
+        rpus,
+        scene: false,
         scale: Scale {
             scaler,
             limits: sl,
@@ -541,6 +565,7 @@ pub(crate) fn source<R: Read + Seek>(
     };
     let mut sr = Shared(&cell);
     let mut sample = Vec::new();
+    let mut nal = Vec::new();
     let mut count = 0u64;
     for (i, s) in (0u64..).zip(video.samples(Shared(&cell), &iso, cancel)) {
         let s = s.map_err(boxes::iso_err)?;
@@ -552,6 +577,15 @@ pub(crate) fn source<R: Read + Seek>(
             offset: 0,
             length: s.range.length,
         };
+        if let Some(n) = dv {
+            let mut c = io::Cursor::new(sample.as_slice());
+            let full = src.vui.video_full_range;
+            if walk.rpus.len() >= dovi_carry::BUFFERED {
+                return Err(dovi_carry::DOLBY);
+            }
+            let rpu = dovi_carry::sample(&mut c, at, n, full, &mut nal, cancel)?;
+            walk.rpus.push((i, rpu));
+        }
         let mut bytes = io::Cursor::new(sample.as_slice());
         let used = sample.capacity();
         let msgs = scan.sample(&mut bytes, at, used, room, cancel)?;
@@ -638,6 +672,10 @@ struct Walk<I> {
     ranks: Ranks<I>,
     /// The hashes of the samples pushed and not yet pulled, by decode index.
     held: Vec<(u64, Hashes)>,
+    /// The RPUs of a Dolby Vision source's samples pushed and not yet pulled, by decode index.
+    rpus: Vec<(u64, Rpu)>,
+    /// A scene cut on a dropped frame that the next kept frame carries.
+    scene: bool,
     scale: Scale,
     /// Pictures pulled, kept frames given and pictures checked.
     pulled: u64,
@@ -689,6 +727,11 @@ impl<I: Iterator<Item = Result<i128, Error>>> Walk<I> {
             if !picture_hash(&pic, &h, cancel)? && self.mismatch.is_none() {
                 self.mismatch = Some(tag);
             }
+        }
+        // The picture's RPU leaves in presentation order, with the scene-cut rule.
+        if let Some(at) = self.rpus.iter().position(|(t, _)| *t == tag) {
+            let (_, rpu) = self.rpus.swap_remove(at);
+            dovi_carry::scene(&mut self.scene, &rpu, kept)?;
         }
         if kept {
             let frame = self.scale.frame(&pic, self.kept, cancel)?;
@@ -1327,6 +1370,17 @@ mod tests {
         }
     }
 
+    /// For a Dolby Vision source the part gives 32 MiB to the held RPUs. 12 pictures of
+    /// 3840x2160 still fit with a coded picture of 19 000 000 bytes and 1 MiB more, but not with
+    /// one of the whole Level 5.1 High tier CPB.
+    #[test]
+    fn four_k_dolby_vision_fits_the_source_part() {
+        let part = (PARTS[0] << 20) - dovi_carry::BUFFER;
+        let need = decoder_need((3840, 2160), (6, 5), [2, 2]);
+        assert!(need + 19_000_000 + (1 << 20) <= part);
+        assert!(need + CPB > part);
+    }
+
     #[test]
     fn hash_of_a_picture() {
         const SEI: Error = Error::Unsupported(Feature::Sei);
@@ -1511,12 +1565,15 @@ mod tests {
 
     /// Every picture of each source matches its MD5, CRC or checksum SEI, and the kept frames are
     /// as many as `timing::check` keeps, in order, at the copy's size and the source depth. The
-    /// two files of the `hash-fixtures` stage are cropped.
+    /// two files of the `hash-fixtures` stage are cropped. The two Dolby Vision 8.4 sources pass
+    /// the RPU check of every sample, with their RPUs held until their pictures come out.
     #[cfg(feature = "fixtures")]
     #[test]
     fn fixture_source_hash_and_frames() {
         // Directory, file, cap, opt-in, threads, pictures, size, depth.
         let cases = [
+            (F, "dv84.mp4", Some(360), false, 1, 48, (256, 144), 10),
+            (F, "dv84_60.mp4", Some(360), false, 1, 48, (256, 144), 10),
             (F, "m4.mov", Some(360), false, 1, 120, (640, 360), 8),
             (F, "m4a.mov", Some(360), false, 1, 120, (640, 360), 8),
             (F, "hdr.mov", Some(360), false, 1, 30, (640, 360), 10),

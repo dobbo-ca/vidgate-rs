@@ -10,13 +10,15 @@ use std::sync::atomic::AtomicBool;
 
 use isobmff::{Clap, Colr, Extent, FourCc, Movie, Sample, SampleEntry, Tapt, Track};
 
-use crate::av1::read_into;
+use crate::av1::{hevc_err, read_into};
 use crate::boxes::{self, Children, Header, Shared};
 use crate::chan;
 use crate::dolby::Scan;
+use crate::dovi_carry;
 use crate::entry::{self, Child, EntryCheck, Fail};
 use crate::mp4a;
 use crate::other;
+use crate::rate;
 use crate::timing::{Fails, SKIPPED, edit_kept, int, is_audio, lead, movie, shape};
 use crate::{Check, Error, Feature, Limits};
 
@@ -48,6 +50,13 @@ const FOLLOWED: [&[u8; 4]; 5] = [b"pasp", b"clap", b"mdcv", b"clli", b"amve"];
 const SAP1: u32 = 0x9000_0000;
 /// `sample_is_non_sync_sample` (8.8.3.1).
 const NON_SYNC: u32 = 0x0001_0000;
+/// `dolby` for a Dolby Vision 8.4 source: not run, `summary = [0, 1]`. The Dolby Vision checks
+/// of a copy are not written yet, and a check that does not run fails the record.
+const DV_SOURCE: Check = Check {
+    ran: false,
+    pass: false,
+    summary: [0, 1],
+};
 
 /// The track and box checks of a copy (`docs/tracks.md`). `summary` is
 /// `[bitmask of the failed rules, id of the first failing track or 0]` unless said otherwise.
@@ -91,7 +100,9 @@ pub struct Tracks {
     /// fields or the first sample of a fragment; 5 the earliest presentation time.
     /// `summary = [references, bits]`.
     pub sidx: Check,
-    /// The Dolby Vision scan of the copy: `[copy video samples scanned, signals]`.
+    /// The Dolby Vision scan of the copy: `[copy video samples scanned, signals]`. For a Dolby
+    /// Vision 8.4 source it does not run (`ran: false`, `summary = [0, 1]`), so the record fails:
+    /// the Dolby Vision checks of a copy are not written yet.
     pub dolby: Check,
     /// The paths of the boxes `metadata` found not equal (missing, added or different), source
     /// order first.
@@ -186,6 +197,8 @@ struct Source<'m> {
     walk: EntryCheck,
     /// The source video sample entry width and height.
     size: (u16, u16),
+    /// A Dolby Vision 8.4 source.
+    dv: bool,
 }
 
 /// Checks the tracks and boxes of `copy` against `source` (`docs/tracks.md`).
@@ -208,16 +221,17 @@ struct Source<'m> {
 /// `Unsupported(Size)` for an entry width or height of 0; `Unsupported(ApertureBox)` for a
 /// `tapt` that is not on the video track, repeated, or malformed; `Unsupported(SampleTable)` for
 /// a track that is not video with a sample table the copy does not carry, or with a sample group
-/// box in a fragment; `Unsupported(DolbyVision)` for any Dolby Vision signal,
-/// `Unsupported(Codec)` for a video entry the scan cannot read, and [`Error::Malformed`] for an
-/// HEVC or AV1 sample whose framing does not tile it; `Unsupported(EditList)` for an edit list
-/// shape other than `[]`, `[edit]` or `[empty, edit]`; `Unsupported(Timing)` for an empty edit
-/// on a track that is not video in a movie of timescale 0; [`Error::Malformed`] for an `mvhd`,
-/// `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read; then, in one walk of the top-level
-/// boxes, `Unsupported(SampleTable)` for a `minf` `hdlr` that is not a QuickTime data handler
-/// (`dhlr`) and [`Error::Malformed`] for one too short to say or a damaged tail;
-/// `Unsupported(AudioCodec)` for an audio `mp4a` entry of version 1 or 2 that cannot be written
-/// as an entry of version 0, or whose `chan` order differs from its `esds` channel order
+/// box in a fragment; `Unsupported(DolbyVision)` for any Dolby Vision signal of a source that is
+/// not a Dolby Vision 8.4 source, or a rule of one that its configuration, base layer or a sample's
+/// RPU breaks (`docs/tracks.md`, source check 6), `Unsupported(Codec)` for a video entry the scan
+/// cannot read, and [`Error::Malformed`] for an HEVC or AV1 sample whose framing does not tile it;
+/// `Unsupported(EditList)` for an edit list shape other than `[]`, `[edit]` or `[empty, edit]`;
+/// `Unsupported(Timing)` for an empty edit on a track that is not video in a movie of timescale 0;
+/// [`Error::Malformed`] for an `mvhd`, `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read;
+/// then, in one walk of the top-level boxes, `Unsupported(SampleTable)` for a `minf` `hdlr` that is
+/// not a QuickTime data handler (`dhlr`) and [`Error::Malformed`] for one too short to say or a
+/// damaged tail; `Unsupported(AudioCodec)` for an audio `mp4a` entry of version 1 or 2 that cannot
+/// be written as an entry of version 0, or whose `chan` order differs from its `esds` channel order
 /// (`docs/tracks.md`, source check 10; [`Error::Malformed`] for a `chan` that is not version 0 or
 /// not 24 + 20n bytes); last, `Unsupported(TrackType)`,
 /// `Unsupported(SampleEntryBox)`, `Unsupported(Container)` or `Unsupported(Timing)` for a track
@@ -393,6 +407,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         Some(c) => video_checks(&io, &s, c, &dst, end, &mut budget)?,
         None => [SKIPPED; 5],
     };
+    let dolby = if s.dv { DV_SOURCE } else { dolby };
 
     // Metadata.
     let mut meta = Meta {
@@ -478,9 +493,19 @@ fn source_checks<'m, S: Read + Seek, C>(
             return Err(SAMPLE_TABLE);
         }
     }
-    if DV_ENTRIES.contains(&&ventry.kind.0) || walk.children.iter().any(dv_config) {
+    if DV_ENTRIES.contains(&&ventry.kind.0) {
         return Err(DOLBY);
     }
+    // A Dolby Vision 8.4 source: an `hvc1` entry with one configuration child. `dv` holds the
+    // VUI full-range flag its RPUs must match.
+    let mut configs = walk.children.iter().filter(|c| dv_config(c));
+    let dv = match (configs.next(), configs.next()) {
+        (None, _) => None,
+        (Some(c), None) if ventry.kind.0 == *b"hvc1" => {
+            Some(dv_source(&mut r, ventry, c, *budget, io.cancel)?)
+        }
+        _ => return Err(DOLBY),
+    };
     let scan = match &ventry.kind.0 {
         b"hvc1" | b"hev1" => match ventry.config().map(|p| &p.value) {
             Some(isobmff::PropValue::Hvcc(h)) => {
@@ -493,11 +518,17 @@ fn source_checks<'m, S: Read + Seek, C>(
         _ => return Err(CODEC),
     };
     if scan != Scan::Off {
+        if dv.is_some() {
+            rate::charge::<u8>(dovi_carry::SAMPLE, budget)?;
+        }
         let iso = boxes::iso_limits(*budget);
+        let mut nal = Vec::new();
         for x in video.samples(io.s(), &iso, io.cancel) {
             let x = x.map_err(boxes::iso_err)?;
             boxes::check(io.cancel)?;
-            if scan.dv(&mut r, x.range)? {
+            if let (Some(full), Scan::Hevc(n)) = (dv, scan) {
+                dovi_carry::sample(&mut r, x.range, n, full, &mut nal, io.cancel)?;
+            } else if scan.dv(&mut r, x.range)? {
                 return Err(DOLBY);
             }
         }
@@ -536,7 +567,53 @@ fn source_checks<'m, S: Read + Seek, C>(
     mp4a::check(&mut r, src, *budget, io.cancel)?;
     chan::check(&mut r, src, *budget, io.cancel)?;
     other::check(&mut r, src, *budget, io.cancel)?;
-    Ok(Source { video, walk, size })
+    Ok(Source {
+        video,
+        walk,
+        size,
+        dv: dv.is_some(),
+    })
+}
+
+/// A Dolby Vision 8.4 source (`docs/tracks.md`, source check 6): the 24-byte configuration
+/// child `c` of the entry `e` (`dovi_carry::config`), then the base layer that its `hvcC`
+/// describes: 10-bit luma and chroma, primaries 9, matrix 9 and transfer 18. Returns the VUI
+/// full-range flag. A broken rule is `Unsupported(DolbyVision)`; an `hvcC` that hevc-rs cannot
+/// probe fails as `av1::check` reports it.
+fn dv_source<R: Read + Seek>(
+    r: &mut R,
+    e: &SampleEntry,
+    c: &Child,
+    budget: usize,
+    cancel: &AtomicBool,
+) -> Result<bool, Error> {
+    if c.length != 32 {
+        return Err(DOLBY);
+    }
+    let end = c.offset.saturating_add(c.length);
+    let payload: [u8; 24] = boxes::bytes(r, c.offset.saturating_add(8), end)?;
+    dovi_carry::config(&payload, c.kind, cancel)?;
+    let Some(isobmff::PropValue::Hvcc(h)) = e.config().map(|p| &p.value) else {
+        return Err(CODEC);
+    };
+    let mut bytes = Vec::new();
+    read_into(r, h.raw, &mut bytes, budget)?;
+    let hl = ::hevc::Limits {
+        max_alloc: budget.saturating_sub(bytes.len()),
+        max_threads: 1,
+        ..::hevc::Limits::default()
+    };
+    let info = ::hevc::probe_hvcc(&bytes, &hl).map_err(hevc_err)?;
+    let vui = info.vui.ok_or(DOLBY)?;
+    let ok = info.bit_depth_luma == 10
+        && info.bit_depth_chroma == 10
+        && vui.colour_primaries == 9
+        && vui.matrix_coeffs == 9
+        && vui.transfer_characteristics == 18;
+    if !ok {
+        return Err(DOLBY);
+    }
+    Ok(vui.video_full_range)
 }
 
 /// Every `hdlr` in the `minf` of each `trak` of `moov` is a QuickTime data handler: component

@@ -46,7 +46,7 @@ record's JSON as it is.
 | `aperture` | bitmask | `tapt` children compared |
 | `metadata` | boxes compared | boxes unequal (their paths in `unequal`) |
 | `sidx` | references | bitmask |
-| `dolby` | copy video samples scanned | signals found |
+| `dolby` | copy video samples scanned | signals found (not run, `[0, 1]`, for a Dolby Vision 8.4 source) |
 
 ## Source checks (errors), in order
 
@@ -59,15 +59,49 @@ record's JSON as it is.
 5. A track that is not video with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or
    `saio`, or with an `sgpd` or `sbgp` in a `traf`: `Unsupported(SampleTable)`. The copy does
    not carry them.
-6. A Dolby Vision entry (`dvh1`, `dvhe`, `dav1`, `dvav`, `dva1`) or configuration child
-   (`dvcC`, `dvvC`, `dvwC`): `Unsupported(DolbyVision)`. A video entry other than `hvc1`,
-   `hev1`, `avc1` to `avc4` and `av01`, or an HEVC entry without a parsed `hvcC`:
-   `Unsupported(Codec)`. Then every source video sample is scanned: HEVC NAL units by their
-   `hvcC` length prefix (a NAL unit of type 62 or 63, the RPU and EL types, is Dolby Vision),
-   AV1 OBUs by their size fields (a metadata OBU of type ITU-T T.35 with country 0xB5 and
-   provider 0x003B is Dolby Vision). A prefix or OBU that runs past its sample, a truncated
-   LEB128 or a T.35 payload too short for its codes is `Malformed`. AVC samples are not
-   scanned.
+6. Dolby Vision. Only a Dolby Vision 8.4 source (HLG base layer, RPU only) is read; every other
+   Dolby Vision signal is `Unsupported(DolbyVision)`:
+   - a Dolby Vision entry (`dvh1`, `dvhe`, `dav1`, `dvav`, `dva1`);
+   - a configuration child (`dvcC`, `dvvC`) on an entry other than `hvc1` (an `hev1` included),
+     or more than one (a `dvwC` fails the sample-entry walk first, check 2);
+   - the one configuration of an `hvc1` entry, unless it is 24 bytes that dovi-rs's
+     `DoviConfig::parse` and `validate` accept, its `box_type()` is the box it is in, and it is
+     profile 8 with compatibility id 4, `rpu_present_flag` 1, `el_present_flag` 0,
+     `bl_present_flag` 1, `dv_md_compression` 0 and no feature flag;
+   - then a base layer, from the SPS of the `hvcC`, other than 10-bit luma and chroma with VUI
+     primaries 9, matrix 9 and transfer 18 (BT.2020, HLG).
+
+   A video entry other than `hvc1`, `hev1`, `avc1` to `avc4` and `av01`, or an HEVC entry
+   without a parsed `hvcC`: `Unsupported(Codec)`. Then every source video sample is scanned:
+   HEVC NAL units by their `hvcC` length prefix, AV1 OBUs by their size fields. In a source that
+   is not Dolby Vision 8.4, a NAL unit of type 62 or 63 (the RPU and EL types) or a metadata OBU
+   of type ITU-T T.35 with country 0xB5 and provider 0x003B is `Unsupported(DolbyVision)`. In a
+   Dolby Vision 8.4 source every sample must hold exactly one NAL unit of type 62 and none of
+   type 63, and its RPU must pass these rules, else `Unsupported(DolbyVision)`:
+   - the NAL unit is at most 64 KiB, checked on its length before it is read;
+   - its header is `7C 01` (dovi-rs `rpu_from_nal`);
+   - the RPU body, the payload without its `0x19` byte and its trailing zero bytes, is at most
+     512 bytes, checked on its length before the parse;
+   - dovi-rs `Rpu::parse` accepts it (the CRC included) and its profile is 8;
+   - `use_prev_vdr_rpu_flag` is 0, the mapping has one partition (`num_x_partitions_minus1` and
+     `num_y_partitions_minus1` 0), `scene_refresh_flag` is 0 or 1, and
+     `bl_video_full_range_flag` equals the VUI `video_full_range_flag`.
+
+   A prefix or OBU that runs past its sample, a truncated LEB128 or a T.35 payload too short for
+   its codes is `Malformed`. AVC samples are not scanned. The dovi-rs calls run with their own
+   limits of 1 MiB and one thread; dovi-rs's `Cancelled` and `LimitExceeded` are the crate's
+   `Cancelled` and `LimitExceeded`, and every other dovi-rs error (the enum is non-exhaustive) is
+   `Unsupported(DolbyVision)`. All dovi-rs use is in `src/dovi_carry.rs`, the one file under
+   `src/` that may name the crate (a CI step checks it).
+
+   A Dolby Vision 8.4 source passes the source checks, but its record fails: the Dolby Vision
+   checks of a copy are not written yet, so `dolby` does not run (`ran: false`,
+   `summary = [0, 1]`), and a check that does not run fails the record. The rule that a scene
+   cut on a dropped frame moves to the next kept frame, which must have DM data, needs the RPUs
+   in presentation order and the keep rule; the reference path has both and checks it there
+   (`docs/reference.md`), with at most 32 RPUs held. Holding more is `Unsupported(DolbyVision)`
+   on purpose, where vidcopy-rs reports `LimitExceeded`: a source this gate cannot check is
+   refused as Dolby Vision, not as a memory limit.
 7. Any edit list other than `[]`, `[edit]` or `[empty, edit]`: `Unsupported(EditList)`. An
    empty edit on a track that is not video in a movie whose `mvhd` timescale is 0:
    `Unsupported(Timing)`, as `timing::check` reports it (the copy keeps the empty edit, which has
@@ -318,18 +352,22 @@ or `udta` whose children cannot be read as above adds none. It is a fact, not a 
 
 **`dolby`**: the copy's video entry type and children are counted as signals as in source check
 6, and each copy video sample of an `av01` entry is scanned for the Dolby T.35 metadata OBU. It
-passes with no signal and every sample read; a sample the scan cannot frame fails it.
+passes with no signal and every sample read; a sample the scan cannot frame fails it. This is
+the check for a copy of a source without Dolby Vision. For a Dolby Vision 8.4 source it does not
+run (`summary = [0, 1]`, source check 6), so the record fails.
 
 ## Memory and cancel
 
 What isobmff-rs charges for the two movies, the child lists of the two video sample entries, the
 child list of each level of the metadata walk (32 bytes a box, kept only for boxes that are not
 skipped, given back after the level) and of each box of the item walk, and the `unequal` and
-`items` paths, all charged to `Limits::max_alloc`. The sample walks of source and copy run side
-by side and each gets half of what is left. Counting the copy's items allocates nothing. Two
-4 KiB stack buffers compare bytes. Nothing grows with the number of samples or
-fragments. The cancel flag is checked at every box of the crate's own reader, every 4 KiB of a
-compare, every sample, and in every isobmff-rs walk.
+`items` paths, all charged to `Limits::max_alloc`. A Dolby Vision 8.4 source also charges
+128 KiB for its RPU NAL unit buffer and the payload dovi-rs unescapes from it, and 1 MiB for the
+dovi-rs call that reads it, and reads its `hvcC` within what is left while its base layer is
+read. The sample walks of source and copy run side by side and each gets half of what is left.
+Counting the copy's items allocates nothing. Two 4 KiB stack buffers compare bytes. Nothing
+grows with the number of samples or fragments. The cancel flag is checked at every box of the
+crate's own reader, every 4 KiB of a compare, every sample, and in every isobmff-rs walk.
 
 ## Choices
 
@@ -345,7 +383,20 @@ compare, every sample, and in every isobmff-rs walk.
 ## Tests
 
 Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte builders of
-`src/boxes.rs` and a copy written by isobmff-rs's `MovieWriter`:
+`src/boxes.rs` and a copy written by isobmff-rs's `MovieWriter`, and in `src/dovi_carry.rs` on
+bytes built in memory (RPUs written by dovi-rs from values built there):
+
+- Dolby Vision 8.4 (source check 6): a sample with one RPU NAL unit passes; none, two, an added
+  NAL unit of type 63, a header `7D 01`, and a length past the sample (`Malformed`) do not. A
+  `bl_video_full_range_flag` other than the VUI's, `use_prev_vdr_rpu_flag`, two partitions, a
+  profile 5 RPU and a `scene_refresh_flag` of 2 are refused (1 passes); so are a NAL unit of
+  64 KiB and one byte and a body of 513 bytes, while 600 trailing zero bytes pass. The 8.4
+  configuration in a `dvvC` passes; in a `dvcC`, with compatibility id 1, `dv_md_compression` 1,
+  the Dolby Vision 2 feature flag, version 0, or 25 bytes it is refused; a set cancel flag is
+  `Cancelled`. dovi-rs `Cancelled` and `LimitExceeded` map to themselves, the others to
+  `Unsupported(DolbyVision)`. A scene cut on a dropped frame passes onto a kept frame with DM
+  data, and is refused on a kept frame without it. The fixture sources are in
+  `docs/testing.md` (Copies).
 
 - The copy of a source with a 64x48 `hvc1` track (rotated 90 degrees, a `tapt`, `colr`,
   `pasp`, `fiel`, `mdcv`, `clli`, `amve` and `clap`), an `mp4a` track in one `roll` group, a
@@ -385,11 +436,12 @@ Unit tests in `src/tracks.rs` and `src/dolby.rs`, on files built by the byte bui
   `E` = 26 (`E'_v` 16): EPT 26, and 25 or 27 pass; 24 and 28 fail.
 - Sources that pass: `udta` boxes of size 0 at the top level and at the end of `moov`, a
   `skip` in `moov`, an `avc1` entry (not scanned), a `dhlr` `minf` `hdlr`, an `iods` and a
-  `pnot`. More source errors: an ICC `colr`, two entries, a `dvh1` entry, a `dvvC` child, Dolby
-  T.35 OBUs in AV1 samples, `tapt` boxes with an `abcd` child, a repeated `clef`, two `tapt` and
-  a 21-byte child, an `mhlr` `minf` `hdlr`, an audio `traf` with an `sbgp` or an `sgpd` (a copy
-  as the source), and an empty edit in a movie of timescale 0 against a copy that cannot be
-  read: `Timing`, and `timing::check` says `Timing` too, with the edit at media time 0 and 10.
+  `pnot`. More source errors: an ICC `colr`, two entries, a `dvh1` entry, a `dvvC` and a `dvcC`
+  child of 24 zero bytes (version 0), Dolby T.35 OBUs in AV1 samples, `tapt` boxes with an
+  `abcd` child, a repeated `clef`, two `tapt` and a 21-byte child, an `mhlr` `minf` `hdlr`, an
+  audio `traf` with an `sbgp` or an `sgpd` (a copy as the source), and an empty edit in a movie
+  of timescale 0 against a copy that cannot be read: `Timing`, and `timing::check` says `Timing`
+  too, with the edit at media time 0 and 10.
 - The sound description rule (source check 10), in `src/mp4a.rs` on entries built there: a
   version 1 and a version 2 entry (with a `wave` holding `frma`, `mp4a`, `esds` and a terminator,
   a direct `btrt` and a `chan`) rewritten to the exact expected bytes; a direct `esds`; a `wave`
