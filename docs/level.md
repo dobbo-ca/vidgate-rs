@@ -22,6 +22,7 @@ All arithmetic is exact integers in `i128`; there are no floats.
 pub enum Codec { Hevc, Av1 }
 pub enum HevcProfile { Main, Main10 }
 pub struct Timing { pub ts: u32, pub g_min: Option<i128>, pub s_max: u32 }
+Timing::new(ts: u32, g_min: Option<i128>, s_max: u32) -> Timing // const
 pub enum Limit {
     UndefinedLevel, AboveHighestAllowed, PictureSize, Width, Height,
     LumaSampleRate, FrameInterval, DisplayRate, HeaderRate, PresentationInterval,
