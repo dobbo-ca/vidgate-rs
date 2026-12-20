@@ -39,6 +39,14 @@ pub struct Timing {
     pub s_max: u32,
 }
 
+impl Timing {
+    /// The timing from its three facts; a field added later gets a default here, so callers
+    /// outside this crate keep compiling.
+    pub const fn new(ts: u32, g_min: Option<i128>, s_max: u32) -> Timing {
+        Timing { ts, g_min, s_max }
+    }
+}
+
 /// The first limit a declared level fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
@@ -554,7 +562,7 @@ mod tests {
     const L: Limits = Limits::new(0);
 
     fn t(ts: u32, g_min: Option<i128>, s_max: u32) -> Timing {
-        Timing { ts, g_min, s_max }
+        Timing::new(ts, g_min, s_max)
     }
 
     /// The lowest table level that passes, ignoring the allowed ceiling (test only: the gate
