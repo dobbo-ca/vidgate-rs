@@ -2093,6 +2093,14 @@ pub(crate) mod tests {
         }
         let same = source_of(&SPS, &[nclx(1, 1, 1, false)]);
         assert_eq!(run(&same, Some(24)), Ok(()));
+        // An iPhone entry: `hvcC`, `colr`, then the QuickTime terminator of 4 zero bytes, which
+        // passes; a 4-byte tail that is not zero does not.
+        let tail = |t: Vec<u8>| source_of(&SPS, &[nclx(1, 1, 1, false), t]);
+        assert_eq!(run(&tail(vec![0; 4]), Some(24)), Ok(()));
+        assert_eq!(
+            run(&tail(vec![0, 0, 0, 1]), Some(24)),
+            err(Feature::SampleEntryBox)
+        );
         // An entry size other than the SPS's, and a cap outside 16..=1080.
         let short = Sps { height: 40, ..SPS };
         assert_eq!(run(&with(short), Some(24)), err(Feature::SampleEntryBox));

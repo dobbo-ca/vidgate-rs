@@ -27,8 +27,9 @@ pub struct Child {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fail {
     /// The entry is shorter than its 78 bytes of fixed fields, or a child has size 0, size 1
-    /// (largesize), a size below 8 or a size past the end of the entry, or fewer than 8 bytes
-    /// are left after the last child.
+    /// (largesize), a size below 8 or a size past the end of the entry, or 1 to 7 bytes are left
+    /// after the last child that are not the QuickTime terminator (exactly 4 zero bytes, which
+    /// passes: Apple QuickTime File Format, Video sample description).
     BoxSize,
     /// The list differs from isobmff-rs `children()` over the same bytes.
     Differs,
@@ -163,8 +164,13 @@ fn own<R: Read + Seek>(
     };
     while pos < entry.end {
         boxes::check(cancel)?;
-        if entry.end.saturating_sub(pos) < 8 {
-            return Ok(Some(Fail::BoxSize));
+        let left = entry.end.saturating_sub(pos);
+        if left < 8 {
+            // The optional terminator of Apple's QuickTime File Format (Video sample
+            // description): exactly 4 zero bytes, counted in the entry size. Any other tail is
+            // malformed.
+            let end = left == 4 && boxes::bytes::<_, 4>(r, pos, entry.end)? == [0; 4];
+            return Ok((!end).then_some(Fail::BoxSize));
         }
         let [s0, s1, s2, s3, k0, k1, k2, k3]: [u8; 8] = boxes::bytes(r, pos, entry.end)?;
         let length = u64::from(u32::from_be_bytes([s0, s1, s2, s3]));
@@ -335,14 +341,33 @@ mod tests {
         );
         assert_eq!(fail(&[child(4, &[0; 12])]), Some(Fail::BoxSize));
         assert_eq!(fail(&[child(21, &[0; 12])]), Some(Fail::BoxSize));
-        // A 4-byte terminator after the children.
-        assert_eq!(fail(&[av1c(), vec![0; 4]]), Some(Fail::BoxSize));
+        // The QuickTime terminator after the children (exactly 4 zero bytes) passes; any other
+        // tail of 1 to 7 bytes does not.
+        let c = walk(&entry(b"av01", &[av1c(), vec![0; 4]]));
+        assert_eq!((c.fail, c.children.len()), (None, 1));
+        assert_eq!(fail(&[av1c(), vec![0, 0, 0, 1]]), Some(Fail::BoxSize));
+        for n in [1, 3, 5, 7] {
+            assert_eq!(fail(&[av1c(), vec![0; n]]), Some(Fail::BoxSize));
+        }
         // Shorter than the fixed fields.
         let c = walk(&bx(b"av01", &[0; 40]));
         assert_eq!((c.fail, c.children.len()), (Some(Fail::BoxSize), 0));
         // The children before the bad one are listed.
         let c = walk(&entry(b"av01", &[av1c(), child(4, &[])]));
         assert_eq!(c.children.len(), 1);
+    }
+
+    /// The layout of an iPhone HEVC entry: `hvcC`, `colr` (`nclx`), then the QuickTime
+    /// terminator. The own list and isobmff-rs `children()` both end at `colr`.
+    #[test]
+    fn iphone_entry_with_terminator() {
+        let kids = [bx(b"hvcC", &[1; 23]), colr(b"nclx"), vec![0; 4]];
+        let c = walk(&entry(b"hvc1", &kids));
+        assert!(c.pass(), "{c:?}");
+        let spans: Vec<(u64, u64)> = c.children.iter().map(|c| (c.offset, c.length)).collect();
+        assert_eq!(spans, [(86, 31), (117, 19)]);
+        let kinds: Vec<[u8; 4]> = c.children.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [*b"hvcC", *b"colr"]);
     }
 
     #[test]
