@@ -32,7 +32,7 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
   source video sample entry with the own reader, runs the sample-entry allow-list on it and
   requires its child list to equal isobmff-rs `children()` (`docs/census.md`). CI runs both over
   the fixtures of vidcopy-rs's recipe, fetched at a pinned commit, and over the AV1 copies that
-  vidcopy-rs makes of them at that commit (`docs/testing.md`).
+  vidcopy-rs makes of them at a second pinned commit (`docs/testing.md`).
 - `tracks::check` checks a copy's tracks, the samples of its tracks that are not video, its
   headers and rotation, its video sample entry, colour and aperture, its metadata boxes, its
   segment index and the absence of Dolby Vision against its source, comparing copied bytes in

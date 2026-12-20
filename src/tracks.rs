@@ -2090,9 +2090,9 @@ fn list<R: Read + Seek>(
 mod tests {
     use super::*;
     use crate::boxes::build::{
-        Dim, Extra, RATE1, Timed, be, bx, cat, chan, entry as visual, esds_asc, fbx, frag,
-        head_bytes, hvcc, moov, mp4a, mp4a_with, mvex, nclc, nclx, sbgp_box, sgpd, t35, tapt,
-        trak_extra, udta_meta,
+        Dim, Extra, RATE1, SPS, Sps, Timed, Vui, be, bx, cat, chan, entry as visual, esds_asc, fbx,
+        frag, head_bytes, hvcc, hvcc_sps, moov, mp4a, mp4a_with, mvex, nclc, nclx, sbgp_box, sgpd,
+        t35, tapt, trak_extra, udta_meta,
     };
     use std::io::Cursor;
     use std::slice::from_ref;
@@ -2806,6 +2806,43 @@ mod tests {
         assert_eq!(go(&good, &good), Err(SAMPLE_TABLE));
         let sgpd = renamed(&good, b"sbgp", 0, b"sgpd");
         assert_eq!(go(&sgpd, &good), Err(SAMPLE_TABLE));
+    }
+
+    #[test]
+    fn dolby_vision_source_entry() {
+        let good = copy(&source());
+        let mut p84 = [0u8; 24];
+        p84[..5].copy_from_slice(&[1, 0, 0x10, 0x0D, 0x40]);
+        // A Main 10 base layer of VUI codes (primaries, transfer, matrix) with a profile 8.4
+        // `dvvC` and the `extra` children, whose first sample has a NAL length past it: an entry
+        // that passes gets to the sample check and is `Malformed` there.
+        let dv = |codes: (u8, u8, u8), extra: &[Vec<u8>]| {
+            let s = Sps {
+                depth: (10, 10),
+                ptl: 2,
+                compat: 0x2000_0000,
+                vui: Some(Vui {
+                    full_range: false,
+                    codes: Some(codes),
+                    loc: None,
+                }),
+                ..SPS
+            };
+            let mut k = kids();
+            k[0] = hvcc_sps(&s);
+            k.push(bx(b"dvvC", &p84));
+            k.extend_from_slice(extra);
+            let mut src = src_of(&video(&k), &video_extra(), &audio(), &audio_extra());
+            src[27] = 9;
+            go(&src, &good)
+        };
+        assert_eq!(dv((9, 18, 9), &[]), Err(Error::Malformed));
+        // BT.709 primaries, transfer or matrix.
+        for codes in [(1, 18, 9), (9, 1, 9), (9, 18, 1)] {
+            assert_eq!(dv(codes, &[]), Err(DOLBY), "{codes:?}");
+        }
+        // A `dvcC` beside the `dvvC`.
+        assert_eq!(dv((9, 18, 9), &[bx(b"dvcC", &p84)]), Err(DOLBY));
     }
 
     #[test]

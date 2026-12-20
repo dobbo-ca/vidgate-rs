@@ -167,7 +167,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `9244402390a68d04b67114fd0b9fc06ee66f4a4e` (the same commit as the fixture recipe) and
+commit `9244402390a68d04b67114fd0b9fc06ee66f4a4e` (not the commit of the fixture recipe) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.

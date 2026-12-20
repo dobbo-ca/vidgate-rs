@@ -580,9 +580,7 @@ pub(crate) fn source<R: Read + Seek>(
         if let Some(n) = dv {
             let mut c = io::Cursor::new(sample.as_slice());
             let full = src.vui.video_full_range;
-            if walk.rpus.len() >= dovi_carry::BUFFERED {
-                return Err(dovi_carry::DOLBY);
-            }
+            dovi_carry::hold(walk.rpus.len())?;
             let rpu = dovi_carry::sample(&mut c, at, n, full, &mut nal, cancel)?;
             walk.rpus.push((i, rpu));
         }

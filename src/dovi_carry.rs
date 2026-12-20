@@ -46,6 +46,14 @@ pub(crate) const BUFFER: usize = BUFFERED * RPU_ALLOC;
 /// call.
 pub(crate) const SAMPLE: usize = 2 * NAL_MAX + RPU_ALLOC;
 
+/// Whether one more RPU may be held when `held` are: at most [`BUFFERED`] at once.
+pub(crate) fn hold(held: usize) -> Result<(), Error> {
+    if held >= BUFFERED {
+        return Err(DOLBY);
+    }
+    Ok(())
+}
+
 /// The configuration record `payload` of a child of type `found` (`dvcC` or `dvvC`): it parses
 /// and validates, `found` is the box its profile goes in, and it is profile 8 with compatibility
 /// id 4 (HLG), an RPU and a base layer, no enhancement layer, `dv_md_compression` 0 and no
@@ -387,6 +395,16 @@ mod tests {
         let mut body = vec![0x7C, 0x01, 0x19];
         body.resize(3 + 513, 0x55);
         assert!(refused(&[body.as_slice()], false));
+        // Valid RPUs padded with tail bytes to bodies of 512 and 513 bytes: only the first passes.
+        let len = base().write(&LIMITS, &GO).unwrap().len();
+        for (body, ok) in [(512, true), (513, false)] {
+            let mut rpu = base();
+            rpu.remaining = Some(vec![0x55; body + 1 - len]);
+            assert_eq!(alone(&rpu, false).is_ok(), ok, "{body}");
+        }
+        // The 33rd RPU held at once is refused.
+        assert!(hold(31).is_ok());
+        assert_eq!(hold(32), Err(DOLBY));
         // Trailing zero bytes do not count.
         let mut rpu = base();
         rpu.trailing_zeroes = 600;
