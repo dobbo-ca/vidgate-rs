@@ -167,7 +167,8 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `9244402390a68d04b67114fd0b9fc06ee66f4a4e` (not the commit of the fixture recipe) and
+commit `3abb953f32357289850f0a2c7e5b2c8150ffd264` (later than the fixture recipe's, with the same
+`make.sh` and `SHA256SUMS`; it builds with its own `Cargo.lock`) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
@@ -246,6 +247,22 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   does not say which rule refused; that the positives carry the same RPUs shows the RPU rules
   alone do not refuse the negatives, and the configuration and per-sample rules have unit tests
   in `src/dovi_carry.rs`.
+- `dolby_vision_copies`: the three copies of the Dolby Vision 8.4 sources, `dv84.av1.mp4` and
+  `dv84_60.av1.mp4` (cap 360, 48 and 24 frames) and `dv84_72.av1.mp4` (`dv84.mp4` at a cap of 72,
+  128x72, 48 frames), made by vidcopy-rs at the pinned commit (AV1 Dolby Vision 10.4: a `dvvC` and
+  one T.35 RPU OBU per unit). Each passes the census and the sample-entry walk (one `av01` entry
+  with one `dvvC`), and `check_av1` against its source gives a record whose every check runs and
+  passes, `tracks.dolby` and `av1.metadata` included, with `decode` `[frames, -1]` and the
+  codecs Dolby Vision string `dav1.10.01`; `pass()` is true for the two 256x144 copies. The
+  128x72 copy is below the SSIMULACRA2 floors at quality 75, so for it only
+  `reference.ssimulacra2` may fail, with a `p1` of at least 5500 (the waiver of vidcopy-rs's own
+  gate). The control is the `hdr` copy against `hdr.mov`, a 10-bit HLG pair with no Dolby Vision
+  on either side: every check passes and its codecs string has no Dolby Vision part. The copies
+  stage cannot make a copy of a source with the Dolby Vision stripped (the pipeline tests of
+  vidcopy-rs copy only their own fixtures), so the stripped-source control is this pair.
+  `copies_match_dav1d` does not read these copies yet (the `dav1d` stage decodes them as well).
+  Real phone Dolby Vision clips are not used here: they carry location metadata, and public CI
+  would have to fetch them by URL, strip it before use and carry the CC-BY attribution of one.
 
 ## Reference path (`src/reference.rs`, `src/md5.rs`, job `fixtures`)
 
