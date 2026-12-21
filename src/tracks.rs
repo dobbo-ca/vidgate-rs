@@ -1127,7 +1127,10 @@ fn dv_copy<S, C: Read + Seek>(
         bits |= 4;
     }
     if let Some(c) = one {
-        let (at, end) = (c.offset.saturating_add(8), c.offset.saturating_add(c.length));
+        let (at, end) = (
+            c.offset.saturating_add(8),
+            c.offset.saturating_add(c.length),
+        );
         let same = match found {
             Some(_) if c.length == 32 => {
                 boxes::bytes::<_, 24>(&mut io.c(), at, end)? == dolby::dvvc(l)
