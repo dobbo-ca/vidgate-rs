@@ -3,9 +3,10 @@
 //!
 //! Sources: ITU-T H.265 (V9, 09/2023) Annex A (A.4.1, A.4.2, Tables A.8, A.9 and A.10) and the
 //! AV1 Bitstream & Decoding Process Specification, Annex A.3 (levels) and Annex E (minimum
-//! presentation interval). Every check is exact integer arithmetic in `i128`; the bounds that
-//! rule out overflow are given at each function. Nothing here allocates, so `Limits` is taken
-//! for a uniform API and never binds.
+//! presentation interval); Dolby's public Dolby Vision profiles and levels specification for
+//! the Dolby Vision level table ([`DV`]). Every check is exact integer arithmetic in `i128`; the
+//! bounds that rule out overflow are given at each function. Nothing here allocates, so `Limits`
+//! is taken for a uniform API and never binds.
 
 use crate::{Error, Feature, Limits};
 
@@ -355,6 +356,70 @@ pub fn levels(codec: Codec) -> &'static [u8] {
         Codec::Hevc => &HEVC_LEVELS,
         Codec::Av1 => &AV1_LEVELS,
     }
+}
+
+/// One row of the Dolby Vision level table, main tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DvLevel {
+    /// `dv_level`.
+    pub level: u8,
+    /// The most luma samples per second (width x height x frame rate).
+    pub max_pps: u64,
+    /// The largest width.
+    pub max_width: u32,
+    /// The main-tier bit rate in kbit/s (1000 times the table's Mbps).
+    pub main_kbps: u32,
+}
+
+const fn dv_row(level: u8, max_pps: u64, max_width: u32, main_mbps: u32) -> DvLevel {
+    DvLevel {
+        level,
+        max_pps,
+        max_width,
+        main_kbps: main_mbps * 1000,
+    }
+}
+
+/// The Dolby Vision levels 1 to 13 from Dolby's public profiles and levels specification (the
+/// level table, main tier). FFmpeg's `dv_levels` has the same pixel rates, widths and main-tier
+/// rates; the high-tier rates are not used here.
+pub const DV: [DvLevel; 13] = [
+    dv_row(1, 1280 * 720 * 24, 1280, 20),
+    dv_row(2, 1280 * 720 * 30, 1280, 20),
+    dv_row(3, 1920 * 1080 * 24, 1920, 20),
+    dv_row(4, 1920 * 1080 * 30, 2560, 20),
+    dv_row(5, 1920 * 1080 * 60, 3840, 20),
+    dv_row(6, 3840 * 2160 * 24, 3840, 25),
+    dv_row(7, 3840 * 2160 * 30, 3840, 25),
+    dv_row(8, 3840 * 2160 * 48, 3840, 40),
+    dv_row(9, 3840 * 2160 * 60, 3840, 40),
+    dv_row(10, 3840 * 2160 * 120, 3840, 60),
+    dv_row(11, 3840 * 2160 * 120, 7680, 60),
+    dv_row(12, 7680 * 4320 * 60, 7680, 120),
+    dv_row(13, 7680 * 4320 * 120, 7680, 240),
+];
+
+/// The highest Dolby Vision level a copy may use: 09. Under AV1 4.1 a copy above 3840 wide is
+/// the only one past it (level 11).
+pub const DV_HIGHEST: u8 = 9;
+
+/// The lowest Dolby Vision level of a `w` x `h` copy with timing `t`: the first row of [`DV`]
+/// with `w <= max_width` and `w * h * ts <= max_pps * g`, `g` the shortest gap `t.g_min`, or
+/// `ts` for a single frame (1 frame per second). The same rate rule as the codec level. `None`
+/// when no row fits. The bound [`DV_HIGHEST`] is the caller's. Bounds as in [`check`]: the
+/// samples per tick product is below `2^96` and `max_pps * g` below `2^113`, with `g` clamped
+/// to `[-1, 2^80]`.
+///
+/// Errors: `Unsupported(Timing)` for `t.ts = 0`.
+pub fn dv(w: u32, h: u32, t: &Timing, _limits: &Limits) -> Result<Option<&'static DvLevel>, Error> {
+    if t.ts == 0 {
+        return Err(Error::Unsupported(Feature::Timing));
+    }
+    let ts = i128::from(t.ts);
+    let g = t.g_min.unwrap_or(ts).clamp(-1, 1 << 80);
+    let rate = i128::from(w) * i128::from(h) * ts;
+    let fits = |r: &&DvLevel| w <= r.max_width && rate <= i128::from(r.max_pps) * g;
+    Ok(DV.iter().find(fits))
 }
 
 /// Checks the declared `level` of a `w` x `h` copy with timing `t`: `Ok(None)` when it is within
@@ -969,5 +1034,33 @@ mod tests {
             au_size(&top, Main10, u32::MAX, u32::MAX, u32::MAX, big, &L),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn dolby_vision_levels() {
+        let levels: Vec<u8> = DV.iter().map(|r| r.level).collect();
+        assert_eq!(levels, (1..=13).collect::<Vec<u8>>());
+        assert!(DV.windows(2).all(|p| p[0].max_pps <= p[1].max_pps));
+        let level = |w: u32, h: u32, t: Timing| dv(w, h, &t, &L).map(|r| r.map(|r| r.level));
+        // 1080p30 is level 4 at its edge; a gap one tick short at 90 kHz is level 5.
+        assert_eq!(level(1920, 1080, t(600, Some(20), 30)), Ok(Some(4)));
+        assert_eq!(level(1920, 1080, t(90_000, Some(2_999), 31)), Ok(Some(5)));
+        // 2160x1080 at 60 fps: 139,968,000 samples per second.
+        assert_eq!(level(2160, 1080, t(600, Some(10), 60)), Ok(Some(6)));
+        // One frame is 1 frame per second; above 3840 wide is level 11, past the bound.
+        assert_eq!(level(32, 24, t(600, None, 1)), Ok(Some(1)));
+        assert_eq!(level(4096, 2160, t(600, None, 1)), Ok(Some(11)));
+        // No row fits: past level 13, or a gap of 0.
+        assert_eq!(level(7681, 16, t(600, None, 1)), Ok(None));
+        assert_eq!(level(16, 16, t(600, Some(0), 2)), Ok(None));
+        let timing = Err(Error::Unsupported(Feature::Timing));
+        assert_eq!(level(16, 16, t(0, None, 1)), timing);
+        // The main-tier caps of the levels up to the bound.
+        let caps: Vec<u32> = DV.iter().take(9).map(|r| r.main_kbps).collect();
+        let want: [u32; 9] = [
+            20_000, 20_000, 20_000, 20_000, 20_000, 25_000, 25_000, 40_000, 40_000,
+        ];
+        assert_eq!(caps, want);
+        assert_eq!(DV.get(8).map(|r| r.level), Some(DV_HIGHEST));
     }
 }

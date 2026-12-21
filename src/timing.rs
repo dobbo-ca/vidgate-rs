@@ -1344,6 +1344,7 @@ mod tests {
                 mdcv: None,
                 clli: None,
                 amve: None,
+                dvvc: None,
                 clap: None,
                 tapt: None,
             },

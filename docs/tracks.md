@@ -46,7 +46,7 @@ record's JSON as it is.
 | `aperture` | bitmask | `tapt` children compared |
 | `metadata` | boxes compared | boxes unequal (their paths in `unequal`) |
 | `sidx` | references | bitmask |
-| `dolby` | copy video samples scanned | signals found (not run, `[0, 1]`, for a Dolby Vision 8.4 source) |
+| `dolby` | copy video samples scanned (bitmask for a Dolby Vision 8.4 source) | signals found (the copy's Dolby Vision level `L`, or 0, for a Dolby Vision 8.4 source) |
 
 ## Source checks (errors), in order
 
@@ -94,12 +94,14 @@ record's JSON as it is.
    `Unsupported(DolbyVision)`. All dovi-rs use is in `src/dovi_carry.rs`, the one file under
    `src/` that may name the crate (a CI step checks it).
 
-   A Dolby Vision 8.4 source passes the source checks, but its record fails: the Dolby Vision
-   checks of a copy are not written yet, so `dolby` does not run (`ran: false`,
-   `summary = [0, 1]`), and a check that does not run fails the record. The rule that a scene
-   cut on a dropped frame moves to the next kept frame, which must have DM data, needs the RPUs
-   in presentation order and the keep rule; the reference path has both and checks it there
-   (`docs/reference.md`), with at most 32 RPUs held. Holding more is `Unsupported(DolbyVision)`
+   A copy of a Dolby Vision 8.4 source is then held to the Dolby Vision copy checks: its entry
+   and level in `dolby` below (checks 1 and 2 of a copy), its T.35 metadata OBUs and RPUs in
+   `av1.metadata`, its base colour in `av1.colour` bit 4 and its byte-rate cap in `av1.limits`
+   bit 9 (`docs/av1.md`), and its `dav1.10.LL` codecs string in the record (`docs/record.md`).
+   The rule that a scene cut on a dropped frame moves to the next kept frame, which must have DM
+   data, needs the RPUs in presentation order and the keep rule; the reference path and
+   `av1::check` have both and check it there (`docs/reference.md`, `docs/av1.md`), with at most
+   32 RPUs held. Holding more is `Unsupported(DolbyVision)`
    on purpose, where vidcopy-rs reports `LimitExceeded`: a source this gate cannot check is
    refused as Dolby Vision, not as a memory limit.
 7. Any edit list other than `[]`, `[edit]` or `[empty, edit]`: `Unsupported(EditList)`. An
@@ -255,7 +257,7 @@ has not, fails.
 |---|---|
 | 0 | the copy video track does not have exactly one entry, of type `av01` |
 | 1 | the own walk of the entry finds a bad box size, or a child list unlike isobmff-rs's |
-| 2 | a child is not `av1C`, `colr`, `pasp`, `clap`, `mdcv`, `clli`, `amve` or `btrt`, or is repeated |
+| 2 | a child is not `av1C`, `colr`, `pasp`, `clap`, `mdcv`, `clli`, `amve` or `btrt` (or, for a copy of a Dolby Vision 8.4 source, `dvvC`, which `dolby` checks), or is repeated |
 | 3 | there is no `av1C` or no `btrt` |
 | 4 | the copy has a `pasp`, `clap`, `mdcv`, `clli` or `amve` the source has not, or lacks one it has |
 | 5 | a copied `pasp`, `mdcv`, `clli` or `amve` is not the source's byte for byte |
@@ -353,8 +355,24 @@ or `udta` whose children cannot be read as above adds none. It is a fact, not a 
 **`dolby`**: the copy's video entry type and children are counted as signals as in source check
 6, and each copy video sample of an `av01` entry is scanned for the Dolby T.35 metadata OBU. It
 passes with no signal and every sample read; a sample the scan cannot frame fails it. This is
-the check for a copy of a source without Dolby Vision. For a Dolby Vision 8.4 source it does not
-run (`summary = [0, 1]`, source check 6), so the record fails.
+the check for a copy of a source without Dolby Vision.
+
+For a Dolby Vision 8.4 source (source check 6) `dolby` checks instead the copy's Dolby Vision
+entry and level, `summary = [bits, L or 0]`:
+
+| Bit | Fails when |
+|---|---|
+| 0 | the copy video track does not have exactly one entry, of type `av01` (a `dav1` entry fails), with exactly one `dvvC` child and no `dvcC` or `dvwC` |
+| 1 | that `dvvC` is not a 32-byte box whose 24-byte payload is the crate's own record of profile 10 at level `L` (built by the crate, not by dovi-rs): `01 00`, 7 bits `dv_profile` 10, 6 bits `dv_level` `L`, then `rpu_present_flag` 1, `el_present_flag` 0, `bl_present_flag` 1, 4 bits `dv_bl_signal_compatibility_id` 4, 2 bits `dv_md_compression` 0, then zeros (for level 9: `01 00 14 4D 40` and 19 zero bytes) |
+| 2 | no level fits, or `L` is above 09 |
+
+`L` is the lowest Dolby Vision level whose row of the crate's own table (`level::DV`,
+`docs/level.md`) has `W <= max_width` and `W * H * ts <= max_pps * g_min`, with `W` x `H` the
+copy entry size, `ts` the copy timescale and `g_min` the shortest gap between the copy's
+presentation times, or `ts` for a single frame (1 frame a second): the rule of the codec level,
+over the kept frames the copy holds. Times that are not strictly increasing in decode order,
+or a timescale of 0, give no level. Level 09 is the bound of the copy, as AV1 4.1 is: under
+AV1 4.1 a copy above level 06 is one wider than 3840 (level 11).
 
 ## Memory and cancel
 
@@ -397,6 +415,13 @@ bytes built in memory (RPUs written by dovi-rs from values built there):
   `Unsupported(DolbyVision)`. A scene cut on a dropped frame passes onto a kept frame with DM
   data, and is refused on a kept frame without it. The fixture sources are in
   `docs/testing.md` (Copies).
+- Dolby Vision 8.4 copy (`dolby`): a 32x24 copy at 60 frames a second of a source whose samples
+  carry an RPU passes `entry` and `dolby` with a level 1 `dvvC` (`L` 1); no `dvvC`, a level 2
+  `dvvC`, a `dvcC` or `dvwC` in its place and a `dav1` entry fail. The level table and rule
+  (level 4 at the edge of 1080p30, 5 one tick past it, 6 for 2160x1080 at 60, 1 for one frame,
+  11 above 3840 wide, none past level 13 or for a gap of 0) are unit tests in `src/level.rs`;
+  level 11 above the bound is only covered there. The `dvvC` bytes (levels 1, 9 and 32) are
+  unit tests in `src/dolby.rs`.
 
 - The copy of a source with a 64x48 `hvc1` track (rotated 90 degrees, a `tapt`, `colr`,
   `pasp`, `fiel`, `mdcv`, `clli`, `amve` and `clap`), an `mp4a` track in one `roll` group, a

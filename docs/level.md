@@ -13,6 +13,11 @@ Sources:
   (`FormatCapabilityFactor`). The 2013 edition numbers the first two tables A-1 and A-2.
 - AV1 Bitstream & Decoding Process Specification, Annex A.3 (levels) and Annex E (minimum
   presentation interval).
+- Dolby Vision Profiles and Levels, Dolby's public specification: the level table (maximum
+  pixel rate, maximum width, main-tier bit rate) for the Dolby Vision level of a copy of a Dolby
+  Vision 8.4 source (`level::dv`, below). FFmpeg's `dv_levels` lists the same rows; it gives
+  450 Mbps for the high tier of level 12 where Dolby's page gives 480, and the high tier is not
+  used here.
 
 All arithmetic is exact integers in `i128`; there are no floats.
 
@@ -36,7 +41,16 @@ vidgate::level::cpb(aus: impl IntoIterator<Item = (u32, i64)>, ts: u32, bit_rate
 vidgate::level::au_size(row: &HevcLevel, profile: HevcProfile, w: u32, h: u32, ts: u32,
     aus: impl IntoIterator<Item = (u32, i64)>, limits: &Limits) -> Result<Option<usize>, Error>
 vidgate::level::{HEVC, AV1} // the table rows, Main tier
+vidgate::level::dv(w: u32, h: u32, t: &Timing, limits: &Limits)
+    -> Result<Option<&'static DvLevel>, Error>
+vidgate::level::{DV, DV_HIGHEST} // the Dolby Vision rows, main tier; the copy bound, 9
 ```
+
+`level::dv` gives the lowest Dolby Vision level of a `w` x `h` copy: the first row of `DV` with
+`w <= max_width` and `w * h * ts <= max_pps * g`, `g` being `t.g_min`, or `ts` for a single
+frame (1 frame a second), the rule of the codec level over the kept frames. `None` when no row
+fits (wider than 7680, past level 13, or a gap of 0 or less). `ts = 0` is `Unsupported(Timing)`.
+The bound `DV_HIGHEST` is checked by the caller (`docs/tracks.md`, `dolby`).
 
 `level` is the HEVC `general_level_idc` (30 times the level number: 4.1 is 123) or the AV1
 `seq_level_idx` (level `X.Y` is `4 * (X - 2) + Y`: 4.1 is 9). `Timing` is what `rate::plan`
@@ -152,6 +166,29 @@ AV1, Main tier (A.3). `MinFrameTime` is derived.
 | 6.2 | 18 | 35,651,584 | 16384 | 8704 | 4,278,190,080 | 4,379,443,200 | 300 | 160 | 8 | 128 | 16 | 297/87040 s |
 | 6.3 | 19 | 35,651,584 | 16384 | 8704 | 4,278,190,080 | 4,706,009,088 | 300 | 160 | 8 | 128 | 16 | 11/3000 s |
 
+Dolby Vision, main tier (Dolby's Profiles and Levels). The pixel rate is the luma samples per
+second, written in `src/level.rs` as width x height x frame rate.
+
+| Level | Max pixel rate | As | Max width | Main tier Mbps |
+|---|---|---|---|---|
+| 01 | 22,118,400 | 1280 x 720 x 24 | 1280 | 20 |
+| 02 | 27,648,000 | 1280 x 720 x 30 | 1280 | 20 |
+| 03 | 49,766,400 | 1920 x 1080 x 24 | 1920 | 20 |
+| 04 | 62,208,000 | 1920 x 1080 x 30 | 2560 | 20 |
+| 05 | 124,416,000 | 1920 x 1080 x 60 | 3840 | 20 |
+| 06 | 199,065,600 | 3840 x 2160 x 24 | 3840 | 25 |
+| 07 | 248,832,000 | 3840 x 2160 x 30 | 3840 | 25 |
+| 08 | 398,131,200 | 3840 x 2160 x 48 | 3840 | 40 |
+| 09 | 497,664,000 | 3840 x 2160 x 60 | 3840 | 40 |
+| 10 | 995,328,000 | 3840 x 2160 x 120 | 3840 | 60 |
+| 11 | 995,328,000 | 3840 x 2160 x 120 | 7680 | 60 |
+| 12 | 1,990,656,000 | 7680 x 4320 x 60 | 7680 | 120 |
+| 13 | 3,981,312,000 | 7680 x 4320 x 120 | 7680 | 240 |
+
+A copy is held to level 09 at most (as to AV1 4.1, whose 141,557,760 samples a second keep a
+copy at level 06 or below unless it is wider than 3840, which is level 11). The main-tier rate
+of the copy's level caps its bytes with `MainMbps` (`docs/av1.md`, `limits` bit 9).
+
 ## Golden vectors
 
 Unit tests hold, with exact expected values:
@@ -169,3 +206,7 @@ Unit tests hold, with exact expected values:
   at every level of both codecs.
 - Next lower defined levels, undefined indices, the highest allowed levels, size and rate
   bounds at equality and one past, and the CPB and A.4.2 bounds at equality and one byte over.
+- Dolby Vision (`dolby_vision_levels`): the 13 rows in order with rising pixel rates; 1080p30 is
+  level 04 at its edge and 05 with a gap one tick short at 90 kHz; 2160x1080 at 60 is 06; one
+  32x24 frame is 01; one 4096x2160 frame is 11, past the bound; 7681 wide and a gap of 0 fit
+  none; `ts` 0 is `Unsupported(Timing)`; the main-tier rates up to level 09.

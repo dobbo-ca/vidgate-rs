@@ -144,6 +144,7 @@ chroma depths, or another depth: `Unsupported(ChromaOrDepth)`; another cropped s
 | 1 | `color_range` differs from `video_full_range_flag` |
 | 2 | `chroma_sample_position` is not the expected one |
 | 3 | the copy `colr` is not `nclx` with the VUI's codes and range |
+| 4 | Dolby Vision 8.4 source (copy check 6): the sequence header is not 10-bit with primaries 9, transfer 18 and matrix 9, or the `colr` is not `nclx` with those codes. Equal colour alone would pass a BT.709 copy of a BT.709 source |
 
 **`size`**
 
@@ -200,7 +201,7 @@ decode times:
 | 6 | tiles in a window above `MaxTiles * 120` |
 | 7 | a frame under 16 x 16, a tile (cropped to the frame) under 8 x 8, a tile other than the rightmost under 64 wide (128 with superres), `TileWidth * SuperresDenom / 8` above 4096, or a tile above 4096 x 2304 (`TileWidth` and `TileHeight` not cropped) |
 | 8 | the largest tile (not cropped) so far times the most frame headers in a window so far above 588,251,136 |
-| 9 | `8 * bytes` in a window above `MainMbps` (the byte-rate cap, rate design section 6) |
+| 9 | `8 * bytes` in a window above the byte-rate cap (rate design section 6): `MainMbps`, or for a Dolby Vision 8.4 source the lower of `MainMbps` and the main-tier rate of the copy's Dolby Vision level (copy check 8) |
 | 10 | a window of more than 301 samples |
 
 Bit 0 is not used. A redundant frame header and a `show_existing_frame` are not frame headers
@@ -226,6 +227,44 @@ as av1-rs writes them.
 | 0 | the metadata OBU payloads differ from the expected list (a payload, the order or the count) |
 | 1 | the number of persisting updates changes on a sample that is not a sync sample whose first frame header is a shown key frame after a sequence header |
 | 2 | the number of copy samples is not the number of kept frames |
+| 3 | Dolby Vision 8.4 source: not exactly one metadata OBU of type 4 (ITU-T T.35), or its T.35 bytes are not the Dolby prefix, an EMDF wrapper dovi-rs `rpu_from_t35` reads, a payload of 6 to 512 bytes and a size of payload + 14 (+ 15 from 256) |
+| 4 | Dolby Vision 8.4 source: the copy's RPU does not parse (dovi-rs `Rpu::parse`, the CRC included), or differs from the expected RPU with `rpu_data_crc32` and `trailing_zeroes` set equal |
+| 5 | Dolby Vision 8.4 source: `Rpu::write` of the copy's parsed RPU is not the copy's RPU bytes |
+
+**Dolby Vision 8.4 source** (copy checks 3 to 5; `docs/tracks.md`, source check 6). Each
+source sample's RPU is read with its SEI messages, by the source check's rules, and held until
+its frame leaves the reorder heap (at most 32 at once, else `Unsupported(DolbyVision)`). When
+the keep rule decides a frame, the scene-cut rule runs: a `scene_refresh_flag` of 1 on a
+dropped frame moves to the next kept frame, which must have DM data (else
+`Unsupported(DolbyVision)`). Each kept frame gets an expected RPU, built by the crate:
+
+- the source RPU, with `scene_refresh_flag` 1 when a cut moved onto it;
+- when the copy size differs from the source's cropped size, each L5 active area offset in its
+  CM v2.9 DM data scaled: left and right by the widths, top and bottom by the heights,
+  `(2 * v * to + from) / (2 * from)` (half up), at most 8191; L1, L3, L4 and every other field
+  are kept;
+- `trailing_zeroes` 0.
+
+The expected T.35 metadata OBU of that frame is appended last to its expected list (the order
+of the copy: the messages above, then the RPU). Its payload is `04`, the T.35 bytes, `80`. The
+T.35 bytes are the crate's own wrapper (`dolby::t35`, never dovi-rs's writer): the prefix
+`B5 00 3B 00 00 08 00` (country, provider and provider-oriented codes), the 27-bit EMDF header
+`0x01BE6841`, the payload size as `variable_bits(8)` in its shortest form (9 bits up to 255, 18
+from 256), the payload, the 17-bit EMDF footer `0x400`, then 1-bits to the byte boundary: the
+payload plus 14 bytes, or plus 15 from 256, and the OBU payload plus 16 or 17. The payload is
+the source RPU's own bytes without `0x19` and its trailing zero bytes when the expected RPU
+equals the parsed source RPU (no cut moved, no L5 change), else `Rpu::write` of the expected
+RPU without `0x19`. A payload outside 6 to 512 bytes, or an expected RPU that does not write,
+is `Unsupported(DolbyVision)`: no copy can carry it. A test under `tests/` compares the
+wrapper with dovi-rs's `t35_from_rpu`, which the crate does not call.
+
+Each copy sample is then checked three ways, so that dovi-rs's writer is never the only judge:
+bit 0 compares the OBU raw with the expected one (with no writer at all whenever the expected
+RPU equals the source's); bit 4 compares the copy's parsed RPU with the expected RPU; bit 5
+writes the copy's parsed RPU back and compares the bytes. A copy sample with one RPU per frame
+and as many samples as kept frames (bit 2) has as many RPUs as kept source frames. dovi-rs's
+`Cancelled` and `LimitExceeded` stop the check; every other dovi-rs error on the copy's OBU is
+the bit of its step.
 
 ## SEI rules
 
@@ -289,9 +328,13 @@ returns for one unit, and half to the SEI messages of the samples in the heap, t
 messages in effect, one frame's expected list and the NAL unit being read. The source `hvcC` is
 read whole, and hevc-rs gets what is left for each probe. The source entry is walked by the
 crate's own reader (24 bytes per child), and the payloads of its `mdcv` and `clli` are held for
-the whole walk. Nothing grows with the number of
-samples. The cancel flag is checked in every isobmff-rs walk, by av1-rs before every OBU, at
-every copy sample and at every source NAL unit.
+the whole walk. A Dolby Vision 8.4 source also charges, before the quarters, the at most 32
+RPUs held with the NAL unit payload of each (1 MiB and 64 KiB each), the RPU sample read
+(128 KiB and a 1 MiB dovi-rs call) and three dovi-rs calls of 1 MiB for one frame's expected
+RPU and the copy's RPU, about 38 MiB; its expected T.35 OBU is in the frame's expected list,
+and its copy samples are walked once more, with a 301-entry window, for the Dolby Vision level.
+Nothing grows with the number of samples. The cancel flag is checked in every isobmff-rs walk,
+by av1-rs before every OBU, at every copy sample and at every source NAL unit.
 
 ## Choices
 
@@ -317,11 +360,16 @@ every copy sample and at every source NAL unit.
   (`frames` bit 1).
 - The byte-rate cap (`limits` bit 9) covers every sample, inter units included: for each sample
   the bytes of the samples whose decode time lies in `(t - ts, t]`, times 8, are at most
-  `MainMbps` of the level. No other cap applies yet: the copy of a source without Dolby Vision
-  has no Dolby Vision signal (the `dolby` check of `tracks::check`), and the record of a Dolby
-  Vision 8.4 source fails until the Dolby Vision copy checks, which bring the Dolby Vision
-  main-tier cap of the copy's level, are written (`docs/tracks.md`, source check 6). The window
-  runs over decode times, which are the presentation times of a copy without reordering.
+  the cap. The cap is `MainMbps` of the level; for a copy of a Dolby Vision 8.4 source it is
+  `min(MainMbps, main-tier rate of the copy's Dolby Vision level L)`, `L` as `tracks.dolby`
+  finds it from the copy's size and timing (`docs/tracks.md`, `dolby`; the rates are in
+  `docs/level.md`), read in one more walk of the copy's samples before the main one. With no
+  `L` (times not increasing, or no level fits; `tracks.dolby` fails) the cap is `MainMbps`
+  alone. At AV1 4.1 and below `MainMbps` is at most 20 Mbps and the Dolby Vision main tier at
+  least 20, so the minimum binds only above 4.1 (5.0 allows 30 against level 04's 20); a unit
+  test makes it bind. The copy of a source without Dolby Vision has no Dolby Vision signal
+  (the `dolby` check of `tracks::check`), so no other cap applies to it. The window runs over
+  decode times, which are the presentation times of a copy without reordering.
 - A range extension tool in the SPS or PPS is `ChromaOrDepth`; the multilayer, 3D and SCC
   extensions are `Codec`. The hevc-rs size limits are `Size`.
 - An SEI NAL unit, in a sample or in the `hvcC`, that is not one or more whole
@@ -412,6 +460,19 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
 - `tests/copies.rs`: `colour_refusals` pairs `pq_mdcv_differ.mov` and `pq_boxes_differ.mov`
   with `pq_boxes.av1.mp4`: `Unsupported(Colour)`.
 - `budget_and_cancel` runs both on the plain source and on an SEI source.
+- Dolby Vision 8.4: `dolby_vision_copy` builds a source of a Main 10 BT.2020 HLG `hvcC`, a
+  profile 8.4 `dvvC` and an RPU NAL unit (written by dovi-rs) in each sample, and a copy coded
+  by av1-rs's video encoder at 10 bits that attaches the expected T.35 bytes to each frame as a
+  metadata OBU of type 4: every check passes. A frame without the T.35 OBU, with two, with
+  another provider-oriented code or with another RPU fails `metadata`; a BT.709 copy of a
+  BT.709 source fails `colour` bit 4 alone. In `src/dovi_carry.rs`, `expected_rpus` covers the
+  source body kept with its trailing zeros dropped, the L5 offsets scaled half up when the size
+  halves (a copy that kept them fails bit 4), a cut on a dropped frame moved once, and a moved
+  cut on a kept frame without DM data; `copy_side` covers each T.35 failure, a CRC failure and
+  zero bytes after the terminator (only the raw compare sees them). `src/dolby.rs` checks the
+  wrapper against bytes derived by hand, the sizes at 255, 256 and 512, and the refused sizes;
+  `tests/t35.rs` checks it against dovi-rs's `t35_from_rpu` from 6 to 512 bytes. The level
+  and its source are in `docs/level.md`; the entry and level checks in `docs/tracks.md`.
 
 Every check bit and the test that covers it (`src/av1.rs` unless named):
 
@@ -425,6 +486,7 @@ Every check bit and the test that covers it (`src/av1.rs` unless named):
 | `config` | 5 | `config_bits` (another sequence header in sample 2) |
 | `config` | 6, 7 | `config_bits` (film grain, superres) |
 | `colour` | 0 to 3 | `colour_bits` |
+| `colour` | 4 | `dolby_vision_copy` (a BT.709 copy of a BT.709 source) |
 | `size` | 0 to 4 | `size_bits` |
 | `frames` | 0, 1 | `frames_bits` (truncated metadata OBU, switch frame; an inter frame passes) |
 | `frames` | 2, 3 | `frames_bits` (hidden key frame shown by `show_existing_frame`) |
@@ -435,10 +497,13 @@ Every check bit and the test that covers it (`src/av1.rs` unless named):
 | `flags` | 1, 2, 3 | `flags_bits`; bit 1 also `metadata_copy_failures` |
 | `level` | index, -1 | `level_bits` |
 | `limits` | 1, 3, 4, 5 | `annex_a_unit_rules` |
-| `limits` | 2, 6, 8, 9 | `annex_a_window_rules` |
+| `limits` | 2, 6, 8, 9 | `annex_a_window_rules`; bit 9 with the Dolby Vision cap forced to bind (5.0 against level 04) there too |
 | `limits` | 7 | `tile_geometry` |
 | `limits` | 10 | `annex_a_window_rules` (full ring) |
 | `btrt` | 0 to 3 | `btrt_rules`, `btrt_bits_of_the_copy` |
 | `metadata` | 0 | `metadata_copy_failures`, `frames_bits`, `dropped_frames_carry_persisting_messages`, `persisting_messages_follow_presentation_order` |
 | `metadata` | 1 | `metadata_copy_failures`, `persisting_change_on_an_inter_unit` |
 | `metadata` | 2 | `metadata_copy_failures`, `dropped_frames_carry_persisting_messages` |
+| `metadata` | 0, 3 | `dolby_vision_copy` (no T.35, two, another provider-oriented code); `copy_side` in `src/dovi_carry.rs` (layout, prefix, EMDF header, size) |
+| `metadata` | 4 | `dolby_vision_copy` (another RPU); `expected_rpus`, `copy_side` in `src/dovi_carry.rs` (L5 kept, scene flag, a damaged CRC) |
+| `metadata` | 5 | unit coverage only: `copy_side` in `src/dovi_carry.rs` reaches the round trip, which passes for every RPU dovi-rs parses; no test makes it fail |

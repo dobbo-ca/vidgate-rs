@@ -10,7 +10,7 @@ use std::io::{BufReader, Cursor};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use vidgate::{Check, Error, Feature, Limits, Params};
+use vidgate::{Error, Feature, Limits, Params};
 
 /// Every copy, with its video sample count (the kept frames).
 const COPIES: [(&str, u64); 13] = [
@@ -445,18 +445,13 @@ fn dv_record(name: &str, cancel: &AtomicBool) -> Result<vidgate::Record, Error> 
 }
 
 /// The Dolby Vision sources (`docs/tracks.md`, source check 6). The two 8.4 sources have an
-/// `hvc1` entry with one `dvvC` that the sample-entry walk passes, every step reads them as
-/// sources, and `tracks.dolby` does not run (`summary = [0, 1]`), so the record fails: the Dolby
-/// Vision checks of a copy are not written yet. The 8.1 configuration, the `hev1` entry, the
-/// NAL unit of type 63 and the 8-bit base layer are each `Unsupported(DolbyVision)`.
+/// `hvc1` entry with one `dvvC` that the sample-entry walk passes, and every step reads them as
+/// sources; against a copy without Dolby Vision `tracks.dolby` runs and fails bit 0 (no `dvvC`),
+/// so the record fails. The 8.1 configuration, the `hev1` entry, the NAL unit of type 63 and
+/// the 8-bit base layer are each `Unsupported(DolbyVision)`.
 #[test]
 fn dolby_vision_sources() {
     let cancel = AtomicBool::new(false);
-    let skipped = Check {
-        ran: false,
-        pass: false,
-        summary: [0, 1],
-    };
     for name in ["dv84.mp4", "dv84_60.mp4"] {
         let walk = vidgate::entry::source(fixture(name), &LIMITS, &cancel);
         let walk = walk.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -466,7 +461,9 @@ fn dolby_vision_sources() {
         assert_eq!(dvvc.count(), 1, "{name}: {walk:?}");
         let r = dv_record(name, &cancel);
         let r = r.unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(r.tracks.as_ref().map(|t| t.dolby), Some(skipped), "{name}");
+        let dolby = r.tracks.as_ref().map(|t| t.dolby);
+        let no_dvvc = dolby.is_some_and(|d| d.ran && !d.pass && d.summary[0] & 1 == 1);
+        assert!(no_dvvc, "{name}: {dolby:?}");
         assert!(!r.pass(), "{name}");
     }
     let dolby = Error::Unsupported(Feature::DolbyVision);
