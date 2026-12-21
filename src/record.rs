@@ -816,7 +816,9 @@ mod tests {
     use super::*;
     use crate::Feature;
     use crate::av1::QIdx;
-    use crate::av1::tests::{decodable, decodable_dv_pair, decodable_pair, pair, video, video_copy};
+    use crate::av1::tests::{
+        decodable, decodable_dv_pair, decodable_pair, pair, video, video_copy,
+    };
     use crate::boxes::build::{bx, entry as visual, fbx, moov, trak};
     use crate::dovi_carry::tests::dm_rpu;
     use crate::rate::Stats;
