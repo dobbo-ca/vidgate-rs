@@ -1652,8 +1652,73 @@ pub(crate) mod tests {
         (src, copy)
     }
 
+    /// [`decodable_pair`] as a Dolby Vision 8.4 source and its copy: three flat 64x48 pictures
+    /// at 10 bits in BT.2020 HLG, sample `i` with the RPU NAL unit of `rpus[i]` after the picture
+    /// and padded to one size, a profile 8.4 `dvvC` after the `hvcC`; the flat 32x24 copy at 10
+    /// bits in HLG (its `colr` too), every frame a key frame with the T.35 metadata OBU of its
+    /// RPU, and a `dvvC` of profile 10 at level 1.
+    pub(crate) fn decodable_dv_pair(rpus: &[Rpu]) -> (Vec<u8>, Vec<u8>) {
+        let color = ::hevc::ColorInfo {
+            colour_primaries: 9,
+            transfer_characteristics: 18,
+            matrix_coeffs: 9,
+            full_range: false,
+            chroma_sample_loc: None,
+        };
+        let timing = ::hevc::VideoTiming {
+            timescale: 600,
+            min_gap: Some(20),
+            decode_delay: 0,
+        };
+        let (opts, limits) = (::hevc::EncodeOptions::default(), ::hevc::Limits::default());
+        let mut e = ::hevc::Encoder::new(64, 48, 10, &color, &timing, &opts, &limits).unwrap();
+        let (y, uv) = (vec![512u16; 64 * 48], vec![512u16; 32 * 24]);
+        let image = ::hevc::Image {
+            width: 64,
+            height: 48,
+            bit_depth: 10,
+            layout: ::hevc::Layout::Yuv420,
+            planes: [&y, &uv, &uv],
+            strides: [64, 32, 32],
+        };
+        let mut samples = Vec::new();
+        for (tag, rpu) in [0, 20, 40].into_iter().zip(rpus) {
+            let frame = ::hevc::FrameIn {
+                image: &image,
+                tag,
+                force_idr: false,
+                sei: &[],
+                rpu: None,
+            };
+            e.push(&frame, &GO).unwrap();
+            samples.push([e.pull().unwrap().data, au(&[&nal_of(rpu)])].concat());
+        }
+        let mut p84 = [0u8; 24];
+        p84[..5].copy_from_slice(&[1, 0, 0x10, 0x0D, 0x40]);
+        let kids = [bx(b"hvcC", e.hvcc()), bx(b"dvvC", &p84)].concat();
+        let src = sei_source(kids, &samples, 20, None);
+        let frames: Vec<Encoded> = rpus
+            .iter()
+            .map(|r| enc_md(32, 24, 10, HLG, &[meta(4, &t35_of(r))]))
+            .collect();
+        let mut c = spec(&frames[0]);
+        c.samples = frames
+            .iter()
+            .map(|f| (f.sample().to_vec(), 20, KEY))
+            .collect();
+        c.colr = (9, 18, 9, false);
+        c.dvvc = Some(bx(b"dvvC", &crate::dolby::dvvc(1)));
+        let copy = write(&src, &c);
+        (src, copy)
+    }
+
     /// A flat `w` x `h` 4:2:0 frame of `depth` bits, encoded by av1-rs as video at 30 fps.
     fn enc_with(w: u32, h: u32, depth: u8, color: ColorInfo) -> Encoded {
+        enc_md(w, h, depth, color, &[])
+    }
+
+    /// [`enc_with`] with the metadata OBUs `md`.
+    fn enc_md(w: u32, h: u32, depth: u8, color: ColorInfo, md: &[Metadata]) -> Encoded {
         let (wu, hu) = (w as usize, h as usize);
         let (cw, ch) = (wu.div_ceil(2), hu.div_ceil(2));
         let mid = 1u16 << (depth - 1);
@@ -1677,7 +1742,7 @@ pub(crate) mod tests {
             ..EncodeOptions::default()
         };
         let limits = ::av1::Limits::default();
-        ::av1::encode_with_metadata(&img, &opts, &[], &limits, &GO).unwrap()
+        ::av1::encode_with_metadata(&img, &opts, md, &limits, &GO).unwrap()
     }
 
     /// The 32x24 copy frame of the 64x48 source at a cap of 24.

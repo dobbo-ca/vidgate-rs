@@ -144,7 +144,7 @@ pub(crate) const PAYLOAD_MAX: usize = 512;
 /// `0x19` byte and its trailing zero bytes.
 ///
 /// Errors: `Unsupported(DolbyVision)` for a payload outside 6..=512 bytes; `LimitExceeded` when
-/// the result would pass `limits.max_alloc`.
+/// the payload plus 17 bytes (the working buffer) would pass `limits.max_alloc`.
 pub fn t35(payload: &[u8], limits: &Limits) -> Result<Vec<u8>, Error> {
     if payload.len().saturating_add(17) > limits.max_alloc {
         return Err(Error::LimitExceeded);

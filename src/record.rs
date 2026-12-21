@@ -816,8 +816,9 @@ mod tests {
     use super::*;
     use crate::Feature;
     use crate::av1::QIdx;
-    use crate::av1::tests::{decodable, decodable_pair, pair, video, video_copy};
+    use crate::av1::tests::{decodable, decodable_dv_pair, decodable_pair, pair, video, video_copy};
     use crate::boxes::build::{bx, entry as visual, fbx, moov, trak};
+    use crate::dovi_carry::tests::dm_rpu;
     use crate::rate::Stats;
     use std::io::Cursor;
     use std::slice::from_ref;
@@ -914,6 +915,38 @@ mod tests {
             audio: Vec::new(),
         };
         assert_eq!(r.codecs, Some(codecs));
+    }
+
+    /// The writer's copy of a Dolby Vision 8.4 source hevc-rs decodes, with the T.35 metadata OBU
+    /// of each RPU and a `dvvC` of profile 10 at level 1, passes `tracks.dolby`, the AV1 checks
+    /// and the reference checks, and its Dolby Vision codecs string is `dav1.10.01`.
+    #[test]
+    fn dolby_vision_record() {
+        let rpus = [dm_rpu(1, None), dm_rpu(0, None), dm_rpu(0, None)];
+        let (src, copy) = decodable_dv_pair(&rpus);
+        // The source decode part less the 32 MiB held for the RPUs must still hold the decoder.
+        let l = Limits::new(128 << 20);
+        let r = check_av1(Cursor::new(&src), Cursor::new(&copy), &P24, &l, &GO).unwrap();
+        let t = r.tracks.as_ref().unwrap();
+        assert_eq!(t.dolby, ok(0, 1), "{r:?}");
+        let a = r.av1.unwrap();
+        for c in [a.colour, a.level, a.limits, a.metadata] {
+            assert!(c.ran && c.pass, "{a:?}");
+        }
+        assert_eq!(a.metadata, ok(0, -1));
+        let dolby = r.codecs.as_ref().and_then(|c| c.dolby.as_deref());
+        assert_eq!(dolby, Some("dav1.10.01"));
+        // As in `writer_copy`, the test writer keeps the source's `tkhd` size, so
+        // `tracks.headers` fails (bit 2) and the record does not pass; no other check fails.
+        assert_eq!(t.headers, fails(4, 1));
+        let failed: Vec<&str> = r
+            .checks()
+            .iter()
+            .filter(|(_, c)| !(c.ran && c.pass))
+            .map(|(k, _)| *k)
+            .collect();
+        assert_eq!(failed, ["tracks.headers"], "{r:?}");
+        assert!(!r.pass());
     }
 
     /// A copy coded inter by av1-rs's video encoder (a key unit, then an inter unit, then a key
