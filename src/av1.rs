@@ -3150,10 +3150,10 @@ pub(crate) mod tests {
         ..BT709
     };
 
-    /// A Dolby Vision 8.4 source of three pictures 20 ticks apart: a 64x48 `hvc1` entry of a
-    /// Main 10 `hvcC` whose VUI has the codes `codes` and a profile 8.4 `dvvC`, picture `i` a
-    /// [`SLICE`] and the RPU NAL unit of `rpus[i]`.
-    fn dv_source(codes: (u8, u8, u8), rpus: &[Rpu]) -> Vec<u8> {
+    /// A Dolby Vision 8.4 source of pictures `gap` ticks apart with the composition offsets
+    /// `ctts`: a 64x48 `hvc1` entry of a Main 10 `hvcC` whose VUI has the codes `codes` and a
+    /// profile 8.4 `dvvC`, picture `i` a [`SLICE`] and the RPU NAL unit of `rpus[i]`.
+    fn dv_source(codes: (u8, u8, u8), rpus: &[Rpu], gap: u32, ctts: Option<Vec<i32>>) -> Vec<u8> {
         let s = Sps {
             depth: (10, 10),
             ptl: 2,
@@ -3170,7 +3170,7 @@ pub(crate) mod tests {
         // `sei_source` writes the entry's children as given: the `hvcC`, then the `dvvC`.
         let kids = [hvcc_of(&s, &[]), bx(b"dvvC", &p84)].concat();
         let samples: Vec<Vec<u8>> = rpus.iter().map(|r| au(&[&SLICE[..], &nal_of(r)])).collect();
-        sei_source(kids, &samples, 20, None)
+        sei_source(kids, &samples, gap, ctts)
     }
 
     /// The T.35 bytes of the expected metadata OBU of `rpu` ([`copy_obu`] without its
@@ -3216,7 +3216,7 @@ pub(crate) mod tests {
     #[test]
     fn dolby_vision_copy() {
         let rpus = [dm_rpu(1, None), dm_rpu(0, None), dm_rpu(0, None)];
-        let src = dv_source((9, 18, 9), &rpus);
+        let src = dv_source((9, 18, 9), &rpus, 20, None);
         let good: Vec<Vec<Vec<u8>>> = rpus.iter().map(|r| vec![t35_of(r)]).collect();
         let a = go(&src, &dv_copy(&src, &good, HLG)).unwrap();
         pass_but(&a, &[]);
@@ -3238,10 +3238,97 @@ pub(crate) mod tests {
             assert_eq!(a.metadata, fails(bits, 1), "{bits}");
             pass_but(&a, &["metadata"]);
         }
-        let bt709 = dv_source((1, 1, 1), &rpus);
+        let bt709 = dv_source((1, 1, 1), &rpus, 20, None);
         let a = go(&bt709, &dv_copy(&bt709, &good, BT709)).unwrap();
         assert_eq!(a.colour, fails(16, PACKED));
         pass_but(&a, &["colour"]);
+    }
+
+    /// [`dm_rpu`] without DM data.
+    fn no_dm() -> Rpu {
+        let mut r = dm_rpu(0, None);
+        r.header.vdr_dm_metadata_present_flag = false;
+        r.vdr_dm_data = None;
+        r
+    }
+
+    /// A Dolby Vision 8.4 source at 60 per second with B-frames: decode order 0 to 7 at
+    /// presentation times 10, 40, 20, 30, 50, 80, 60, 70 (presentation order decode 0, 2, 3, 1,
+    /// 4, 6, 7, 5). The RPU of decode `d` has the L5 left offset `2 * d + 2` (`d + 1` in the
+    /// 32x24 copy) and, for decode 1 only, a scene cut; decode `plain` has no DM data.
+    fn dv_b_frames(plain: Option<u16>) -> Vec<u8> {
+        let rpus: Vec<Rpu> = (0..8u16)
+            .map(|d| {
+                if plain == Some(d) {
+                    no_dm()
+                } else {
+                    dm_rpu(u64::from(d == 1), Some([2 * d + 2, 0, 0, 0]))
+                }
+            })
+            .collect();
+        let ctts = vec![10, 30, 0, 0, 10, 30, 0, 0];
+        dv_source((9, 18, 9), &rpus, 10, Some(ctts))
+    }
+
+    /// The 32x24 copy of `src` at 10 bits in HLG (its `colr` too), frame `i` a key frame with
+    /// the T.35 metadata OBU of `rpus[i]`, and a `dvvC` of profile 10 at level 1.
+    fn dv_key_copy(src: &[u8], rpus: &[Rpu]) -> Vec<u8> {
+        let frames: Vec<Encoded> = rpus
+            .iter()
+            .map(|r| enc_md(32, 24, 10, HLG, &[meta(4, &t35_of(r))]))
+            .collect();
+        let mut c = spec(&frames[0]);
+        c.samples = frames
+            .iter()
+            .map(|f| (f.sample().to_vec(), 20, KEY))
+            .collect();
+        c.colr = (9, 18, 9, false);
+        c.dvvc = Some(bx(b"dvvC", &crate::dolby::dvvc(1)));
+        write(src, &c)
+    }
+
+    /// [`check`] of `src` and `copy` with the full-frame-rate opt-in.
+    fn full(src: &[u8], copy: &[u8]) -> Result<Av1, Error> {
+        let all = Params {
+            full_frame_rate: true,
+            ..P24
+        };
+        check(Cursor::new(src), Cursor::new(copy), &all, &L, &GO)
+    }
+
+    /// Through `sei::Frames` and `dovi_carry::Carry` in `check`, the expected RPU of each kept
+    /// frame of [`dv_b_frames`] is the one of the same presentation frame, and the scene cut of
+    /// a dropped frame moves to the next kept one in presentation order.
+    #[test]
+    fn dolby_vision_b_frames_and_dropped_cuts() {
+        let want = |d: u16, scene: u64| dm_rpu(scene, Some([d + 1, 0, 0, 0]));
+        let cut = |d: u16| want(d, u64::from(d == 1));
+        let src = dv_b_frames(None);
+        // Every frame kept: presentation order passes, decode order fails bits 0 and 4 from
+        // frame 1 on.
+        let shown = [0, 2, 3, 1, 4, 6, 7, 5].map(cut);
+        let a = full(&src, &dv_key_copy(&src, &shown)).unwrap();
+        assert_eq!(a.metadata, ok(0, -1));
+        let decoded = [0, 1, 2, 3, 4, 5, 6, 7].map(cut);
+        let a = full(&src, &dv_key_copy(&src, &decoded)).unwrap();
+        assert_eq!(a.metadata, fails(0b1_0001, 1));
+        // Decimated to 30 per second: ranks 0, 2, 4, 6 (decode 0, 3, 4, 7) are kept, and the cut
+        // of decode 1 (rank 3) lands on decode 4. A copy without it fails on frame 2.
+        let kept = [want(0, 0), want(3, 0), want(4, 1), want(7, 0)];
+        let a = go(&src, &dv_key_copy(&src, &kept)).unwrap();
+        assert_eq!(a.metadata, ok(0, -1));
+        let unmoved = [want(0, 0), want(3, 0), want(4, 0), want(7, 0)];
+        let a = go(&src, &dv_key_copy(&src, &unmoved)).unwrap();
+        assert_eq!(a.metadata, fails(0b1_0001, 2));
+        // Decode 4 without DM data: kept with every frame it passes; decimated, the moved cut
+        // has no DM data to land in.
+        let plain = dv_b_frames(Some(4));
+        let mut shown_plain = shown;
+        shown_plain[4] = no_dm();
+        let a = full(&plain, &dv_key_copy(&plain, &shown_plain)).unwrap();
+        assert_eq!(a.metadata, ok(0, -1));
+        let got = go(&plain, &dv_key_copy(&plain, &kept));
+        assert_eq!(got.err(), Some(dovi_carry::DOLBY));
     }
 
     /// A source of three pictures with an MDCV and a CLL in its `hvcC`, and the CLL `cll` in
