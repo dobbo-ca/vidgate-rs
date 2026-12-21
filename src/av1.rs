@@ -16,6 +16,7 @@ use isobmff::{Av1c, Btrt, Colr, Extent, Movie, PropValue, SampleEntry, Track};
 
 use crate::boxes::{self, Shared};
 use crate::chan;
+use crate::dovi_carry::{self, Carry};
 use crate::level::{self, Av1Level, Codec};
 use crate::mp4a;
 use crate::rate::{self, Gaps, Keep, Order};
@@ -62,7 +63,9 @@ pub struct Av1 {
     pub config: Check,
     /// The sequence header colour against the source VUI. Bits: 0 the code points; 1 the range;
     /// 2 `chroma_sample_position`; 3 the copy `colr` is not `nclx` with the VUI's codes and
-    /// range. `summary[1]` is the sequence header's
+    /// range; 4 for a Dolby Vision 8.4 source, the sequence header is not 10-bit with primaries
+    /// 9, transfer 18 and matrix 9, or the `colr` does not have those codes. `summary[1]` is the
+    /// sequence header's
     /// `primaries << 33 | transfer << 17 | matrix << 1 | color_range`.
     pub colour: Check,
     /// The frame size. Bits: 0 a frame's `UpscaledWidth` x `FrameHeight` is not the expected
@@ -85,8 +88,9 @@ pub struct Av1 {
     pub level: Check,
     /// The AV1 Annex A limits of the declared level and the byte-rate cap. Bits (0 unused):
     /// 1 decode rate; 2 header rate; 3 compressed ratio 0.8; 4 compressed ratio of the level;
-    /// 5 tile counts; 6 tile rate; 7 tile geometry; 8 tile size rate; 9 the byte-rate cap;
-    /// 10 a window of more than 301 samples.
+    /// 5 tile counts; 6 tile rate; 7 tile geometry; 8 tile size rate; 9 the byte-rate cap
+    /// (`MainMbps`, or for a Dolby Vision 8.4 source the lower of it and the main-tier rate of
+    /// the copy's Dolby Vision level); 10 a window of more than 301 samples.
     pub limits: Check,
     /// The `btrt`. Bits: 0 none; 1 `bufferSizeDB`; 2 `maxBitrate`; 3 `avgBitrate`.
     /// `summary[1]` is the `maxBitrate` worked out from the samples.
@@ -94,7 +98,11 @@ pub struct Av1 {
     /// The metadata OBUs against the source's SEI messages, copy sample `i` against kept frame
     /// `i`. Bits: 0 the metadata OBU payloads differ from the expected list; 1 a persisting
     /// message changes on a sample that is not a sync key frame; 2 the copy sample count is not
-    /// the kept frame count.
+    /// the kept frame count. For a Dolby Vision 8.4 source the expected list ends with the
+    /// expected T.35 OBU, and: 3 not exactly one metadata OBU of type 4 (ITU-T T.35), or its
+    /// T.35 bytes are not the Dolby prefix and EMDF wrapper of a payload of 6 to 512 bytes;
+    /// 4 its RPU does not parse or differs from the expected RPU; 5 its RPU does not write back
+    /// to its bytes (`docs/av1.md`, Metadata).
     pub metadata: Check,
     /// The `base_q_idx` of the copy's frame headers, `show_existing_frame` left out; `None`
     /// when no frame header was read. Report-only: no check reads it.
@@ -155,7 +163,10 @@ pub(crate) struct Source {
 /// walk, and the last quarter half for the `configOBUs`, the copy sample buffer and the facts
 /// av1-rs returns for one unit, half for the SEI messages held, the persisting ones in effect,
 /// one frame's expected metadata and the NAL unit being read. The source `hvcC` is read whole,
-/// and hevc-rs gets what is left for its probe. Nothing grows with the number of samples. The
+/// and hevc-rs gets what is left for its probe. A Dolby Vision 8.4 source also charges, before
+/// the quarters, the at most 32 RPUs its walk holds with the NAL unit payload of each, the RPU
+/// sample read and three dovi-rs calls of 1 MiB (about 38 MiB), and the copy's samples are
+/// walked once more for its Dolby Vision level. Nothing grows with the number of samples. The
 /// cancel flag is checked by every isobmff-rs walk, by av1-rs before every OBU, at every copy
 /// sample and at every source NAL unit.
 ///
@@ -200,8 +211,11 @@ pub(crate) struct Source {
 /// uses: `Unsupported(ChromaOrDepth)` for another format or depth, `Unsupported(Size)` for
 /// another cropped size, `Unsupported(Colour)` for no VUI or another colour (`docs/av1.md`);
 /// `Unsupported(Colour)` for an MDCV or CLL SEI whose payload differs from the source entry's
-/// `mdcv` or `clli` payload. For either file: [`Error::Container`], [`Error::LimitExceeded`],
-/// [`Error::Cancelled`], [`Error::Io`].
+/// `mdcv` or `clli` payload; for a source entry with a Dolby Vision configuration child,
+/// `Unsupported(DolbyVision)` for a sample's RPU that breaks a rule of `docs/tracks.md` (source
+/// check 6), a scene cut moved to a kept frame without DM data, or an expected RPU that cannot
+/// be written or carried (`docs/av1.md`, Metadata). For either file: [`Error::Container`],
+/// [`Error::LimitExceeded`], [`Error::Cancelled`], [`Error::Io`].
 pub fn check<S: Read + Seek, C: Read + Seek>(
     mut source: S,
     copy: C,
@@ -236,6 +250,16 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let target = if opt_in { None } else { rate::target(class) };
     let keep = Keep::new(i128::from(video.timescale), target, opt_in);
     rate::charge::<(u64, Vec<sei::Message>)>(sei::HELD, &mut budget)?;
+    // A Dolby Vision 8.4 source: its RPUs are read with the SEI messages of its samples.
+    let dv = video.entries.first().and_then(dovi_carry::nal_size);
+    let carry = match dv {
+        Some(n) => {
+            rate::charge::<u8>(dovi_carry::CARRY, &mut budget)?;
+            let full = src.vui.video_full_range;
+            Some(Carry::new(n, full, src.cropped, src.size)?)
+        }
+        None => None,
+    };
     let src_cell = RefCell::new(source);
     let cell = RefCell::new(copy);
     let dst = movie(&mut Shared(&cell), &mut budget, cancel)?;
@@ -244,7 +268,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         let iso = boxes::iso_limits(quarter);
         let samples = video.samples(Shared(&src_cell), &iso, cancel);
         let r = Shared(&src_cell);
-        sei::Frames::new(samples, r, cancel, order, keep, scan, quarter)?.finish()?;
+        let frames = sei::Frames::new(samples, r, cancel, order, keep, scan, quarter)?;
+        frames.with(carry).finish()?;
         return Ok(Av1 {
             config: Check {
                 ran: true,
@@ -264,6 +289,11 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     };
     let ts = cv.timescale;
     let tsi = i128::from(ts);
+    let found = match dv {
+        Some(_) => dv_level(cv, centry, Shared(&cell), budget, cancel)?,
+        None => None,
+    };
+    let dv_kbps = found.map(|l| l.main_kbps);
     let mut gaps = Gaps::new(tsi, &mut budget)?;
     let mut window = Window::new(&mut budget)?;
     let quarter = budget / 4;
@@ -271,7 +301,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let src_iso = boxes::iso_limits(quarter);
     let samples = video.samples(Shared(&src_cell), &src_iso, cancel);
     let r = Shared(&src_cell);
-    let mut frames = sei::Frames::new(samples, r, cancel, order, keep, scan, quarter - half)?;
+    let frames = sei::Frames::new(samples, r, cancel, order, keep, scan, quarter - half)?;
+    let mut frames = frames.with(carry);
     let reader_limits = ::av1::Limits {
         max_alloc: quarter / 2,
         max_threads: 1,
@@ -346,12 +377,24 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
                 Some(e) => e.obus.as_slice(),
                 None => &[],
             };
-            // The metadata OBU payloads, raw, against the expected list in order.
+            // The metadata OBU payloads, raw, against the expected list in order; for a Dolby
+            // Vision source the first T.35 one (`metadata_type` 4) also against the expected RPU.
             let (mut seen, mut same) = (0usize, true);
+            let dv_want = want.as_ref().and_then(|e| e.dv.as_ref());
+            let (mut t35s, mut dv_bits) = (0usize, None);
             let o = obus(&buf, |p| {
                 same &= list.get(seen).is_some_and(|x| x.as_slice() == p);
                 seen += 1;
+                if p.first() == Some(&4) {
+                    t35s += 1;
+                    if let Some(w) = dv_want
+                        && dv_bits.is_none()
+                    {
+                        dv_bits = Some(dovi_carry::copy(p, w, cancel));
+                    }
+                }
             });
+            let dv_bits = dv_bits.transpose()?;
             if !o.ok {
                 w.frames.fail(5, at);
             }
@@ -373,6 +416,10 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
                     if let Some(e) = &want {
                         if !same || seen != list.len() {
                             meta.fail(0, at);
+                        }
+                        if dv.is_some() {
+                            let one = if t35s == 1 { 0 } else { dovi_carry::T35 };
+                            fail_mask(&mut meta, dv_bits.unwrap_or(dovi_carry::T35) | one, at);
                         }
                         let sync = s.flags.is_some_and(|f| f & NON_SYNC == 0);
                         if e.changes != changes && !(sync && keyed(&u)) {
@@ -405,7 +452,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
             if let Some(d) = due {
                 fail_mask(&mut w.limits, unit_bits(r, &d.unit, d.gap, tsi), d.at);
             }
-            let bits = window_bits(r, &sums, tile_area, most) | (i64::from(full) << 10);
+            let cap = cap_kbps(r, dv_kbps);
+            let bits = window_bits(r, &sums, tile_area, most, cap) | (i64::from(full) << 10);
             fail_mask(&mut w.limits, bits, at);
         }
     }
@@ -446,7 +494,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         if (q.max_frame_width, q.max_frame_height) != src.size {
             w.size.fail(4, None);
         }
-        colour = colour_check(&q, &src, centry);
+        colour = colour_check(&q, &src, centry, dv.is_some());
         let idx = q.seq_level_idx[0];
         let first = if ts == 0 || !ordered {
             -1
@@ -1164,12 +1212,51 @@ fn unit_bits(r: &Av1Level, u: &Unit, gap: Option<i128>, ts: i128) -> i64 {
     bits
 }
 
+/// The byte-rate cap in kbit/s at level `r`: `MainMbps`, or for a copy of a Dolby Vision 8.4
+/// source the lower of it and `dv`, the main-tier rate of the copy's Dolby Vision level.
+fn cap_kbps(r: &Av1Level, dv: Option<u32>) -> u32 {
+    dv.map_or(r.main_kbps, |d| d.min(r.main_kbps))
+}
+
+/// The Dolby Vision level of the copy track `t` with entry `e` (`level::dv`, `docs/tracks.md`,
+/// `dolby`): the entry size and the presentation times of its samples in decode order, read
+/// from `r` once with a [`Gaps`] charged to a copy of `budget`. `None` when the times are not
+/// strictly increasing, the timescale is 0 or no level fits: `tracks.dolby` fails then, and the
+/// byte-rate cap is `MainMbps` alone.
+pub(crate) fn dv_level<R: Read + Seek>(
+    t: &Track,
+    e: &SampleEntry,
+    r: R,
+    mut budget: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<&'static level::DvLevel>, Error> {
+    if t.timescale == 0 {
+        return Ok(None);
+    }
+    let mut gaps = Gaps::new(i128::from(t.timescale), &mut budget)?;
+    let mut prev = None;
+    for s in t.samples(r, &boxes::iso_limits(budget), cancel) {
+        let s = s.map_err(boxes::iso_err)?;
+        // An i64 plus an i32 in i128: no overflow.
+        let pts = i128::from(s.dts) + i128::from(s.cto);
+        if prev.is_some_and(|q| pts <= q) {
+            return Ok(None);
+        }
+        gaps.push(pts);
+        prev = Some(pts);
+    }
+    let (g_min, s_max) = gaps.finish();
+    let (w, h) = e.size.unwrap_or((0, 0));
+    let timing = level::Timing::new(t.timescale, g_min, s_max);
+    level::dv(w.into(), h.into(), &timing, &Limits::new(budget))
+}
+
 /// `limits` bits 2, 6, 8 and 9 of the window `w` at level `r`, with `tile_area` the largest tile
 /// and `most` the most frame headers in a window so far: headers above `MaxHeaderRate`; tiles
 /// above `MaxTiles * 120`; `MaxTileSizeInLumaSamples * NumFrameHeadersSec` above 588,251,136
-/// (`TemporalParallelNum` and `TemporalParallelDen` taken as 1); `8 * bytes` above `MainMbps`
-/// (the byte-rate cap, rate design section 6).
-fn window_bits(r: &Av1Level, w: &Slot, tile_area: u64, most: u64) -> i64 {
+/// (`TemporalParallelNum` and `TemporalParallelDen` taken as 1); `8 * bytes` above `kbps`, the
+/// byte-rate cap of [`cap_kbps`] (rate design section 6).
+fn window_bits(r: &Av1Level, w: &Slot, tile_area: u64, most: u64, kbps: u32) -> i64 {
     let mut bits = 0;
     if w.headers > u64::from(r.max_header_rate) {
         bits |= 1 << 2;
@@ -1180,7 +1267,7 @@ fn window_bits(r: &Av1Level, w: &Slot, tile_area: u64, most: u64) -> i64 {
     if u128::from(tile_area) * u128::from(most) > 588_251_136 {
         bits |= 1 << 8;
     }
-    if u128::from(w.bytes) * 8 > u128::from(r.main_kbps) * 1000 {
+    if u128::from(w.bytes) * 8 > u128::from(kbps) * 1000 {
         bits |= 1 << 9;
     }
     bits
@@ -1298,8 +1385,9 @@ fn av1c_matches(a: &Av1c, q: &SequenceFacts) -> bool {
         && a.chroma_sample_position == q.color.chroma_sample_position
 }
 
-/// The `colour` check of the sequence header `q` and the copy entry `e`.
-fn colour_check(q: &SequenceFacts, src: &Source, e: &SampleEntry) -> Check {
+/// The `colour` check of the sequence header `q` and the copy entry `e`; `dv` for a copy of a
+/// Dolby Vision 8.4 source, whose base layer must be 10-bit BT.2020 HLG (bit 4).
+fn colour_check(q: &SequenceFacts, src: &Source, e: &SampleEntry, dv: bool) -> Check {
     let (c, v) = (q.color, &src.vui);
     let mut f = Fails::default();
     let codes = (
@@ -1332,6 +1420,12 @@ fn colour_check(q: &SequenceFacts, src: &Source, e: &SampleEntry) -> Check {
         if (primaries, transfer, matrix, full_range) == want);
     if !nclx {
         f.fail(3, None);
+    }
+    // Primaries 9, transfer 18 and matrix 9 at 10 bits, in the sequence header and the `colr`.
+    let hlg = matches!(colr, Some(Colr::Nclx { primaries, transfer, matrix, .. })
+        if (primaries, transfer, matrix) == (9, 18, 9));
+    if dv && (q.bit_depth != 10 || seq != (9, 18, 9) || !hlg) {
+        f.fail(4, None);
     }
     let packed = (i64::from(seq.0) << 33)
         | (i64::from(seq.1) << 17)
@@ -1380,6 +1474,8 @@ pub(crate) mod tests {
         Bits, SPS, Sps, Timed, Vui, bx, entry as visual, escape, head_bytes, hvcc, hvcc_sps, moov,
         mp4a_with, nclc, nclx, trak_timed,
     };
+    use crate::dovi_carry::Rpu;
+    use crate::dovi_carry::tests::{copy_obu, dm_rpu, nal_of, padded_obu};
     use crate::sei::tests::{bt2020, bt2020_av1, mdcv_bytes};
     use ::av1::{
         ColorInfo, EncodeOptions, Encoded, Image, Layout, Metadata, VideoEncoder, VideoFormat,
@@ -1556,8 +1652,73 @@ pub(crate) mod tests {
         (src, copy)
     }
 
+    /// [`decodable_pair`] as a Dolby Vision 8.4 source and its copy: three flat 64x48 pictures
+    /// at 10 bits in BT.2020 HLG, sample `i` with the RPU NAL unit of `rpus[i]` after the picture
+    /// and padded to one size, a profile 8.4 `dvvC` after the `hvcC`; the flat 32x24 copy at 10
+    /// bits in HLG (its `colr` too), every frame a key frame with the T.35 metadata OBU of its
+    /// RPU, and a `dvvC` of profile 10 at level 1.
+    pub(crate) fn decodable_dv_pair(rpus: &[Rpu]) -> (Vec<u8>, Vec<u8>) {
+        let color = ::hevc::ColorInfo {
+            colour_primaries: 9,
+            transfer_characteristics: 18,
+            matrix_coeffs: 9,
+            full_range: false,
+            chroma_sample_loc: None,
+        };
+        let timing = ::hevc::VideoTiming {
+            timescale: 600,
+            min_gap: Some(20),
+            decode_delay: 0,
+        };
+        let (opts, limits) = (::hevc::EncodeOptions::default(), ::hevc::Limits::default());
+        let mut e = ::hevc::Encoder::new(64, 48, 10, &color, &timing, &opts, &limits).unwrap();
+        let (y, uv) = (vec![512u16; 64 * 48], vec![512u16; 32 * 24]);
+        let image = ::hevc::Image {
+            width: 64,
+            height: 48,
+            bit_depth: 10,
+            layout: ::hevc::Layout::Yuv420,
+            planes: [&y, &uv, &uv],
+            strides: [64, 32, 32],
+        };
+        let mut samples = Vec::new();
+        for (tag, rpu) in [0, 20, 40].into_iter().zip(rpus) {
+            let frame = ::hevc::FrameIn {
+                image: &image,
+                tag,
+                force_idr: false,
+                sei: &[],
+                rpu: None,
+            };
+            e.push(&frame, &GO).unwrap();
+            samples.push([e.pull().unwrap().data, au(&[&nal_of(rpu)])].concat());
+        }
+        let mut p84 = [0u8; 24];
+        p84[..5].copy_from_slice(&[1, 0, 0x10, 0x0D, 0x40]);
+        let kids = [bx(b"hvcC", e.hvcc()), bx(b"dvvC", &p84)].concat();
+        let src = sei_source(kids, &samples, 20, None);
+        let frames: Vec<Encoded> = rpus
+            .iter()
+            .map(|r| enc_md(32, 24, 10, HLG, &[meta(4, &t35_of(r))]))
+            .collect();
+        let mut c = spec(&frames[0]);
+        c.samples = frames
+            .iter()
+            .map(|f| (f.sample().to_vec(), 20, KEY))
+            .collect();
+        c.colr = (9, 18, 9, false);
+        c.dvvc = Some(bx(b"dvvC", &crate::dolby::dvvc(1)));
+        let copy = write(&src, &c);
+        (src, copy)
+    }
+
     /// A flat `w` x `h` 4:2:0 frame of `depth` bits, encoded by av1-rs as video at 30 fps.
     fn enc_with(w: u32, h: u32, depth: u8, color: ColorInfo) -> Encoded {
+        enc_md(w, h, depth, color, &[])
+    }
+
+    /// [`enc_with`] with the metadata OBUs `md`.
+    fn enc_md(w: u32, h: u32, depth: u8, color: ColorInfo, md: &[Metadata]) -> Encoded {
         let (wu, hu) = (w as usize, h as usize);
         let (cw, ch) = (wu.div_ceil(2), hu.div_ceil(2));
         let mid = 1u16 << (depth - 1);
@@ -1581,7 +1742,7 @@ pub(crate) mod tests {
             ..EncodeOptions::default()
         };
         let limits = ::av1::Limits::default();
-        ::av1::encode_with_metadata(&img, &opts, &[], &limits, &GO).unwrap()
+        ::av1::encode_with_metadata(&img, &opts, md, &limits, &GO).unwrap()
     }
 
     /// The 32x24 copy frame of the 64x48 source at a cap of 24.
@@ -1597,6 +1758,8 @@ pub(crate) mod tests {
         entry: (u16, u16),
         /// The `colr`: primaries, transfer, matrix, full range.
         colr: (u16, u16, u16, bool),
+        /// A whole `dvvC` box, written after `av1C`.
+        dvvc: Option<Vec<u8>>,
     }
 
     /// Three samples of `e` of 20 ticks, its `av1C`, a 32x24 entry and a BT.709 `colr`.
@@ -1606,6 +1769,7 @@ pub(crate) mod tests {
             av1c: [&e.av1c[..], &e.sequence_header[..]].concat(),
             entry: (32, 24),
             colr: (1, 1, 1, false),
+            dvvc: None,
         }
     }
 
@@ -1641,6 +1805,7 @@ pub(crate) mod tests {
                 mdcv: None,
                 clli: None,
                 amve: None,
+                dvvc: c.dvvc.as_deref(),
                 clap: None,
                 tapt: None,
             },
@@ -1875,6 +2040,7 @@ pub(crate) mod tests {
             av1c: [&[0x81, level, 0x0D, 0][..], seq].concat(),
             entry: (32, 24),
             colr: (1, 1, 1, false),
+            dvvc: None,
         }
     }
 
@@ -2593,23 +2759,37 @@ pub(crate) mod tests {
             headers,
             tiles: headers,
         };
+        let wb = |r: &Av1Level, s: &Slot, area: u64, most: u64| {
+            window_bits(r, s, area, most, r.main_kbps)
+        };
         // The byte-rate cap at 2.1 (MainMbps 3.0): 375,000 bytes in a second pass.
-        assert_eq!(window_bits(row(1), &w(375_000, 30), 1024, 30), 0);
-        assert_eq!(window_bits(row(1), &w(375_001, 30), 1024, 30), 1 << 9);
+        assert_eq!(wb(row(1), &w(375_000, 30), 1024, 30), 0);
+        assert_eq!(wb(row(1), &w(375_001, 30), 1024, 30), 1 << 9);
+        // A Dolby Vision copy's cap is the lower of MainMbps and its level's main tier. At 5.0
+        // (30 Mbps) against Dolby Vision level 4 (20 Mbps) the second binds: 2,500,001 bytes in
+        // a second fail it and pass MainMbps.
+        let dv4 = level::DV.get(3).map(|l| l.main_kbps);
+        let cap = cap_kbps(row(12), dv4);
+        assert_eq!((cap, cap_kbps(row(12), None)), (20_000, 30_000));
+        assert_eq!(cap_kbps(row(1), dv4), 3_000);
+        let (under, over) = (w(2_500_000, 30), w(2_500_001, 30));
+        assert_eq!(window_bits(row(12), &under, 1024, 30, cap), 0);
+        assert_eq!(window_bits(row(12), &over, 1024, 30, cap), 1 << 9);
+        assert_eq!(wb(row(12), &over, 1024, 30), 0);
         // 151 frame headers in a second at 2.0 (MaxHeaderRate 150).
-        assert_eq!(window_bits(row(0), &w(1000, 150), 1024, 150), 0);
-        assert_eq!(window_bits(row(0), &w(1000, 151), 1024, 151), 1 << 2);
+        assert_eq!(wb(row(0), &w(1000, 150), 1024, 150), 0);
+        assert_eq!(wb(row(0), &w(1000, 151), 1024, 151), 1 << 2);
         // Tiles above MaxTiles * 120 = 960 at 2.0.
         let tiles = Slot {
             tiles: 961,
             ..w(1000, 30)
         };
-        assert_eq!(window_bits(row(0), &tiles, 1024, 30), 1 << 6);
+        assert_eq!(wb(row(0), &tiles, 1024, 30), 1 << 6);
         // MaxTileSizeInLumaSamples * NumFrameHeadersSec against 588,251,136.
-        assert_eq!(window_bits(row(0), &w(1000, 150), 3_921_674, 150), 0);
-        assert_eq!(window_bits(row(0), &w(1000, 150), 3_921_675, 150), 1 << 8);
+        assert_eq!(wb(row(0), &w(1000, 150), 3_921_674, 150), 0);
+        assert_eq!(wb(row(0), &w(1000, 150), 3_921_675, 150), 1 << 8);
         // The most headers of an earlier window count against a later, larger tile.
-        assert_eq!(window_bits(row(0), &w(1000, 1), 3_921_675, 150), 1 << 8);
+        assert_eq!(wb(row(0), &w(1000, 1), 3_921_675, 150), 1 << 8);
         // The window (t - ts, t]: a sample exactly ts back is out.
         let mut budget = 1 << 20;
         let mut win = Window::new(&mut budget).unwrap();
@@ -2897,12 +3077,21 @@ pub(crate) mod tests {
     /// second frame, frame `i` with the metadata `md[i]`: each unit's `key` and sample, and the
     /// `av1C` with the sequence header.
     pub(crate) fn video(md: &[Vec<Metadata>]) -> (Vec<(bool, Vec<u8>)>, Vec<u8>) {
+        video_as(md, 8, BT709)
+    }
+
+    /// [`video`] at `depth` bits in the colour `color`.
+    fn video_as(
+        md: &[Vec<Metadata>],
+        depth: u8,
+        color: ColorInfo,
+    ) -> (Vec<(bool, Vec<u8>)>, Vec<u8>) {
         let format = VideoFormat {
             width: 32,
             height: 24,
-            bit_depth: 8,
+            bit_depth: depth,
             layout: Layout::Yuv420,
-            color: BT709,
+            color,
         };
         let opts = VideoOptions {
             quality: 85,
@@ -2925,11 +3114,11 @@ pub(crate) mod tests {
                 image: Image {
                     width: 32,
                     height: 24,
-                    bit_depth: 8,
+                    bit_depth: depth,
                     layout: Layout::Yuv420,
                     planes: [&y, &uv, &uv],
                     strides: [32, 16, 16],
-                    color: BT709,
+                    color,
                 },
                 pts: u64::from(t) * 20,
                 force_key: false,
@@ -2950,6 +3139,109 @@ pub(crate) mod tests {
             .map(|(key, s)| (s.clone(), 20, if *key { KEY } else { INTER }))
             .collect();
         write(src, &c)
+    }
+
+    /// The base colour of a Dolby Vision 8.4 source and its copy: BT.2020 primaries and matrix,
+    /// HLG transfer, limited range.
+    const HLG: ColorInfo = ColorInfo {
+        color_primaries: 9,
+        transfer_characteristics: 18,
+        matrix_coefficients: 9,
+        ..BT709
+    };
+
+    /// A Dolby Vision 8.4 source of three pictures 20 ticks apart: a 64x48 `hvc1` entry of a
+    /// Main 10 `hvcC` whose VUI has the codes `codes` and a profile 8.4 `dvvC`, picture `i` a
+    /// [`SLICE`] and the RPU NAL unit of `rpus[i]`.
+    fn dv_source(codes: (u8, u8, u8), rpus: &[Rpu]) -> Vec<u8> {
+        let s = Sps {
+            depth: (10, 10),
+            ptl: 2,
+            compat: 0x2000_0000,
+            vui: Some(Vui {
+                full_range: false,
+                codes: Some(codes),
+                loc: None,
+            }),
+            ..SPS
+        };
+        let mut p84 = [0u8; 24];
+        p84[..5].copy_from_slice(&[1, 0, 0x10, 0x0D, 0x40]);
+        // `sei_source` writes the entry's children as given: the `hvcC`, then the `dvvC`.
+        let kids = [hvcc_of(&s, &[]), bx(b"dvvC", &p84)].concat();
+        let samples: Vec<Vec<u8>> = rpus.iter().map(|r| au(&[&SLICE[..], &nal_of(r)])).collect();
+        sei_source(kids, &samples, 20, None)
+    }
+
+    /// The T.35 bytes of the expected metadata OBU of `rpu` ([`copy_obu`] without its
+    /// `metadata_type` byte and its trailing bits), as a copy gives them to av1-rs's encoder.
+    fn t35_of(rpu: &Rpu) -> Vec<u8> {
+        let o = copy_obu(rpu);
+        o[1..o.len() - 1].to_vec()
+    }
+
+    /// The 32x24 copy of `src` coded by av1-rs's video encoder at 10 bits in `color` (its `colr`
+    /// too), frame `i` with one metadata OBU of type 4 for each of the T.35 bytes `t35s[i]`, and
+    /// a `dvvC` of profile 10 at level 1.
+    fn dv_copy(src: &[u8], t35s: &[Vec<Vec<u8>>], color: ColorInfo) -> Vec<u8> {
+        let md: Vec<Vec<Metadata>> = t35s
+            .iter()
+            .map(|f| f.iter().map(|t| meta(4, t)).collect())
+            .collect();
+        let (units, av1c) = video_as(&md, 10, color);
+        let mut c = spec(&enc());
+        c.av1c = av1c;
+        c.samples = units
+            .iter()
+            .map(|(key, s)| (s.clone(), 20, if *key { KEY } else { INTER }))
+            .collect();
+        let ColorInfo {
+            color_primaries: p,
+            transfer_characteristics: t,
+            matrix_coefficients: m,
+            ..
+        } = color;
+        c.colr = (p.into(), t.into(), m.into(), false);
+        let mut dvvc = [0u8; 24];
+        dvvc[..5].copy_from_slice(&[1, 0, 0x14, 0x0D, 0x40]);
+        c.dvvc = Some(bx(b"dvvC", &dvvc));
+        write(src, &c)
+    }
+
+    /// A Dolby Vision 8.4 source and its copy coded at 10 bits in BT.2020 HLG with the expected
+    /// T.35 metadata OBU on every frame pass every check. `metadata` catches a frame without it,
+    /// with two, with another provider-oriented code, with another RPU and with the same RPU plus
+    /// two zero bytes (bit 0 alone: only the writer-free compare sees it); `colour` bit 4 a
+    /// BT.709 copy of a BT.709 source.
+    #[test]
+    fn dolby_vision_copy() {
+        let rpus = [dm_rpu(1, None), dm_rpu(0, None), dm_rpu(0, None)];
+        let src = dv_source((9, 18, 9), &rpus);
+        let good: Vec<Vec<Vec<u8>>> = rpus.iter().map(|r| vec![t35_of(r)]).collect();
+        let a = go(&src, &dv_copy(&src, &good, HLG)).unwrap();
+        pass_but(&a, &[]);
+        assert_eq!(a.metadata, ok(0, -1));
+        let mut prefix = t35_of(&rpus[1]);
+        prefix[5] ^= 1;
+        let padded = padded_obu(&rpus[1]);
+        let padded = padded[1..padded.len() - 1].to_vec();
+        for (frame1, bits) in [
+            (Vec::new(), 0b1001),
+            (vec![t35_of(&rpus[1]); 2], 0b1001),
+            (vec![prefix], 0b1001),
+            (vec![t35_of(&dm_rpu(1, None))], 0b1_0001),
+            (vec![padded], 0b1),
+        ] {
+            let mut t = good.clone();
+            t[1] = frame1;
+            let a = go(&src, &dv_copy(&src, &t, HLG)).unwrap();
+            assert_eq!(a.metadata, fails(bits, 1), "{bits}");
+            pass_but(&a, &["metadata"]);
+        }
+        let bt709 = dv_source((1, 1, 1), &rpus);
+        let a = go(&bt709, &dv_copy(&bt709, &good, BT709)).unwrap();
+        assert_eq!(a.colour, fails(16, PACKED));
+        pass_but(&a, &["colour"]);
     }
 
     /// A source of three pictures with an MDCV and a CLL in its `hvcC`, and the CLL `cll` in

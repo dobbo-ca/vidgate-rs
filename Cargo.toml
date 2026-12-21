@@ -8,16 +8,16 @@ description = "A quality gate for video copies, in pure Rust: SSIMULACRA2 ported
 publish = false
 
 [dependencies]
-isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "bfbd0fa1416e2c4a3de692be81c809fac7853b40" }
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "20c373042cb2ee6fd0cc06a16200950b8200c7cb" }
-hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "a8d415ad0b6ec8e1cd68ab720524a484074ac720" }
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a" }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "1cf9514ba3ce610aa562af66b63667f857f64d6c" }
+hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "c148cdc2f5e2b50044946fe36dcd9cbb177e1d16" }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b91c7b71d3557f8c15af8a565249d81" }
 # Only src/dovi_carry.rs names it (a CI step checks).
 dovi = { git = "https://github.com/dobbo-ca/dovi-rs", rev = "3fe7e1ea96471beadb1f91366925cf329c15425a" }
 
 # The tests build inter copies with av1-rs's video encoder.
 [dev-dependencies]
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "20c373042cb2ee6fd0cc06a16200950b8200c7cb", features = ["unstable-video"] }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "1cf9514ba3ce610aa562af66b63667f857f64d6c", features = ["unstable-video"] }
 
 [features]
 # The fixture tests (tests/census.rs, tests/entry.rs, tests/copies.rs and the `fixture_` unit tests)

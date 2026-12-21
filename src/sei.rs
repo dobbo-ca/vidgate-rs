@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 use isobmff::{Extent, Sample};
 
 use crate::av1::{hevc_err, read_into};
+use crate::dovi_carry::{Carry, Rpu};
 use crate::rate::{Keep, Order};
 use crate::{Error, Feature, boxes};
 
@@ -801,11 +802,23 @@ fn obu_copy(s: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 /// The expected metadata of a kept frame: its metadata OBU payloads, and [`State::changes`]
-/// after it.
+/// after it. For a Dolby Vision 8.4 source the last payload is the expected T.35 OBU, and `dv`
+/// the expected RPU ([`Carry::decide`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Expected {
     pub(crate) obus: Vec<Vec<u8>>,
     pub(crate) changes: u64,
+    pub(crate) dv: Option<Rpu>,
+}
+
+/// Appends the expected T.35 OBU and RPU `want` of a kept frame to its `e`.
+fn attach(e: &mut Option<Expected>, want: Option<(Rpu, Vec<u8>)>) -> Result<(), Error> {
+    if let (Some(e), Some((rpu, obu))) = (e.as_mut(), want) {
+        e.obus.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
+        e.obus.push(obu);
+        e.dv = Some(rpu);
+    }
+    Ok(())
 }
 
 impl Expected {
@@ -839,6 +852,8 @@ pub(crate) struct Frames<'a, I, R> {
     cap: usize,
     /// Kept frames given.
     count: u64,
+    /// The RPUs of a Dolby Vision 8.4 source.
+    dv: Option<Carry>,
 }
 
 impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Frames<'a, I, R> {
@@ -871,7 +886,15 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
             done: false,
             cap,
             count: 0,
+            dv: None,
         })
+    }
+
+    /// The stream with the RPUs of a Dolby Vision 8.4 source, `dv`: each sample's RPU is read
+    /// with its SEI messages, and each kept frame's [`Expected`] gets the expected T.35 OBU and
+    /// RPU of [`Carry::decide`]. Their memory is charged by the caller.
+    pub(crate) fn with(self, dv: Option<Carry>) -> Self {
+        Frames { dv, ..self }
     }
 
     /// The bytes held outside the scan.
@@ -906,6 +929,9 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
                     let msgs =
                         self.scan
                             .sample(&mut self.r, s.range, used, self.cap, self.cancel)?;
+                    if let Some(d) = self.dv.as_mut() {
+                        d.read(&mut self.r, s.range, self.index, self.cancel)?;
+                    }
                     self.held.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
                     self.held.push_back((self.index, msgs));
                     self.index = self.index.saturating_add(1);
@@ -918,8 +944,12 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
                     Some(x) => Some(x),
                     None => {
                         self.done = true;
-                        let last = self.waiting.take();
-                        return Ok(match self.keep.finish() {
+                        let mut last = self.waiting.take();
+                        let decided = self.keep.finish();
+                        if let (Some(d), Some((_, kept))) = (self.dv.as_mut(), decided) {
+                            attach(&mut last, d.decide(kept, self.cancel)?)?;
+                        }
+                        return Ok(match decided {
                             Some((_, true)) => {
                                 self.count = self.count.saturating_add(1);
                                 last
@@ -944,9 +974,16 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
             let exp = Expected {
                 obus,
                 changes: self.state.changes,
+                dv: None,
             };
             let decided = self.keep.push(p);
-            let prev = self.waiting.replace(exp);
+            let mut prev = self.waiting.replace(exp);
+            if let Some(d) = self.dv.as_mut() {
+                if let Some((_, kept)) = decided {
+                    attach(&mut prev, d.decide(kept, self.cancel)?)?;
+                }
+                d.next(i)?;
+            }
             self.fits(cost(&msgs).saturating_add(prev.as_ref().map_or(0, Expected::bytes)))?;
             if let Some((_, true)) = decided {
                 self.count = self.count.saturating_add(1);

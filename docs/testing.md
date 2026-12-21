@@ -239,8 +239,8 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   `Err(Unsupported(Colour))`: their MDCV or CLL SEI differs from their `mdcv` or `clli` box.
 - `dolby_vision_sources`: `dv84.mp4` and `dv84_60.mp4` have one `hvc1` entry with one `dvvC`
   that passes the sample-entry walk, and `check_av1` of each against the `hdr` copy (they have
-  no copy of their own) is an `Ok` record that fails, with `tracks.dolby` not run
-  (`[false, false, 0, 1]`, `docs/tracks.md`, source check 6). `dv81.mp4` (an 8.1
+  no copy of their own) is an `Ok` record that fails, with `tracks.dolby` run and failing
+  bit 0: the copy has no `dvvC` (`docs/tracks.md`, `dolby`). `dv81.mp4` (an 8.1
   configuration), `dv84_hev1.mp4`, `dv84_nal63.mp4` (a NAL unit of type 63 in the last sample)
   and `dv84_8bit.mp4` (an 8-bit base layer) are each `Err(Unsupported(DolbyVision))`. The error
   does not say which rule refused; that the positives carry the same RPUs shows the RPU rules

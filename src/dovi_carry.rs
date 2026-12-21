@@ -1,19 +1,25 @@
-//! Dolby Vision 8.4 sources (`docs/tracks.md`, source check 6): the configuration record of the
-//! source entry and the RPU of each source sample, read with dovi-rs. This is the one module of
-//! the crate that names the `dovi` crate (a CI step checks it). It may call only the dovi-rs
-//! readers (`Rpu::parse`, `rpu_from_nal`, `rpu_from_t35`, `DoviConfig::parse`, `validate` and
-//! `box_type`) and `Rpu::write`, each with the explicit limits below.
+//! Dolby Vision 8.4 sources and their copies (`docs/tracks.md`, source check 6 and `dolby`;
+//! `docs/av1.md`, Metadata): the configuration record of the source entry and the RPU of each
+//! source sample, read with dovi-rs; the expected RPU of each kept frame of a copy, with the
+//! crate's own scene-cut and L5 rules; and the copy's RPU, read back from its T.35 metadata OBU.
+//! This is the one module of the crate that names the `dovi` crate (a CI step checks it). It may
+//! call only the dovi-rs readers (`Rpu::parse`, `rpu_from_nal`, `rpu_from_t35`,
+//! `DoviConfig::parse`, `validate` and `box_type`) and `Rpu::write`, each with the explicit
+//! limits below; the copy's `dvvC` bytes, its T.35 wrapper and its level come from the crate's
+//! own code (`dolby`, `level`).
 
 use std::io::{Read, Seek};
 use std::sync::atomic::AtomicBool;
 
+use dovi::av1::rpu_from_t35;
 use dovi::config::DoviConfig;
 use dovi::hevc::rpu_from_nal;
 use dovi::rpu::Profile;
+use dovi::rpu::ext::ExtMetadataBlock;
 use isobmff::{Extent, PropValue, SampleEntry};
 
 use crate::av1::read_into;
-use crate::{Error, Feature, boxes};
+use crate::{Error, Feature, boxes, dolby};
 
 /// A parsed RPU.
 pub(crate) type Rpu = dovi::rpu::Rpu;
@@ -45,6 +51,11 @@ pub(crate) const BUFFER: usize = BUFFERED * RPU_ALLOC;
 /// What the sample check of `tracks::check` holds: the NAL unit, its payload and one dovi-rs
 /// call.
 pub(crate) const SAMPLE: usize = 2 * NAL_MAX + RPU_ALLOC;
+
+/// What [`Carry`] and [`copy`] hold in `av1::check`: [`BUFFERED`] RPUs, each with the NAL unit
+/// payload its body is kept in, the sample read of [`SAMPLE`], and three dovi-rs calls for the
+/// expected RPU of a kept frame and the copy's RPU (its T.35 read, its parse and its write).
+pub(crate) const CARRY: usize = BUFFERED * (RPU_ALLOC + NAL_MAX) + SAMPLE + 3 * RPU_ALLOC;
 
 /// Whether one more RPU may be held when `held` are: at most [`BUFFERED`] at once.
 pub(crate) fn hold(held: usize) -> Result<(), Error> {
@@ -91,6 +102,25 @@ pub(crate) fn sample<R: Read + Seek>(
     nal: &mut Vec<u8>,
     cancel: &AtomicBool,
 ) -> Result<Rpu, Error> {
+    Ok(frame(r, range, size, full, nal, cancel)?.rpu)
+}
+
+/// One source frame's RPU and its body: the payload without its `0x19` byte and its trailing
+/// zero bytes, the bytes a T.35 carries.
+pub(crate) struct Held {
+    rpu: Rpu,
+    body: Vec<u8>,
+}
+
+/// [`sample`] with the RPU's body.
+fn frame<R: Read + Seek>(
+    r: &mut R,
+    range: Extent,
+    size: u8,
+    full: bool,
+    nal: &mut Vec<u8>,
+    cancel: &AtomicBool,
+) -> Result<Held, Error> {
     let at = rpu_nal(r, range, size)?;
     if at.length > NAL_MAX as u64 {
         return Err(DOLBY);
@@ -137,11 +167,12 @@ fn rpu_nal<R: Read + Seek>(r: &mut R, range: Extent, size: u8) -> Result<Extent,
 /// The RPU of the NAL unit `nal`, whose header must be `7C 01`: a body of at most 512 bytes (the
 /// payload without its `0x19` byte and its trailing zero bytes, checked before the parse), then
 /// profile 8, no use of the previous RPU, one partition, a `scene_refresh_flag` of 0 or 1 and a
-/// `bl_video_full_range_flag` equal to `full`.
-fn rpu(nal: &[u8], full: bool, cancel: &AtomicBool) -> Result<Rpu, Error> {
-    let payload = rpu_from_nal(nal, &LIMITS, cancel).map_err(map)?;
+/// `bl_video_full_range_flag` equal to `full`. The body is kept in the payload's own buffer.
+fn rpu(nal: &[u8], full: bool, cancel: &AtomicBool) -> Result<Held, Error> {
+    let mut payload = rpu_from_nal(nal, &LIMITS, cancel).map_err(map)?;
     let zeros = payload.iter().rev().take_while(|&&b| b == 0).count();
-    if payload.len().saturating_sub(zeros).saturating_sub(1) > BODY_MAX {
+    let end = payload.len().saturating_sub(zeros);
+    if end.saturating_sub(1) > BODY_MAX {
         return Err(DOLBY);
     }
     let rpu = Rpu::parse(&payload, &LIMITS, cancel).map_err(map)?;
@@ -158,7 +189,9 @@ fn rpu(nal: &[u8], full: bool, cancel: &AtomicBool) -> Result<Rpu, Error> {
     if !ok {
         return Err(DOLBY);
     }
-    Ok(rpu)
+    payload.truncate(end);
+    payload.drain(..1.min(end));
+    Ok(Held { rpu, body: payload })
 }
 
 /// The scene-cut rule, given the RPUs of a source in presentation order: a scene cut on a
@@ -175,6 +208,217 @@ pub(crate) fn scene(carry: &mut bool, rpu: &Rpu, kept: bool) -> Result<(), Error
     }
     *carry = false;
     Ok(())
+}
+
+/// The RPUs of a Dolby Vision 8.4 source for the copy checks of `av1::check` (`docs/av1.md`,
+/// Metadata): each source sample's RPU read in decode order ([`Carry::read`]), held until its
+/// frame leaves the reorder ([`Carry::next`]), then, when the keep rule decides that frame
+/// ([`Carry::decide`]), the scene-cut rule and, for a kept frame, its expected RPU.
+pub(crate) struct Carry {
+    /// The NAL unit length size of the source samples.
+    size: u8,
+    /// The VUI full-range flag the RPUs must match.
+    full: bool,
+    /// The source's cropped size and the copy's size, when they differ.
+    scale: Option<((u32, u32), (u32, u32))>,
+    nal: Vec<u8>,
+    /// The RPUs of the frames in the reorder, by decode index.
+    held: Vec<(u64, Held)>,
+    /// The RPU of the frame out of the reorder whose keep decision has not come.
+    waiting: Option<Held>,
+    /// A scene cut on a dropped frame that the next kept frame carries.
+    scene: bool,
+}
+
+impl Carry {
+    /// The RPUs of a source whose samples have NAL unit lengths of `size` bytes and whose VUI
+    /// full-range flag is `full`, for a copy of size `to` from a cropped source size `from`.
+    pub(crate) fn new(
+        size: u8,
+        full: bool,
+        from: (u32, u32),
+        to: (u32, u32),
+    ) -> Result<Carry, Error> {
+        let mut held = Vec::new();
+        held.try_reserve_exact(BUFFERED)
+            .map_err(|_| Error::LimitExceeded)?;
+        Ok(Carry {
+            size,
+            full,
+            scale: (from != to).then_some((from, to)),
+            nal: Vec::new(),
+            held,
+            waiting: None,
+            scene: false,
+        })
+    }
+
+    /// Reads the RPU of the source sample `range`, decode index `index` ([`sample`]); the 33rd
+    /// held, the waiting one included, is `Unsupported(DolbyVision)`.
+    pub(crate) fn read<R: Read + Seek>(
+        &mut self,
+        r: &mut R,
+        range: Extent,
+        index: u64,
+        cancel: &AtomicBool,
+    ) -> Result<(), Error> {
+        hold(self.held.len() + usize::from(self.waiting.is_some()))?;
+        let h = frame(r, range, self.size, self.full, &mut self.nal, cancel)?;
+        self.held.push((index, h));
+        Ok(())
+    }
+
+    /// The frame of decode index `index` leaves the reorder: its RPU waits for the keep
+    /// decision. A frame without one is [`Error::Internal`].
+    pub(crate) fn next(&mut self, index: u64) -> Result<(), Error> {
+        let at = self
+            .held
+            .iter()
+            .position(|(i, _)| *i == index)
+            .ok_or(Error::Internal)?;
+        self.waiting = Some(self.held.swap_remove(at).1);
+        Ok(())
+    }
+
+    /// The keep decision of the waiting frame. A dropped frame gives `None`, its scene cut
+    /// carried; a kept frame gives its expected RPU and the payload of its expected T.35
+    /// metadata OBU (`docs/av1.md`, Metadata):
+    /// - the source RPU with `scene_refresh_flag` 1 when a dropped frame since the last kept one
+    ///   had a scene cut (a kept frame without DM data is then `Unsupported(DolbyVision)`), the
+    ///   L5 offsets of its CM v2.9 DM data scaled when the size changes ([`l5`]), and
+    ///   `trailing_zeroes` 0;
+    /// - the OBU from the crate's own wrapper (`dolby::t35_obu`) around the source body when
+    ///   the expected RPU equals the source's, else around `Rpu::write` of it without `0x19`.
+    ///
+    /// An RPU that does not write, or a payload outside 6..=512 bytes, is
+    /// `Unsupported(DolbyVision)`: the copy cannot carry it.
+    pub(crate) fn decide(
+        &mut self,
+        kept: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<(Rpu, Vec<u8>)>, Error> {
+        let Some(h) = self.waiting.take() else {
+            return Ok(None);
+        };
+        let carried = kept && self.scene;
+        scene(&mut self.scene, &h.rpu, kept)?;
+        if !kept {
+            return Ok(None);
+        }
+        let mut want = h.rpu.clone();
+        if let (true, Some(d)) = (carried, want.vdr_dm_data.as_mut()) {
+            d.scene_refresh_flag = 1;
+        }
+        if let Some((from, to)) = self.scale {
+            l5(&mut want, from, to);
+        }
+        let same = want == h.rpu;
+        want.trailing_zeroes = 0;
+        let body = if same {
+            h.body
+        } else {
+            let mut b = want.write(&LIMITS, cancel).map_err(map)?;
+            b.drain(..1.min(b.len()));
+            b
+        };
+        let obu = dolby::t35_obu(&body)?;
+        Ok(Some((want, obu)))
+    }
+}
+
+/// The L5 active area offsets in the CM v2.9 DM data of `rpu` scaled from the size `from` to
+/// `to`: left and right by the widths, top and bottom by the heights, each `v * to / from`
+/// rounded half up and at most 8191 (13 bits). L1, L3, L4 and every other field are kept.
+fn l5(rpu: &mut Rpu, from: (u32, u32), to: (u32, u32)) {
+    let cm = rpu
+        .vdr_dm_data
+        .as_mut()
+        .and_then(|d| d.cmv29_metadata.as_mut());
+    let Some(cm) = cm else {
+        return;
+    };
+    for b in &mut cm.ext_metadata_blocks {
+        if let ExtMetadataBlock::Level5(b) = b {
+            b.active_area_left_offset = offset(b.active_area_left_offset, to.0, from.0);
+            b.active_area_right_offset = offset(b.active_area_right_offset, to.0, from.0);
+            b.active_area_top_offset = offset(b.active_area_top_offset, to.1, from.1);
+            b.active_area_bottom_offset = offset(b.active_area_bottom_offset, to.1, from.1);
+        }
+    }
+}
+
+/// `v * to / from` rounded half up, `(2 * v * to + from) / (2 * from)`, at most 8191: below
+/// `2^50` for a `u16` and two `u32` sizes.
+fn offset(v: u16, to: u32, from: u32) -> u16 {
+    let (v, to, from) = (u64::from(v), u64::from(to), u64::from(from));
+    let n = (2 * v * to + from) / (2 * from).max(1);
+    u16::try_from(n.min(8191)).unwrap_or(8191)
+}
+
+/// `metadata` bit 3: the T.35 bytes of a copy frame.
+pub(crate) const T35: i64 = 1 << 3;
+/// `metadata` bit 4: the copy's parsed RPU.
+pub(crate) const PARSED: i64 = 1 << 4;
+/// `metadata` bit 5: the copy's RPU written back.
+pub(crate) const WRITTEN: i64 = 1 << 5;
+
+/// The copy side of the expected RPU `want` (`docs/av1.md`, Metadata), on the payload `p` of a
+/// copy frame's metadata OBU of type 4 (`metadata_type` 4, the T.35 bytes, the trailing byte
+/// `0x80`). Returns the failed `metadata` bits:
+/// - [`T35`]: not that layout, not [`dolby::T35_PREFIX`], a wrapper dovi-rs `rpu_from_t35`
+///   does not read, or a payload outside 6..=512 bytes or of other than 14 bytes less than the
+///   T.35 bytes (15 from 256: the size in its shortest form);
+/// - [`PARSED`]: `Rpu::parse` refuses the RPU, or it differs from `want` with the CRC and the
+///   trailing zeros set equal;
+/// - [`WRITTEN`]: `Rpu::write` of the parsed RPU is not the RPU's bytes.
+///
+/// dovi-rs's `Cancelled` and `LimitExceeded` stop the check; every other dovi-rs error is the
+/// bit of its step.
+pub(crate) fn copy(p: &[u8], want: &Rpu, cancel: &AtomicBool) -> Result<i64, Error> {
+    let [4, t35 @ .., 0x80] = p else {
+        return Ok(T35);
+    };
+    let max = dolby::PAYLOAD_MAX.saturating_add(15);
+    if !t35.starts_with(&dolby::T35_PREFIX) || t35.len() > max {
+        return Ok(T35);
+    }
+    let rpu = match rpu_from_t35(t35, &LIMITS, cancel) {
+        Ok(r) => r,
+        Err(e) => return fatal(e).map(|()| T35),
+    };
+    let n = rpu.len().saturating_sub(1);
+    let more = if n > 255 { 15 } else { 14 };
+    let mut bits = 0;
+    if !(6..=dolby::PAYLOAD_MAX).contains(&n) || t35.len() != n.saturating_add(more) {
+        bits |= T35;
+    }
+    let mut c = match Rpu::parse(&rpu, &LIMITS, cancel) {
+        Ok(c) => c,
+        Err(e) => return fatal(e).map(|()| bits | PARSED),
+    };
+    match c.write(&LIMITS, cancel) {
+        Ok(b) if b == rpu => {}
+        Ok(_) => bits |= WRITTEN,
+        Err(e) => {
+            fatal(e)?;
+            bits |= WRITTEN;
+        }
+    }
+    c.rpu_data_crc32 = want.rpu_data_crc32;
+    c.trailing_zeroes = want.trailing_zeroes;
+    if c != *want {
+        bits |= PARSED;
+    }
+    Ok(bits)
+}
+
+/// The dovi-rs errors that stop a copy check: the cancel flag and the limits.
+fn fatal(e: dovi::Error) -> Result<(), Error> {
+    match e {
+        dovi::Error::Cancelled => Err(Error::Cancelled),
+        dovi::Error::LimitExceeded => Err(Error::LimitExceeded),
+        _ => Ok(()),
+    }
 }
 
 /// The NAL unit length size of a source entry with a Dolby Vision configuration child (`dvcC` or
@@ -201,9 +445,10 @@ fn map(e: dovi::Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use dovi::rpu::dm::{DmData, VdrDmData};
+    use dovi::rpu::ext::{ExtMetadataBlockLevel1, ExtMetadataBlockLevel5};
     use dovi::rpu::header::RpuDataHeader;
     use dovi::rpu::mapping::{
         DoviMappingMethod, DoviPolynomialCurve, DoviReshapingCurve, RpuDataMapping,
@@ -262,7 +507,7 @@ mod tests {
 
     /// The NAL unit of `rpu` written: `7C 01`, then the payload with an emulation prevention byte
     /// after every `00 00` that a byte up to 3 follows.
-    fn nal_of(rpu: &Rpu) -> Vec<u8> {
+    pub(crate) fn nal_of(rpu: &Rpu) -> Vec<u8> {
         let mut out = vec![0x7C, 0x01];
         let mut zeros = 0;
         for b in rpu.write(&LIMITS, &GO).unwrap() {
@@ -436,5 +681,168 @@ mod tests {
         assert_eq!(map(crc), DOLBY);
         let range = dovi::Error::Unsupported(dovi::Reason::FieldRange);
         assert_eq!(map(range), DOLBY);
+    }
+
+    /// [`base`] with DM data: `scene_refresh_flag` `scene` and, in its CM v2.9 data, an L1 and,
+    /// with `l5`, an L5 of the offsets left, right, top and bottom.
+    pub(crate) fn dm_rpu(scene: u64, l5: Option<[u16; 4]>) -> Rpu {
+        let mut blocks = vec![ExtMetadataBlock::Level1(ExtMetadataBlockLevel1 {
+            min_pq: 20,
+            max_pq: 3000,
+            avg_pq: 1200,
+        })];
+        if let Some([left, right, top, bottom]) = l5 {
+            blocks.push(ExtMetadataBlock::Level5(ExtMetadataBlockLevel5 {
+                active_area_left_offset: left,
+                active_area_right_offset: right,
+                active_area_top_offset: top,
+                active_area_bottom_offset: bottom,
+            }));
+        }
+        let mut r = base();
+        r.header.vdr_dm_metadata_present_flag = true;
+        r.vdr_dm_data = Some(VdrDmData {
+            scene_refresh_flag: scene,
+            signal_eotf: 65535,
+            signal_bit_depth: 12,
+            cmv29_metadata: Some(DmData {
+                ext_metadata_blocks: blocks,
+            }),
+            ..Default::default()
+        });
+        r
+    }
+
+    /// `body` (an RPU without `0x19`) as a T.35 metadata OBU payload, in the crate's own wrapper
+    /// (`tests/t35.rs` compares it with dovi-rs's).
+    pub(crate) fn obu_of(body: &[u8]) -> Vec<u8> {
+        dolby::t35_obu(body).unwrap()
+    }
+
+    /// The T.35 metadata OBU payload of `rpu` as a copy carries it: `Rpu::write` without `0x19`
+    /// and without its trailing zero bytes.
+    pub(crate) fn copy_obu(rpu: &Rpu) -> Vec<u8> {
+        let b = rpu.write(&LIMITS, &GO).unwrap();
+        let end = b.iter().rposition(|&x| x != 0).unwrap() + 1;
+        obu_of(&b[1..end])
+    }
+
+    /// [`copy_obu`] with two zero bytes after the RPU's terminator: they parse and write back the
+    /// same RPU, so only the writer-free compare sees them.
+    pub(crate) fn padded_obu(rpu: &Rpu) -> Vec<u8> {
+        let b = rpu.write(&LIMITS, &GO).unwrap();
+        let end = b.iter().rposition(|&x| x != 0).unwrap() + 1;
+        obu_of(&[&b[1..end], &[0, 0]].concat())
+    }
+
+    /// A sample of the NAL unit of `rpu` after a 4-byte length, and its range.
+    fn sample_of(rpu: &Rpu) -> (Cursor<Vec<u8>>, Extent) {
+        let n = nal_of(rpu);
+        let s = [&(n.len() as u32).to_be_bytes()[..], &n].concat();
+        let range = Extent {
+            offset: 0,
+            length: s.len() as u64,
+        };
+        (Cursor::new(s), range)
+    }
+
+    /// The expected RPUs and OBUs of the kept frames of `frames`, `(rpu, kept)` in presentation
+    /// order, for a copy of size `to` from a cropped source size `from`.
+    fn carried(
+        frames: &[(Rpu, bool)],
+        from: (u32, u32),
+        to: (u32, u32),
+    ) -> Result<Vec<(Rpu, Vec<u8>)>, Error> {
+        let mut c = Carry::new(4, false, from, to)?;
+        let mut out = Vec::new();
+        for (i, (rpu, kept)) in (0u64..).zip(frames) {
+            let (mut r, range) = sample_of(rpu);
+            c.read(&mut r, range, i, &GO)?;
+            c.next(i)?;
+            out.extend(c.decide(*kept, &GO)?);
+        }
+        Ok(out)
+    }
+
+    fn scene_of(rpu: &Rpu) -> Option<u64> {
+        rpu.vdr_dm_data.as_ref().map(|d| d.scene_refresh_flag)
+    }
+
+    #[test]
+    fn expected_rpus() {
+        let (big, small) = ((64, 48), (32, 24));
+        // The same size and no cut moved: the source body in the wrapper, trailing zeros gone.
+        let mut src = dm_rpu(0, Some([10, 11, 20, 21]));
+        src.trailing_zeroes = 3;
+        let got = carried(&[(src.clone(), true)], big, big).unwrap();
+        let (rpu, obu) = &got[0];
+        assert_eq!(rpu.trailing_zeroes, 0);
+        assert_eq!(*obu, copy_obu(&src));
+        assert_eq!(copy(obu, rpu, &GO), Ok(0));
+        // Half the size: L5 scaled half up (11 / 2 is 6, 21 / 2 is 11), then written.
+        let got = carried(&[(src.clone(), true)], big, small).unwrap();
+        let (rpu, obu) = &got[0];
+        assert_eq!(*obu, copy_obu(&dm_rpu(0, Some([5, 6, 10, 11]))));
+        assert_eq!(copy(obu, rpu, &GO), Ok(0));
+        // A copy that kept the source L5 fails the parsed compare.
+        assert_eq!(copy(&copy_obu(&src), rpu, &GO), Ok(PARSED));
+        // A cut on a dropped frame moves to the next kept frame, once.
+        let frames = [
+            (dm_rpu(0, None), true),
+            (dm_rpu(1, None), false),
+            (dm_rpu(0, None), true),
+            (dm_rpu(0, None), true),
+        ];
+        let got = carried(&frames, big, big).unwrap();
+        let scenes: Vec<_> = got.iter().map(|(r, _)| scene_of(r)).collect();
+        assert_eq!(scenes, [Some(0), Some(1), Some(0)]);
+        assert_eq!(got[1].1, copy_obu(&dm_rpu(1, None)));
+        // A moved cut on a kept frame without DM data.
+        let frames = [(dm_rpu(1, None), false), (base(), true)];
+        assert_eq!(carried(&frames, big, big).err(), Some(DOLBY));
+        // The offsets: half up, at most 8191.
+        assert_eq!(offset(1, 1, 2), 1);
+        assert_eq!(offset(1, 1, 3), 0);
+        assert_eq!(offset(8191, 64, 32), 8191);
+    }
+
+    #[test]
+    fn copy_side() {
+        let rpu = dm_rpu(0, None);
+        let good = copy_obu(&rpu);
+        let bits = |o: &[u8]| copy(o, &rpu, &GO);
+        assert_eq!(bits(&good), Ok(0));
+        // Not `4 ... 0x80`; another provider-oriented code; a damaged EMDF header; too long.
+        assert_eq!(bits(&good[..good.len() - 1]), Ok(T35));
+        let mut o = good.clone();
+        o[0] = 5;
+        assert_eq!(bits(&o), Ok(T35));
+        let mut o = good.clone();
+        o[6] ^= 1;
+        assert_eq!(bits(&o), Ok(T35));
+        let mut o = good.clone();
+        o[8] ^= 0x80;
+        assert_eq!(bits(&o), Ok(T35));
+        let long = [&[4][..], &dolby::T35_PREFIX, &[0x55; 600], &[0x80]].concat();
+        assert_eq!(bits(&long), Ok(T35));
+        // Another RPU, and a payload byte changed (the CRC fails).
+        assert_eq!(bits(&copy_obu(&dm_rpu(1, None))), Ok(PARSED));
+        let mut o = good.clone();
+        o[20] ^= 1;
+        assert_eq!(bits(&o), Ok(PARSED));
+        // A changed L1.
+        let mut l1 = dm_rpu(0, None);
+        let d = l1.vdr_dm_data.as_mut().unwrap();
+        let m = d.cmv29_metadata.as_mut().unwrap();
+        if let Some(ExtMetadataBlock::Level1(b)) = m.ext_metadata_blocks.first_mut() {
+            b.max_pq = 3001;
+        }
+        assert_eq!(bits(&copy_obu(&l1)), Ok(PARSED));
+        // Zero bytes after the terminator parse and write back the same: only the raw compare of
+        // the `metadata` check sees them.
+        let padded = padded_obu(&rpu);
+        assert_ne!(padded, good);
+        assert_eq!(bits(&padded), Ok(0));
+        assert_eq!(copy(&good, &rpu, &STOP), Err(Error::Cancelled));
     }
 }

@@ -35,7 +35,7 @@ pub struct Record {
     pub simd: sha256::Kernel,
 }
 pub struct Figures { pub p1: i64, pub mean: i64 }               // vidgate::record::Figures
-pub struct Codecs { pub video: String, pub audio: Vec<String> } // vidgate::record::Codecs
+pub struct Codecs { pub video: String, pub dolby: Option<String>, pub audio: Vec<String> } // vidgate::record::Codecs
 impl Record { pub fn pass(&self) -> bool; pub fn to_json(&self) -> String }
 
 vidgate::check_av1(src: impl Read + Seek, av1: impl Read + Seek, params: &Params,
@@ -119,10 +119,11 @@ and 9 AV1 checks, `ftyp` and the 4 reference checks, has `ran` and `pass`. A che
 run fails the record. The rate figures, `q_idx`, the metadata item paths and count, the codecs
 strings, the hashes and `simd` are facts, not inputs.
 Checks that do not apply to a copy (no audio, no `tapt`, ...) run and pass. A Dolby Vision
-source other than a Dolby Vision 8.4 source is an `Err` (`Unsupported(DolbyVision)`). A Dolby
-Vision 8.4 source passes the source checks, but its record fails: `tracks.dolby` does not run
-(`[false,false,0,1]`), because the Dolby Vision checks of a copy are not written yet
-(`docs/tracks.md`, source check 6).
+source other than a Dolby Vision 8.4 source is an `Err` (`Unsupported(DolbyVision)`). The copy
+of a Dolby Vision 8.4 source passes only with every Dolby Vision copy check: its entry and level
+in `tracks.dolby` (`docs/tracks.md`), its T.35 metadata OBUs and RPUs in `av1.metadata`, its
+base colour in `av1.colour` and the lower byte-rate cap in `av1.limits` (`docs/av1.md`). Its
+`dav1.10.LL` codecs string (Codecs, below) is a fact, as the other strings are.
 
 ## `ftyp`
 
@@ -152,6 +153,12 @@ The RFC 6381 `codecs` strings of the copy, read with the crate's own box reader 
   is `08`, `10` (`high_bitdepth`) or `12` (`high_bitdepth` and `twelve_bit`, profile 2 only, as
   AV1 5.5.2). The `av1C` is the first `av1C` child after the 78 bytes of the visual sample entry
   fields, and is at least its 4 fixed bytes. Another video track is not read.
+- **Dolby Vision**, from the same entry: when it has a `dvvC` child (the first after the 78
+  bytes), `dav1.PP.LL` from its payload, `PP` the 7-bit `dv_profile` and `LL` the 6-bit
+  `dv_level` after the two version bytes, each in two decimal digits: `dav1.10.LL` for the copy
+  of a Dolby Vision 8.4 source, whose `dvvC` `tracks.dolby` checks. A `dvvC` of fewer than 4
+  payload bytes cannot be read. Without a `dvvC` there is no Dolby Vision string (`null`). The
+  `av01` string stays the first one.
 - **Audio**, one string per audio track, in track order: an `mp4a` entry (version 0, whose `esds` is
   the first `esds` child after its 28 bytes of fields; an entry of version 1 or 2 is read from
   its rewrite as version 0, `docs/tracks.md`, source check 10). The
@@ -198,7 +205,7 @@ hundredths of a score.
  "metadata_unequal":["moov/udta#0",...],
  "metadata_items":["moov/udta/meta/ilst/a978797a#0",...],
  "metadata_item_count":N|null,
- "codecs":{"video":"av01.0.08M.08","audio":["mp4a.40.2",...]}|null,
+ "codecs":{"video":"av01.0.08M.08","dolby":"dav1.10.01"|null,"audio":["mp4a.40.2",...]}|null,
  "simd":"scalar"|"sha-ni"|"armv8"}
 ```
 
@@ -239,7 +246,8 @@ Unit tests in `src/record.rs`, on the 64x48 source and 32x24 copy of `src/av1.rs
   `sha256::kernel`, and the codecs string of the `enc_with` `av1C` is `av01.0.00M.08`, with no
   audio.
 - Codecs: `av01.2.13H.12`, `av01.0.08M.10`, `twelve_bit` without `high_bitdepth`
-  (`av01.0.31M.08`) and outside profile 2 (`av01.1.13H.10`); `esds` boxes of AAC-LC with 1-byte
+  (`av01.0.31M.08`) and outside profile 2 (`av01.1.13H.10`); `dav1.10.09` and `dav1.10.32` from a
+  `dvvC`, none without one, a 3-byte `dvvC` `Malformed`; `esds` boxes of AAC-LC with 1-byte
   and 4-byte descriptor sizes (`mp4a.40.2`), an escaped object type 31 (`mp4a.40.42`), object
   type 0x6B (`mp4a.6B`) and an `ES_Descriptor` with all three optional fields; each `Malformed`
   case above, each audio one read as the source too; the source read for its audio only, past

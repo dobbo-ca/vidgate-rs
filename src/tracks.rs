@@ -10,12 +10,13 @@ use std::sync::atomic::AtomicBool;
 
 use isobmff::{Clap, Colr, Extent, FourCc, Movie, Sample, SampleEntry, Tapt, Track};
 
-use crate::av1::{hevc_err, read_into};
+use crate::av1::{self, hevc_err, read_into};
 use crate::boxes::{self, Children, Header, Shared};
 use crate::chan;
-use crate::dolby::Scan;
+use crate::dolby::{self, Scan};
 use crate::dovi_carry;
 use crate::entry::{self, Child, EntryCheck, Fail};
+use crate::level;
 use crate::mp4a;
 use crate::other;
 use crate::rate;
@@ -50,13 +51,6 @@ const FOLLOWED: [&[u8; 4]; 5] = [b"pasp", b"clap", b"mdcv", b"clli", b"amve"];
 const SAP1: u32 = 0x9000_0000;
 /// `sample_is_non_sync_sample` (8.8.3.1).
 const NON_SYNC: u32 = 0x0001_0000;
-/// `dolby` for a Dolby Vision 8.4 source: not run, `summary = [0, 1]`. The Dolby Vision checks
-/// of a copy are not written yet, and a check that does not run fails the record.
-const DV_SOURCE: Check = Check {
-    ran: false,
-    pass: false,
-    summary: [0, 1],
-};
 
 /// The track and box checks of a copy (`docs/tracks.md`). `summary` is
 /// `[bitmask of the failed rules, id of the first failing track or 0]` unless said otherwise.
@@ -101,8 +95,11 @@ pub struct Tracks {
     /// `summary = [references, bits]`.
     pub sidx: Check,
     /// The Dolby Vision scan of the copy: `[copy video samples scanned, signals]`. For a Dolby
-    /// Vision 8.4 source it does not run (`ran: false`, `summary = [0, 1]`), so the record fails:
-    /// the Dolby Vision checks of a copy are not written yet.
+    /// Vision 8.4 source, the copy's Dolby Vision entry and level instead (`docs/tracks.md`,
+    /// check 6 of a copy): bits 0 not one `av01` entry with exactly one `dvvC` and no `dvcC` or
+    /// `dvwC`; 1 the `dvvC` is not the 24-byte record of profile 10 at level `L` that the crate
+    /// builds; 2 no level fits the copy's size and rate, or `L` is above 09.
+    /// `summary = [bits, L or 0]`.
     pub dolby: Check,
     /// The paths of the boxes `metadata` found not equal (missing, added or different), source
     /// order first.
@@ -407,7 +404,6 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
         Some(c) => video_checks(&io, &s, c, &dst, end, &mut budget)?,
         None => [SKIPPED; 5],
     };
-    let dolby = if s.dv { DV_SOURCE } else { dolby };
 
     // Metadata.
     let mut meta = Meta {
@@ -1092,8 +1088,64 @@ fn video_checks<S: Read + Seek, C: Read + Seek>(
     let colour = colour(&mut cr, walk.as_ref(), ccolr, scolr)?;
     let entry_check = entry_check(io, s, cv, walk.as_ref(), csize)?;
     let aperture = aperture(s, cv, dst, csize);
-    let [sidx, dolby] = index(io, (cv, dst.timescale), centry, walk.as_ref(), end, *budget)?;
+    let [sidx, mut dolby] = index(io, (cv, dst.timescale), centry, walk.as_ref(), end, *budget)?;
+    if s.dv {
+        dolby = dv_copy(io, cv, centry, walk.as_ref(), *budget)?;
+    }
     Ok([colour, entry_check, aperture, sidx, dolby])
+}
+
+/// `dolby` of the copy video track `cv` of a Dolby Vision 8.4 source (`docs/tracks.md`, check 6
+/// of a copy): one `av01` entry with exactly one `dvvC` and no other configuration box (bit 0);
+/// that `dvvC` is a 32-byte box whose payload is [`dolby::dvvc`] at the level `L` of
+/// [`av1::dv_level`] (bit 1); `L` is found and at most [`level::DV_HIGHEST`] (bit 2).
+fn dv_copy<S, C: Read + Seek>(
+    io: &Io<'_, S, C>,
+    cv: &Track,
+    centry: Option<&SampleEntry>,
+    walk: Option<&EntryCheck>,
+    budget: usize,
+) -> Result<Check, Error> {
+    let kids = walk.map_or(&[][..], |w| w.children.as_slice());
+    let mut dvvcs = kids.iter().filter(|c| c.kind == *b"dvvC");
+    let one = match (dvvcs.next(), dvvcs.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    };
+    let other = kids.iter().any(|c| dv_config(c) && c.kind != *b"dvvC");
+    let av01 = cv.entries.len() == 1 && centry.is_some_and(|e| e.kind.0 == *b"av01");
+    let mut bits = 0;
+    if !av01 || one.is_none() || other {
+        bits |= 1;
+    }
+    let found = match centry {
+        Some(e) => av1::dv_level(cv, e, io.c(), budget, io.cancel)?,
+        None => None,
+    };
+    let l = found.map_or(0, |f| f.level);
+    if found.is_none() || l > level::DV_HIGHEST {
+        bits |= 4;
+    }
+    if let Some(c) = one {
+        let (at, end) = (
+            c.offset.saturating_add(8),
+            c.offset.saturating_add(c.length),
+        );
+        let same = match found {
+            Some(_) if c.length == 32 => {
+                boxes::bytes::<_, 24>(&mut io.c(), at, end)? == dolby::dvvc(l)
+            }
+            _ => false,
+        };
+        if !same {
+            bits |= 2;
+        }
+    }
+    Ok(Check {
+        ran: true,
+        pass: bits == 0,
+        summary: [bits, i64::from(l)],
+    })
 }
 
 /// The code points `(primaries, transfer, matrix, full_range)` of an `nclx` or `nclc`.
@@ -1185,7 +1237,9 @@ fn entry_check<S: Read + Seek, C: Read + Seek>(
     }
     for (i, c) in w.children.iter().enumerate() {
         let again = w.children.iter().take(i).any(|p| p.kind == c.kind);
-        if again || !COPY_CHILDREN.contains(&&c.kind) {
+        // A copy of a Dolby Vision 8.4 source also has its `dvvC` (`dolby` checks it).
+        let listed = COPY_CHILDREN.contains(&&c.kind) || (s.dv && c.kind == *b"dvvC");
+        if again || !listed {
             f.fail(2, kind(&c.kind));
         }
     }
@@ -2094,6 +2148,7 @@ mod tests {
         frag, head_bytes, hvcc, hvcc_sps, moov, mp4a, mp4a_with, mvex, nclc, nclx, sbgp_box, sgpd,
         t35, tapt, trak_extra, udta_meta,
     };
+    use crate::dovi_carry::tests::{dm_rpu, nal_of};
     use std::io::Cursor;
     use std::slice::from_ref;
 
@@ -2285,6 +2340,7 @@ mod tests {
             mdcv: Some(&md),
             clli: Some(&cl),
             amve: Some(&am),
+            dvvc: None,
             clap: Some(isobmff::Clap {
                 width_n: 30,
                 width_d: 1,
@@ -2843,6 +2899,92 @@ mod tests {
         }
         // A `dvcC` beside the `dvvC`.
         assert_eq!(dv((9, 18, 9), &[bx(b"dvcC", &p84)]), Err(DOLBY));
+    }
+
+    /// A whole `dvvC` box of profile 10 whose fourth payload byte is `b`, `dv_level << 3` then
+    /// `rpu_present`, `el_present` and `bl_present` 1, 0, 1; compatibility id 4.
+    const fn dvvc_box(b: u8) -> [u8; 32] {
+        let head = [0, 0, 0, 32, b'd', b'v', b'v', b'C', 1, 0, 0x14, b, 0x40];
+        let mut x = [0u8; 32];
+        let mut i = 0;
+        while i < head.len() {
+            x[i] = head[i];
+            i += 1;
+        }
+        x
+    }
+
+    /// Level 1, the level of the 32x24 copy at 60 frames a second, and level 2.
+    static DVVC1: [u8; 32] = dvvc_box(0x0D);
+    static DVVC2: [u8; 32] = dvvc_box(0x15);
+    /// Level 1 with compatibility id 0, and level 1 of profile 8.
+    static DVVC_ID0: [u8; 32] = {
+        let mut x = dvvc_box(0x0D);
+        x[12] = 0;
+        x
+    };
+    static DVVC_P8: [u8; 32] = {
+        let mut x = dvvc_box(0x0D);
+        x[10] = 0x10;
+        x
+    };
+
+    /// A Dolby Vision 8.4 source of the video track alone: [`kids`] with a Main 10 BT.2020 HLG
+    /// `hvcC` and a profile 8.4 `dvvC`, each sample an IDR NAL unit then an RPU NAL unit.
+    fn dv_src() -> Vec<u8> {
+        let s = Sps {
+            depth: (10, 10),
+            ptl: 2,
+            compat: 0x2000_0000,
+            vui: Some(Vui {
+                full_range: false,
+                codes: Some((9, 18, 9)),
+                loc: None,
+            }),
+            ..SPS
+        };
+        let mut p84 = [0u8; 24];
+        p84[..5].copy_from_slice(&[1, 0, 0x10, 0x0D, 0x40]);
+        let mut k = kids();
+        k[0] = hvcc_sps(&s);
+        k.push(bx(b"dvvC", &p84));
+        let nal = nal_of(&dm_rpu(0, None));
+        let n = u32::try_from(nal.len()).unwrap();
+        let sample = cat(&[&[0, 0, 0, 2, 0x26, 1], &be(&[n]), &nal]);
+        let v = Timed {
+            size: u32::try_from(sample.len()).unwrap(),
+            ..video(&k)
+        };
+        let moov = moov(&[trak_extra(&v, &video_extra()), udta_meta()]);
+        cat(&[&head_bytes(&sample.repeat(4)), &moov])
+    }
+
+    /// The copy of a Dolby Vision 8.4 source carries one `dvvC` of profile 10 at the level of
+    /// its size and rate (`dolby`, `docs/tracks.md` check 6 of a copy), which `entry` admits.
+    #[test]
+    fn dolby_vision_copy_entry() {
+        let src = dv_src();
+        let make = |b: &'static [u8; 32]| copy_with(&src, &[0x12, 0], |v| v.dvvc = Some(&b[..]));
+        let good = make(&DVVC1);
+        let t = go(&src, &good).unwrap();
+        assert_eq!((t.entry, t.dolby), (ok(0, 0), ok(0, 1)));
+        // No `dvvC`; one of level 2; a `dvcC` or `dvwC` in its place.
+        assert_eq!(go(&src, &copy(&src)).unwrap().dolby, fails(1, 1));
+        assert_eq!(go(&src, &make(&DVVC2)).unwrap().dolby, fails(2, 1));
+        // Compatibility id 0; profile 8.
+        for b in [&DVVC_ID0, &DVVC_P8] {
+            assert_eq!(go(&src, &make(b)).unwrap().dolby, fails(2, 1));
+        }
+        for k in [b"dvcC", b"dvwC"] {
+            let t = go(&src, &renamed(&good, b"dvvC", 0, k)).unwrap();
+            assert_eq!((t.entry, t.dolby), (fails(4, code(k)), fails(1, 1)));
+        }
+        // A `dav1` entry.
+        let mut c = good.clone();
+        let p = av01_at(&c);
+        c[p..p + 4].copy_from_slice(b"dav1");
+        let t = go(&src, &c).unwrap();
+        assert!(!t.dolby.pass && t.dolby.summary[0] & 1 == 1, "{t:?}");
     }
 
     #[test]

@@ -26,6 +26,8 @@
 //! - [`av1::check`]: the `av1C` and sequence header, colour, frame size, frame structure, sample
 //!   flags, declared level, AV1 Annex A limits, byte-rate cap, `btrt` and metadata OBUs of a copy
 //!   against its source (`docs/av1.md`).
+//! - [`dolby::t35`]: the T.35 bytes the crate expects around a Dolby Vision RPU in an AV1
+//!   metadata OBU (`docs/av1.md`, Metadata), built by the crate's own code.
 //! - [`check_av1`]: every check above of one AV1 copy against its source, the `ftyp` brands,
 //!   the copy's RFC 6381 codecs strings, the sizes and SHA-256 of both files, and the reference
 //!   checks (`docs/reference.md`), as one [`Record`] with a pass rule and a JSON form
@@ -51,7 +53,7 @@ mod boxes;
 pub mod census;
 mod chan;
 mod colour;
-mod dolby;
+pub mod dolby;
 mod dovi_carry;
 pub mod entry;
 mod hash;

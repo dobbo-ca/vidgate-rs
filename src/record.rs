@@ -57,6 +57,9 @@ pub struct Codecs {
     /// `av01.{seq_profile}.{seq_level_idx_0:02}{M|H}.{08|10|12}`, from the `av1C` of the first
     /// video track.
     pub video: String,
+    /// `dav1.{dv_profile:02}.{dv_level:02}` (`dav1.10.LL` for a copy of a Dolby Vision 8.4
+    /// source), from the `dvvC` of that `av01` entry; `None` without one.
+    pub dolby: Option<String>,
     /// `mp4a.40.{audio object type}` from the `esds` of each audio track, in track order
     /// (`mp4a.{object type, 2 hex digits}` for an object type other than MPEG-4 audio).
     pub audio: Vec<String>,
@@ -278,7 +281,12 @@ impl Record {
         f.write_str(",\"codecs\":")?;
         match &self.codecs {
             Some(c) => {
-                write!(f, "{{\"video\":\"{}\",\"audio\":[", c.video)?;
+                write!(f, "{{\"video\":\"{}\",\"dolby\":", c.video)?;
+                match &c.dolby {
+                    Some(d) => write!(f, "\"{d}\"")?,
+                    None => f.write_str("null")?,
+                }
+                f.write_str(",\"audio\":[")?;
                 for (i, a) in c.audio.iter().enumerate() {
                     let comma = if i == 0 { "" } else { "," };
                     write!(f, "{comma}\"{a}\"")?;
@@ -386,7 +394,8 @@ pub fn check_av1<S: Read + Seek, C: Read + Seek>(
         // The codecs strings the record holds, as `codecs` charged them.
         let mut strings = 0;
         if let Some(c) = &rec.codecs {
-            let names = c.audio.len().saturating_add(1).saturating_mul(CODEC);
+            let video = 1 + usize::from(c.dolby.is_some());
+            let names = c.audio.len().saturating_add(video).saturating_mul(CODEC);
             let list = c.audio.capacity().saturating_mul(size_of::<String>());
             strings = names.saturating_add(list);
         }
@@ -465,10 +474,11 @@ fn copy_steps<S: Read + Seek, C: Read + Seek>(
 }
 
 /// The codecs strings of a copy (`docs/record.md`, Codecs), read with the crate's own box reader
-/// from the `av1C` of the first video track and the `esds` of each audio track, each string
-/// charged to `budget`; with `copy` false, those of the audio tracks only, `video` left empty.
-/// [`Error::Malformed`] when a string cannot be read: no video track, a video entry other than
-/// `av01` or one without an `av1C` that starts with 0x81, an audio entry other than `mp4a`, or
+/// from the `av1C` (and any `dvvC`) of the first video track and the `esds` of each audio track,
+/// each string charged to `budget`; with `copy` false, those of the audio tracks only, `video`
+/// left empty. [`Error::Malformed`] when a string cannot be read: no video track, a video entry
+/// other than `av01` or one without an `av1C` that starts with 0x81, a `dvvC` of fewer than 4
+/// payload bytes, an audio entry other than `mp4a`, or
 /// one without an `esds` of the descriptors below; or a missing `mdia`, `hdlr`, `minf`, `stbl`
 /// or `stsd` in a video or audio track.
 fn codecs<R: Read + Seek>(
@@ -478,7 +488,7 @@ fn codecs<R: Read + Seek>(
     cancel: &AtomicBool,
 ) -> Result<Codecs, Error> {
     let len = boxes::len(r)?;
-    let (mut video, mut audio) = (None, Vec::new());
+    let (mut video, mut dolby, mut audio) = (None, None, Vec::new());
     let mut top = Children::file(len);
     while let Some(moov) = top.next(r, cancel)? {
         if moov.kind != *b"moov" {
@@ -523,6 +533,14 @@ fn codecs<R: Read + Seek>(
                         format_args!("av01.{profile}.{level:02}{tier}.{depth:02}"),
                         budget,
                     )?);
+                    // `dv_version_major` and `_minor`, then 7 bits `dv_profile` and 6 bits
+                    // `dv_level`.
+                    if let Some(d) = boxes::child(r, &skip(&e, 78), b"dvvC", cancel)? {
+                        let [_, _, a, b] = boxes::bytes::<_, 4>(r, d.body, d.end)?;
+                        let (profile, level) = (a >> 1, ((a & 1) << 5) | (b >> 3));
+                        let s = text(format_args!("dav1.{profile:02}.{level:02}"), budget)?;
+                        dolby = Some(s);
+                    }
                 }
                 // The 28 bytes of an audio sample entry of version 0, then its children; an entry
                 // of version 1 or 2 is read as the entry of version 0 the copy holds.
@@ -545,7 +563,11 @@ fn codecs<R: Read + Seek>(
         None if !copy => String::new(),
         None => return Err(Error::Malformed),
     };
-    Ok(Codecs { video, audio })
+    Ok(Codecs {
+        video,
+        dolby,
+        audio,
+    })
 }
 
 /// The codecs string of the `mp4a` entry `e` of version 1 or 2, read from its rewrite as an entry
@@ -794,8 +816,11 @@ mod tests {
     use super::*;
     use crate::Feature;
     use crate::av1::QIdx;
-    use crate::av1::tests::{decodable, decodable_pair, pair, video, video_copy};
+    use crate::av1::tests::{
+        decodable, decodable_dv_pair, decodable_pair, pair, video, video_copy,
+    };
     use crate::boxes::build::{bx, entry as visual, fbx, moov, trak};
+    use crate::dovi_carry::tests::dm_rpu;
     use crate::rate::Stats;
     use std::io::Cursor;
     use std::slice::from_ref;
@@ -888,9 +913,42 @@ mod tests {
         // The `enc_with` `av1C`: profile 0, `seq_level_idx_0` 0, tier 0, 8 bits; no audio.
         let codecs = Codecs {
             video: "av01.0.00M.08".to_string(),
+            dolby: None,
             audio: Vec::new(),
         };
         assert_eq!(r.codecs, Some(codecs));
+    }
+
+    /// The writer's copy of a Dolby Vision 8.4 source hevc-rs decodes, with the T.35 metadata OBU
+    /// of each RPU and a `dvvC` of profile 10 at level 1, passes `tracks.dolby`, the AV1 checks
+    /// and the reference checks, and its Dolby Vision codecs string is `dav1.10.01`.
+    #[test]
+    fn dolby_vision_record() {
+        let rpus = [dm_rpu(1, None), dm_rpu(0, None), dm_rpu(0, None)];
+        let (src, copy) = decodable_dv_pair(&rpus);
+        // The source decode part less the 32 MiB held for the RPUs must still hold the decoder.
+        let l = Limits::new(128 << 20);
+        let r = check_av1(Cursor::new(&src), Cursor::new(&copy), &P24, &l, &GO).unwrap();
+        let t = r.tracks.as_ref().unwrap();
+        assert_eq!(t.dolby, ok(0, 1), "{r:?}");
+        let a = r.av1.unwrap();
+        for c in [a.colour, a.level, a.limits, a.metadata] {
+            assert!(c.ran && c.pass, "{a:?}");
+        }
+        assert_eq!(a.metadata, ok(0, -1));
+        let dolby = r.codecs.as_ref().and_then(|c| c.dolby.as_deref());
+        assert_eq!(dolby, Some("dav1.10.01"));
+        // As in `writer_copy`, the test writer keeps the source's `tkhd` size, so
+        // `tracks.headers` fails (bit 2) and the record does not pass; no other check fails.
+        assert_eq!(t.headers, fails(4, 1));
+        let failed: Vec<&str> = r
+            .checks()
+            .iter()
+            .filter(|(_, c)| !(c.ran && c.pass))
+            .map(|(k, _)| *k)
+            .collect();
+        assert_eq!(failed, ["tracks.headers"], "{r:?}");
+        assert!(!r.pass());
     }
 
     /// A copy coded inter by av1-rs's video encoder (a key unit, then an inter unit, then a key
@@ -980,6 +1038,21 @@ mod tests {
             video(&[0x81, 0x1F, 0x20, 0]).unwrap().video,
             "av01.0.31M.08"
         );
+        // The Dolby Vision string from a `dvvC` after the `av1C`: profile 10 at levels 9 and 32;
+        // none without one; a `dvvC` too short to hold the level.
+        assert_eq!(video(&[0x81, 0, 0, 0]).unwrap().dolby, None);
+        let dv = |dvvc: &[u8]| {
+            let entry = visual(b"av01", &[bx(b"av1C", &[0x81, 0, 0, 0]), bx(b"dvvC", dvvc)]);
+            codecs_of(&entry, &[]).map(|c| c.dolby)
+        };
+        let mut level9 = [0u8; 24];
+        level9[..5].copy_from_slice(&[1, 0, 0x14, 0x4D, 0x40]);
+        assert_eq!(dv(&level9), Ok(Some("dav1.10.09".to_string())));
+        assert_eq!(
+            dv(&[1, 0, 0x15, 0x05, 0x40]),
+            Ok(Some("dav1.10.32".to_string()))
+        );
+        assert_eq!(dv(&[1, 0, 0x14]), Err(Error::Malformed));
         // An ES_Descriptor with `dependsOn_ES_ID`, a URL of 2 bytes and `OCR_ES_Id`.
         let dsi = [5, 2, 0x11, 0x90];
         let dcd = [&[4, 17, 0x40, 0x15][..], &[0; 11], &dsi].concat();
@@ -1322,6 +1395,7 @@ mod tests {
             ssimulacra2: None,
             codecs: Some(Codecs {
                 video: "av01.0.01M.08".to_string(),
+                dolby: None,
                 audio: vec!["mp4a.40.2".to_string(), "mp4a.40.5".to_string()],
             }),
             simd: Kernel::ShaNi,
@@ -1429,8 +1503,8 @@ mod tests {
             "},\"metadata_unequal\":[\"moov/61225c2f#1\"],",
             "\"metadata_items\":[\"moov/udta/meta/ilst/a978797a#0\"],",
             "\"metadata_item_count\":4,",
-            "\"codecs\":{\"video\":\"av01.0.01M.08\",\"audio\":[\"mp4a.40.2\",\"mp4a.40.5\"]},",
-            "\"simd\":\"sha-ni\"}",
+            "\"codecs\":{\"video\":\"av01.0.01M.08\",\"dolby\":null,",
+            "\"audio\":[\"mp4a.40.2\",\"mp4a.40.5\"]},\"simd\":\"sha-ni\"}",
         ];
         let want = parts.concat();
         assert_eq!(fixed().to_json(), want);
