@@ -263,8 +263,12 @@ bit 0 compares the OBU raw with the expected one (with no writer at all whenever
 RPU equals the source's); bit 4 compares the copy's parsed RPU with the expected RPU; bit 5
 writes the copy's parsed RPU back and compares the bytes. A copy sample with one RPU per frame
 and as many samples as kept frames (bit 2) has as many RPUs as kept source frames. dovi-rs's
-`Cancelled` and `LimitExceeded` stop the check; every other dovi-rs error on the copy's OBU is
-the bit of its step.
+`Cancelled` stops the check; every other dovi-rs error on the copy's OBU, `LimitExceeded`
+included, is the bit of its step (bit 3 for `rpu_from_t35`, 4 for `Rpu::parse`, 5 for
+`Rpu::write`). The copy's input is bounded (the T.35 bytes at most 527, each call 1 MiB), so a
+`LimitExceeded` there comes from a size the copy's bytes declare, such as an EMDF payload size
+of 64 KiB or more: a fault of the copy, not of the run. On the source side `LimitExceeded`
+still stops the check.
 
 ## SEI rules
 
@@ -469,7 +473,13 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
   source body kept with its trailing zeros dropped, the L5 offsets scaled half up when the size
   halves (a copy that kept them fails bit 4), a cut on a dropped frame moved once, and a moved
   cut on a kept frame without DM data; `copy_side` covers each T.35 failure, a CRC failure and
-  zero bytes after the terminator (only the raw compare sees them). `src/dolby.rs` checks the
+  zero bytes after the terminator (only the raw compare sees them), and an EMDF size of 65536
+  that makes dovi-rs return `LimitExceeded` (bit 3, not an error).
+  `dolby_vision_b_frames_and_dropped_cuts` runs `check` on a 60 fps source with B-frames: the
+  RPUs follow presentation order, a cut on a dropped frame moves to the next kept frame, and a
+  kept frame without DM data after a moved cut is `Unsupported(DolbyVision)`;
+  `dolby_vision_walk_order_and_cuts` in `src/reference.rs` covers the same rules in the
+  reference walk. `src/dolby.rs` checks the
   wrapper against bytes derived by hand, the sizes at 255, 256 and 512, and the refused sizes;
   `tests/t35.rs` checks it against dovi-rs's `t35_from_rpu` from 6 to 512 bytes. The level
   and its source are in `docs/level.md`; the entry and level checks in `docs/tracks.md`.
@@ -504,6 +514,6 @@ Every check bit and the test that covers it (`src/av1.rs` unless named):
 | `metadata` | 0 | `metadata_copy_failures`, `frames_bits`, `dropped_frames_carry_persisting_messages`, `persisting_messages_follow_presentation_order` |
 | `metadata` | 1 | `metadata_copy_failures`, `persisting_change_on_an_inter_unit` |
 | `metadata` | 2 | `metadata_copy_failures`, `dropped_frames_carry_persisting_messages` |
-| `metadata` | 0, 3 | `dolby_vision_copy` (no T.35, two, another provider-oriented code); `copy_side` in `src/dovi_carry.rs` (layout, prefix, EMDF header, size) |
-| `metadata` | 4 | `dolby_vision_copy` (another RPU); `expected_rpus`, `copy_side` in `src/dovi_carry.rs` (L5 kept, scene flag, a damaged CRC) |
+| `metadata` | 0, 3 | `dolby_vision_copy` (no T.35, two, another provider-oriented code); `copy_side` in `src/dovi_carry.rs` (layout, prefix, EMDF header, size, a size dovi-rs refuses) |
+| `metadata` | 4 | `dolby_vision_copy` (another RPU); `expected_rpus`, `copy_side` in `src/dovi_carry.rs` (L5 kept, scene flag, a damaged CRC); `dolby_vision_b_frames_and_dropped_cuts` (decode order, a cut not moved) |
 | `metadata` | 5 | unit coverage only: `copy_side` in `src/dovi_carry.rs` reaches the round trip, which passes for every RPU dovi-rs parses; no test makes it fail |

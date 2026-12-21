@@ -1050,6 +1050,7 @@ fn scale_err(e: yuvscale::Error) -> Error {
 mod tests {
     use super::*;
     use crate::boxes::build::{be, entry, fbx, frag, head, moov, mvex, trak};
+    use crate::dovi_carry::tests::dm_rpu;
     use crate::md5::Md5;
     use crate::ssimulacra2::alloc_bytes;
 
@@ -1377,6 +1378,63 @@ mod tests {
         let need = decoder_need((3840, 2160), (6, 5), [2, 2]);
         assert!(need + 19_000_000 + (1 << 20) <= part);
         assert!(need + CPB > part);
+    }
+
+    /// The Dolby Vision branch of [`Walk::picture`] over eight pictures out of the decoder in
+    /// presentation order, `rpus[d]` held by decode index `d`: 60 per second at 600, decode
+    /// order 0 to 7 at presentation times 10, 40, 20, 30, 50, 80, 60, 70 (presentation order
+    /// decode 0, 2, 3, 1, 4, 6, 7, 5), decimated to 30 per second (ranks 0, 2, 4, 6 kept: decode
+    /// 0, 3, 4, 7). The carried cut after each picture, the kept frames given, and the end.
+    fn dv_walk(rpus: Vec<Rpu>) -> (Vec<bool>, u64, Result<(), Error>) {
+        let pts = [10, 40, 20, 30, 50, 80, 60, 70];
+        let mut w = Walk {
+            ranks: ranked(&pts, Some((30, 1)), false),
+            held: Vec::new(),
+            rpus: (0..).zip(rpus).collect(),
+            scene: false,
+            scale: same_size((8, 8), ChromaLoc::Left),
+            pulled: 0,
+            kept: 0,
+            checked: 0,
+            mismatch: None,
+        };
+        let (mut scenes, mut bytes) = (Vec::new(), Vec::new());
+        let mut sink = |_: Frame<'_>, _: Buffer<'_>| Ok(());
+        for tag in [0, 2, 3, 1, 4, 6, 7, 5] {
+            let buf = Buffer {
+                bytes: &mut bytes,
+                free: 0,
+            };
+            let pic = picture((8, 8), [0; 4]);
+            if let Err(e) = w.picture(tag, pic, usize::MAX, &GO, buf, &mut sink) {
+                return (scenes, w.kept, Err(e));
+            }
+            scenes.push(w.scene);
+        }
+        assert!(w.rpus.is_empty());
+        (scenes, w.kept, Ok(()))
+    }
+
+    /// Each picture's RPU is the one of its own decode index, and a scene cut on a dropped
+    /// frame moves to the next kept frame in presentation order, not in decode order.
+    #[test]
+    fn dolby_vision_walk_order_and_cuts() {
+        // A cut on decode 1 (rank 3, dropped) is carried after rank 3 only and lands on decode
+        // 4 (rank 4).
+        let all: Vec<Rpu> = (0..8).map(|d| dm_rpu(u64::from(d == 1), None)).collect();
+        let (scenes, kept, end) = dv_walk(all.clone());
+        let carried: Vec<usize> = (0..8).filter(|&k| scenes[k]).collect();
+        assert_eq!((carried, kept, end), (vec![3], 4, Ok(())));
+        // Decode 3 is the next kept frame in decode order but comes before the cut: without DM
+        // data it passes.
+        let mut plain = all.clone();
+        plain[3].vdr_dm_data = None;
+        assert_eq!(dv_walk(plain).2, Ok(()));
+        // Decode 4 without DM data is refused on its own picture, after two kept frames.
+        let mut plain = all;
+        plain[4].vdr_dm_data = None;
+        let (scenes, kept, end) = dv_walk(plain);
+        assert_eq!((scenes.len(), kept, end), (4, 2, Err(dovi_carry::DOLBY)));
     }
 
     #[test]

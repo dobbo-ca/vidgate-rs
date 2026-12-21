@@ -372,8 +372,9 @@ pub(crate) const WRITTEN: i64 = 1 << 5;
 ///   trailing zeros set equal;
 /// - [`WRITTEN`]: `Rpu::write` of the parsed RPU is not the RPU's bytes.
 ///
-/// dovi-rs's `Cancelled` and `LimitExceeded` stop the check; every other dovi-rs error is the
-/// bit of its step.
+/// dovi-rs's `Cancelled` stops the check; every other dovi-rs error, `LimitExceeded` included,
+/// is the bit of its step. The input is bounded (the T.35 bytes at most 527, each call 1 MiB),
+/// so a `LimitExceeded` comes from a size the copy's bytes declare: a fault of the copy.
 pub(crate) fn copy(p: &[u8], want: &Rpu, cancel: &AtomicBool) -> Result<i64, Error> {
     let [4, t35 @ .., 0x80] = p else {
         return Ok(T35);
@@ -384,7 +385,7 @@ pub(crate) fn copy(p: &[u8], want: &Rpu, cancel: &AtomicBool) -> Result<i64, Err
     }
     let rpu = match rpu_from_t35(t35, &LIMITS, cancel) {
         Ok(r) => r,
-        Err(e) => return fatal(e).map(|()| T35),
+        Err(e) => return cancelled(e).map(|()| T35),
     };
     let n = rpu.len().saturating_sub(1);
     let more = if n > 255 { 15 } else { 14 };
@@ -394,13 +395,13 @@ pub(crate) fn copy(p: &[u8], want: &Rpu, cancel: &AtomicBool) -> Result<i64, Err
     }
     let mut c = match Rpu::parse(&rpu, &LIMITS, cancel) {
         Ok(c) => c,
-        Err(e) => return fatal(e).map(|()| bits | PARSED),
+        Err(e) => return cancelled(e).map(|()| bits | PARSED),
     };
     match c.write(&LIMITS, cancel) {
         Ok(b) if b == rpu => {}
         Ok(_) => bits |= WRITTEN,
         Err(e) => {
-            fatal(e)?;
+            cancelled(e)?;
             bits |= WRITTEN;
         }
     }
@@ -412,11 +413,11 @@ pub(crate) fn copy(p: &[u8], want: &Rpu, cancel: &AtomicBool) -> Result<i64, Err
     Ok(bits)
 }
 
-/// The dovi-rs errors that stop a copy check: the cancel flag and the limits.
-fn fatal(e: dovi::Error) -> Result<(), Error> {
+/// The one dovi-rs error that stops a copy check: the cancel flag. Any other, `LimitExceeded`
+/// included, is `Ok`: the caller sets the bit of its step.
+fn cancelled(e: dovi::Error) -> Result<(), Error> {
     match e {
         dovi::Error::Cancelled => Err(Error::Cancelled),
-        dovi::Error::LimitExceeded => Err(Error::LimitExceeded),
         _ => Ok(()),
     }
 }
@@ -844,5 +845,18 @@ pub(crate) mod tests {
         assert_ne!(padded, good);
         assert_eq!(bits(&padded), Ok(0));
         assert_eq!(copy(&good, &rpu, &STOP), Err(Error::Cancelled));
+        // The EMDF header, then a payload size of 65536 (`variable_bits(8)`: 255 with a
+        // continuation, then 0) in 6 bytes: dovi-rs's `LimitExceeded`, the T.35 bit of the copy.
+        let emdf: [u8; 6] = [0x37, 0xCD, 0x08, 0x3F, 0xF0, 0];
+        let big = [&[4][..], &dolby::T35_PREFIX, &emdf, &[0x80]].concat();
+        let t35 = &big[1..big.len() - 1];
+        let limit = Err(dovi::Error::LimitExceeded);
+        assert_eq!(rpu_from_t35(t35, &LIMITS, &GO), limit);
+        assert_eq!(bits(&big), Ok(T35));
+        assert_eq!(copy(&big, &rpu, &STOP), Err(Error::Cancelled));
+        // The parse and write steps share the mapping; their `LimitExceeded` needs more than a
+        // T.35 of 527 bytes declares, so only the mapping is tested.
+        assert_eq!(cancelled(dovi::Error::LimitExceeded), Ok(()));
+        assert_eq!(cancelled(dovi::Error::Cancelled), Err(Error::Cancelled));
     }
 }
