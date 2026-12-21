@@ -476,3 +476,103 @@ fn dolby_vision_sources() {
         assert_eq!(dv_record(name, &cancel).err(), Some(dolby), "{name}");
     }
 }
+
+/// The copies of the Dolby Vision 8.4 sources (`docs/testing.md`, Copies): the source fixture, the
+/// copy, the short-side cap, the kept frames, and whether the copy is too small for the
+/// SSIMULACRA2 floors (128x72 at quality 75: only `reference.ssimulacra2` may fail, with a `p1`
+/// of at least 5500, as in vidcopy-rs's own gate).
+const DV_COPIES: [(&str, &str, u32, u64, bool); 3] = [
+    ("dv84.mp4", "dv84.av1.mp4", 360, 48, false),
+    ("dv84_60.mp4", "dv84_60.av1.mp4", 360, 24, false),
+    ("dv84.mp4", "dv84_72.av1.mp4", 72, 48, true),
+];
+
+/// Every check of a record but `reference.ssimulacra2` runs and passes.
+fn all_but_ssimulacra2(r: &vidgate::Record, name: &str) {
+    let t = r.timing.unwrap_or_else(|| panic!("{name}: {r:?}"));
+    let k = r.tracks.as_ref().unwrap_or_else(|| panic!("{name}: {r:?}"));
+    let a = r.av1.unwrap_or_else(|| panic!("{name}: {r:?}"));
+    let [_, temporal, hash, decode] = r.reference;
+    for c in [
+        r.copy_readable,
+        r.census[0],
+        r.census[1],
+        t.frame_count,
+        t.pts,
+        t.edit_list,
+        t.av_offset,
+        k.tracks,
+        k.samples,
+        k.headers,
+        k.rotation,
+        k.colour,
+        k.entry,
+        k.aperture,
+        k.metadata,
+        k.sidx,
+        k.dolby,
+        a.config,
+        a.colour,
+        a.size,
+        a.frames,
+        a.flags,
+        a.level,
+        a.limits,
+        a.btrt,
+        a.metadata,
+        r.ftyp,
+        temporal,
+        hash,
+        decode,
+    ] {
+        assert!(c.ran && c.pass, "{name}: {r:?}");
+    }
+}
+
+/// The Dolby Vision copies pass vidgate: the census and the sample-entry walk, and a record whose
+/// `tracks.dolby` (the `dvvC` and its level), `av1.metadata` (one T.35 RPU per unit) and every
+/// other check pass, with the codecs string `dav1.10.01`. The `hdr` copy, whose source has no
+/// Dolby Vision, is the control: the same checks pass and its codecs string has no Dolby Vision
+/// part.
+#[test]
+fn dolby_vision_copies() {
+    let cancel = AtomicBool::new(false);
+    for (source, name, cap, frames, waived) in DV_COPIES {
+        let c = vidgate::census::census(open(name), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(c.pass(), "{name}: {c:?}");
+        let walk = vidgate::entry::source(open(name), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(walk.len() == 1 && walk[0].pass(), "{name}: {walk:?}");
+        assert_eq!(walk[0].kind, *b"av01", "{name}");
+        let dvvc = walk[0].children.iter().filter(|k| k.kind == *b"dvvC");
+        assert_eq!(dvvc.count(), 1, "{name}: {walk:?}");
+        let r = vidgate::check_av1(fixture(source), open(name), &params(cap), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        all_but_ssimulacra2(&r, name);
+        let k = i64::try_from(frames).unwrap();
+        assert_eq!(r.reference[3].summary, [k, -1], "{name}");
+        let dolby = r.codecs.as_ref().and_then(|c| c.dolby.as_deref());
+        assert_eq!(dolby, Some("dav1.10.01"), "{name}: {r:?}");
+        let [ssim, ..] = r.reference;
+        if waived {
+            let p1 = r.ssimulacra2.map(|s| s.p1);
+            assert!(p1.is_some_and(|p| p >= 5500), "{name}: {r:?}");
+        } else {
+            assert!(ssim.ran && ssim.pass && r.pass(), "{name}: {r:?}");
+        }
+    }
+    let name = "hdr.av1.mp4";
+    let r = vidgate::check_av1(
+        fixture("hdr.mov"),
+        open(name),
+        &params(360),
+        &LIMITS,
+        &cancel,
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"));
+    all_but_ssimulacra2(&r, name);
+    assert!(r.pass(), "{name}: {r:?}");
+    let dolby = r.codecs.as_ref().and_then(|c| c.dolby.as_deref());
+    assert_eq!(dolby, None, "{name}");
+}

@@ -129,12 +129,13 @@ COPY --from=fixture-recipe /recipe/ /work/
 RUN sh /work/make.sh /fixtures
 
 # Real copies: vidcopy-rs's pipeline tests at a pinned commit encode the fixtures to fragmented
-# AV1 MP4 copies and keep every checked copy in /copies. This stage only makes files; vidgate has
+# AV1 MP4 copies (Dolby Vision 8.4 sources to AV1 Dolby Vision 10.4 included) and keep every
+# checked copy in /copies. This stage only makes files; vidgate has
 # no Cargo dependency on vidcopy-rs.
 FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS copies
 RUN git clone -q https://github.com/dobbo-ca/vidcopy-rs.git /vidcopy \
-    && git -C /vidcopy checkout -q 9244402390a68d04b67114fd0b9fc06ee66f4a4e \
-    && test "$(git -C /vidcopy rev-parse HEAD)" = 9244402390a68d04b67114fd0b9fc06ee66f4a4e
+    && git -C /vidcopy checkout -q 3abb953f32357289850f0a2c7e5b2c8150ffd264 \
+    && test "$(git -C /vidcopy rev-parse HEAD)" = 3abb953f32357289850f0a2c7e5b2c8150ffd264
 WORKDIR /vidcopy
 RUN cargo fetch --locked
 COPY --from=fixtures /fixtures /fixtures
