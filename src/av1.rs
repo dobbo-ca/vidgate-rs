@@ -1984,13 +1984,16 @@ pub(crate) mod tests {
     }
 
     /// An `OBU_FRAME` of one tile that follows a shown key frame of a 32x24 [`toy_seq`], as in
-    /// av1-rs's facts tests: a shown inter frame that refreshes slot 1, or a shown switch frame.
-    /// Every reference is slot 0.
-    fn toy_inter(switch: bool) -> Vec<u8> {
+    /// av1-rs's facts tests: an inter frame that refreshes the slots `refresh`, or a shown switch
+    /// frame. A hidden frame is showable. Every reference is slot 0.
+    fn toy_inter(switch: bool, show: bool, refresh: u8) -> Vec<u8> {
         let mut w = Bits::default();
         w.put(1, 0); // show_existing_frame
         w.put(2, if switch { 3 } else { 1 }); // frame_type
-        w.put(1, 1); // show_frame
+        w.put(1, u64::from(show)); // show_frame
+        if !show {
+            w.put(1, 1); // showable_frame
+        }
         if switch {
             w.put(1, 0); // disable_cdf_update
             w.put(21, 0); // ref_frame_idx
@@ -2001,7 +2004,7 @@ pub(crate) mod tests {
             w.put(1, 0); // disable_cdf_update
             w.put(1, 0); // frame_size_override_flag
             w.put(3, 7); // primary_ref_frame
-            w.put(8, 2); // refresh_frame_flags
+            w.put(8, u64::from(refresh)); // refresh_frame_flags
             w.put(21, 0); // ref_frame_idx
         }
         w.put(1, 0); // render_and_frame_size_different
@@ -2531,14 +2534,14 @@ pub(crate) mod tests {
         }
         // A switch frame whose header reads (bit 1) stops the walk too.
         let mut c = toy(&seq, 0, &key);
-        c.samples[1].0 = toy_inter(true);
+        c.samples[1].0 = toy_inter(true, true, 2);
         let a = run(&c);
         assert_eq!(a.frames, fails(2, 1));
         assert_eq!((a.flags, a.limits, a.metadata), (SKIPPED, SKIPPED, SKIPPED));
         pass_but(&a, &["frames", "flags", "limits", "metadata"]);
         // An inter frame is accepted: not sync, depends on a sample, may be depended on.
         let mut c = toy(&seq, 0, &key);
-        c.samples[1] = (toy_inter(false), 20, INTER);
+        c.samples[1] = (toy_inter(false, true, 2), 20, INTER);
         pass_but(&run(&c), &[]);
         // The first unit without a sequence header (bit 8).
         let mut c = toy(&seq, 0, &key);
@@ -2560,6 +2563,131 @@ pub(crate) mod tests {
         assert_eq!(a.config, fails(8, -1));
         assert_eq!(a.metadata, fails(1, 1));
         pass_but(&a, &["frames", "config", "metadata"]);
+    }
+
+    /// Sample flags of a unit whose frames refresh no slot, not sync, depending on a sample.
+    const UNREFERENCED: u32 = 0x0181_0000;
+
+    /// A hidden inter frame refreshing slot 2 with a shown one that refreshes none in unit 1,
+    /// and a `show_existing_frame` of slot 2 in unit 2. Unit 1 has a frame that refreshes a
+    /// slot, so it needs `sample_is_depended_on` 1 (`INTER`); unit 2 refreshes none, so it
+    /// needs 2 (`flags` bit 3).
+    #[test]
+    fn hidden_inter_units() {
+        let src = source();
+        let run = |c: &Spec| go(&src, &write(&src, c)).unwrap();
+        let seq = toy_seq(0, false, false);
+        let key = [seq.clone(), toy_frame(0, true, 0, None, None)].concat();
+        let pair = [toy_inter(false, false, 4), toy_inter(false, true, 0)].concat();
+        let mut c = toy(&seq, 0, &key);
+        c.samples[1] = (pair, 20, INTER);
+        c.samples[2] = (show_existing(2), 20, UNREFERENCED);
+        pass_but(&run(&c), &[]);
+        // Unit 2 with flag 1 fails `flags` bit 3 at sample 2.
+        c.samples[2].2 = INTER;
+        let a = run(&c);
+        assert_eq!(a.flags, fails(8, 2));
+        pass_but(&a, &["flags"]);
+        // Unit 1 with flag 2 fails the same bit at sample 1, as one frame refreshes slot 2.
+        c.samples[2].2 = UNREFERENCED;
+        c.samples[1].2 = UNREFERENCED;
+        let a = run(&c);
+        assert_eq!(a.flags, fails(8, 1));
+        pass_but(&a, &["flags"]);
+    }
+
+    /// A unit of 1080p frames at 30 units a second (a gap of 20 at 600): two decoded frames fit
+    /// the decode rate of level 4.1 and not of 4.0, three do not fit 4.1. At level 2.1 a unit
+    /// at the compressed-ratio limit of one 640x360 frame is over it with two.
+    #[test]
+    fn decoded_frames_per_unit() {
+        let pic = 1920 * 1080;
+        let two = Unit {
+            pic,
+            decoded: 2 * pic,
+            bytes: 1_128,
+            headers: 2,
+            tiles: 1,
+            cols: 1,
+            tile_sum: 2,
+            tile_area: pic,
+            geometry: false,
+        };
+        let rate = 1 << 1;
+        assert_eq!(unit_bits(row(9), &two, Some(20), 600), 0);
+        assert_eq!(unit_bits(row(8), &two, Some(20), 600), rate);
+        let three = Unit {
+            decoded: 3 * pic,
+            headers: 3,
+            tile_sum: 3,
+            ..two
+        };
+        assert_eq!(unit_bits(row(9), &three, Some(20), 600), rate);
+        let one = Unit {
+            pic: 230_400,
+            decoded: 230_400,
+            bytes: 261_360 + 128,
+            headers: 1,
+            tiles: 1,
+            cols: 1,
+            tile_sum: 1,
+            tile_area: 230_400,
+            geometry: false,
+        };
+        assert_eq!(unit_bits(row(1), &one, Some(20), 600), 0);
+        let both = Unit {
+            decoded: 460_800,
+            headers: 2,
+            tile_sum: 2,
+            ..one
+        };
+        assert_eq!(unit_bits(row(1), &both, Some(20), 600), (1 << 4) | rate);
+    }
+
+    /// The metadata OBU of the expected T.35 bytes of `rpu`, with a LEB128 `obu_size`.
+    fn t35_obu(rpu: &Rpu) -> Vec<u8> {
+        let p = copy_obu(rpu);
+        let n = p.len();
+        let size = if n < 128 {
+            vec![u8::try_from(n).unwrap()]
+        } else {
+            let (low, high) = (n & 0x7F, n >> 7);
+            vec![
+                u8::try_from(low).unwrap() | 0x80,
+                u8::try_from(high).unwrap(),
+            ]
+        };
+        [vec![(OBU_METADATA << 3) | 2], size, p].concat()
+    }
+
+    /// A Dolby Vision copy whose unit 1 is a hidden inter frame and a shown one, and unit 2 a
+    /// `show_existing_frame`, with the T.35 OBU of each unit before its first frame header,
+    /// passes `frames` and `metadata`; the OBU between the two frames of unit 1 fails `frames`
+    /// bit 7.
+    #[test]
+    fn hidden_inter_units_dolby_vision() {
+        let rpus = [dm_rpu(1, None), dm_rpu(0, None), dm_rpu(0, None)];
+        let src = dv_source((9, 18, 9), &rpus, 20, None);
+        let seq = toy_seq(0, false, false);
+        let t35 = |i: usize| t35_obu(&rpus[i]);
+        let key = [seq.clone(), t35(0), toy_frame(0, true, 0, None, None)].concat();
+        let (hidden, shown) = (toy_inter(false, false, 4), toy_inter(false, true, 0));
+        let mut c = toy(&seq, 0, &key);
+        c.colr = (9, 18, 9, false);
+        c.dvvc = Some(bx(b"dvvC", &crate::dolby::dvvc(1)));
+        let (first, second) = (
+            [t35(1), hidden.clone(), shown.clone()].concat(),
+            [t35(2), show_existing(2)].concat(),
+        );
+        c.samples[1] = (first, 20, INTER);
+        c.samples[2] = (second, 20, UNREFERENCED);
+        let a = go(&src, &write(&src, &c)).unwrap();
+        assert!(a.frames.ran && a.frames.pass, "{a:?}");
+        assert_eq!(a.metadata, ok(0, -1));
+        c.samples[1].0 = [hidden, t35(1), shown].concat();
+        let a = go(&src, &write(&src, &c)).unwrap();
+        assert_eq!(a.frames, fails(128, 1));
+        assert_eq!(a.metadata, ok(0, -1));
     }
 
     #[test]
