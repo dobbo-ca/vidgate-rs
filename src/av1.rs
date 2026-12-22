@@ -76,8 +76,9 @@ pub struct Av1 {
     /// key frame; 3 a `show_existing_frame` of a key or intra-only frame; 4 a unit without
     /// exactly one shown frame; 5 the own OBU walk fails; 6 the own walk's frame or metadata
     /// OBU count differs from the reader's; 7 a metadata OBU before the sequence header of its
-    /// unit, before a hidden frame (common decoders attach it to that frame) or after the
-    /// shown frame's frame or frame header OBU; 8 the first unit has no sequence header.
+    /// unit, before or inside a hidden frame (common decoders attach it to that frame), inside
+    /// any frame, or after the shown frame's frame or frame header OBU; 8 the first unit has no
+    /// sequence header.
     pub frames: Check,
     /// The sample flags. Bits: 0 no fragment flags; 1 the sync bit; 2 `sample_depends_on`;
     /// 3 `sample_is_depended_on`; 4 another flag bit set.
@@ -1005,7 +1006,8 @@ struct Obus {
     /// The bytes of the `OBU_FRAME`, `OBU_FRAME_HEADER`, `OBU_TILE_GROUP` and `OBU_METADATA`
     /// OBUs, headers included (`CompressedSize` plus 128, AV1 Annex A.3).
     bytes: u64,
-    /// Every metadata OBU comes after the sequence header OBU when the sample has one.
+    /// Every metadata OBU comes after the sequence header OBU when the sample has one, and none
+    /// is inside a frame (between a frame header OBU and its tile group OBUs).
     placed: bool,
     /// The frame and frame header OBUs before the first metadata OBU (0 without one).
     meta_first: usize,
@@ -1024,7 +1026,8 @@ fn obus(data: &[u8], mut meta: impl FnMut(&[u8])) -> Obus {
         meta_first: 0,
         meta_last: 0,
     };
-    let mut pos = 0usize;
+    // A metadata OBU seen since the last frame or frame header OBU.
+    let (mut pos, mut loose) = (0usize, false);
     while let Some(&h) = data.get(pos) {
         let start = pos;
         pos = pos.saturating_add(if h & 0x04 != 0 { 2 } else { 1 });
@@ -1056,9 +1059,17 @@ fn obus(data: &[u8], mut meta: impl FnMut(&[u8])) -> Obus {
             OBU_FRAME_HEADER | OBU_FRAME => {
                 o.frames += 1;
                 o.bytes = o.bytes.saturating_add(len);
+                loose = false;
             }
-            OBU_TILE_GROUP => o.bytes = o.bytes.saturating_add(len),
+            OBU_TILE_GROUP => {
+                // A metadata OBU between a frame header and its tile group is inside that frame.
+                if loose {
+                    o.placed = false;
+                }
+                o.bytes = o.bytes.saturating_add(len);
+            }
             OBU_METADATA => {
+                loose = true;
                 if o.metadata == 0 {
                     o.meta_first = o.frames;
                 }
@@ -2756,6 +2767,10 @@ pub(crate) mod tests {
         assert!(walk(&[&meta[..], &s[h..]].concat()).placed);
         let two = walk(&[&meta[..], &s[h..], &meta[..]].concat());
         assert_eq!((two.meta_first, two.meta_last), (0, 1));
+        // Between a frame header OBU and its tile group it is inside that frame.
+        let (fh, tg) = (obu(OBU_FRAME_HEADER, &[0]), obu(OBU_TILE_GROUP, &[0]));
+        assert!(!walk(&[&fh[..], &meta[..], &tg[..]].concat()).placed);
+        assert!(walk(&[&meta[..], &fh[..], &tg[..]].concat()).placed);
         // A size past the sample, a truncated LEB128, padding and tile list OBUs.
         assert!(!walk(&s[..s.len() - 1]).ok);
         assert!(!walk(&[0x32, 0x80]).ok);
