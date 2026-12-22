@@ -167,7 +167,7 @@ chroma depths, or another depth: `Unsupported(ChromaOrDepth)`; another cropped s
 | 4 | a unit without exactly one shown frame |
 | 5 | the own OBU walk fails: an OBU past the sample, a truncated LEB128, or an OBU other than a sequence header, frame header, tile group, metadata, frame or redundant frame header (a temporal delimiter, a tile list, padding) |
 | 6 | the own walk's frame or metadata OBU count differs from the reader's |
-| 7 | a metadata OBU after the first frame or frame header OBU of its sample, or before the sequence header OBU of a sample that has one (a sample without one may carry metadata OBUs before its frame) |
+| 7 | a metadata OBU before the sequence header OBU of a sample that has one, before a hidden frame's frame or frame header OBU (`show_frame` 0, `show_existing_frame` 0), or after the shown frame's (the one frame header that shows a frame); a sample without a hidden frame carries its metadata OBUs before its first frame header, as before. Reason (accepted in review): AV1 7.5 lets metadata OBUs appear in any order in a temporal unit, but common decoders (libdav1d) attach metadata to the next frame they decode, so metadata before a hidden frame goes to that frame and the shown frame loses it. The gate's own decode gives every metadata OBU of a unit to its output frame, so the payload check alone does not catch that order. |
 | 8 | the first sample has no sequence header OBU |
 
 **`flags`**: the fragment sample flags (ISO/IEC 14496-12 8.8.3.1) against the unit.
@@ -424,6 +424,8 @@ from av1-rs encodes at 32x24, or from hand-written sequence and frame headers:
 - Inter copies, coded by av1-rs's video encoder (the dev-dependency feature `unstable-video`):
   `inter_copy_passes` (key units with the sequence header and inter units without it, both
   with the MDCV and CLL, pass every check); `late_metadata_on_an_inter_unit` (`frames` bit 7);
+  `hidden_inter_units_dolby_vision` (a T.35 between the hidden and the shown frame passes; before
+  the hidden frame, after the shown frame or after a `show_existing_frame` fails `frames` bit 7);
   `persisting_change_on_an_inter_unit` (a CLL repeat on an inter unit passes, a changed CLL
   fails `metadata` bit 1).
 - The profile rule (Main Intra, Main 10 Intra, `lower_bit_rate` either, Main 12 Intra and Main

@@ -75,9 +75,9 @@ pub struct Av1 {
     /// The frame structure. Bits: 0 the reader refuses a unit; 1 a switch frame; 2 a hidden
     /// key frame; 3 a `show_existing_frame` of a key or intra-only frame; 4 a unit without
     /// exactly one shown frame; 5 the own OBU walk fails; 6 the own walk's frame or metadata
-    /// OBU count differs from the reader's; 7 a metadata OBU after the first frame or frame
-    /// header OBU or before the sequence header of its unit; 8 the first unit has no sequence
-    /// header.
+    /// OBU count differs from the reader's; 7 a metadata OBU before the sequence header of its
+    /// unit, before a hidden frame (common decoders attach it to that frame) or after the
+    /// shown frame's frame or frame header OBU; 8 the first unit has no sequence header.
     pub frames: Check,
     /// The sample flags. Bits: 0 no fragment flags; 1 the sync bit; 2 `sample_depends_on`;
     /// 3 `sample_is_depended_on`; 4 another flag bit set.
@@ -899,9 +899,23 @@ impl Walk<'_> {
         if o.frames != u.frames.len() || o.metadata != u.metadata.len() {
             self.frames.fail(6, at);
         }
+        if o.metadata > 0 && !metadata_placed(u, o) {
+            self.frames.fail(7, at);
+        }
         fail_mask(&mut self.flags, flag_bits(flags, u), at);
         unit_of(u, o.bytes)
     }
+}
+
+/// Every metadata OBU of the walk `o` of `u` comes after the last frame header with
+/// `show_frame` 0 (and `show_existing_frame` 0) and before the first other one, the frame the
+/// unit shows: metadata before a hidden frame is attached to it by common decoders, so the
+/// shown frame would lose it. Without a hidden frame, before the first frame header.
+fn metadata_placed(u: &UnitFacts, o: &Obus) -> bool {
+    let hidden = |f: &FrameFacts| !f.info.show_existing_frame && !f.info.show_frame;
+    let after = u.frames.iter().rposition(hidden).map_or(0, |i| i + 1);
+    let before = u.frames.iter().position(|f| !hidden(f));
+    after <= o.meta_first && before.is_none_or(|b| o.meta_last <= b)
 }
 
 /// `frames` bits 2 to 4 of a unit.
@@ -991,9 +1005,12 @@ struct Obus {
     /// The bytes of the `OBU_FRAME`, `OBU_FRAME_HEADER`, `OBU_TILE_GROUP` and `OBU_METADATA`
     /// OBUs, headers included (`CompressedSize` plus 128, AV1 Annex A.3).
     bytes: u64,
-    /// Every metadata OBU comes before the first frame or frame header OBU, and
-    /// after the sequence header OBU when the sample has one.
+    /// Every metadata OBU comes after the sequence header OBU when the sample has one.
     placed: bool,
+    /// The frame and frame header OBUs before the first metadata OBU (0 without one).
+    meta_first: usize,
+    /// The frame and frame header OBUs before the last metadata OBU (0 without one).
+    meta_last: usize,
 }
 
 /// The own walk of `data`; `meta` gets the payload of each metadata OBU, in order.
@@ -1004,8 +1021,10 @@ fn obus(data: &[u8], mut meta: impl FnMut(&[u8])) -> Obus {
         metadata: 0,
         bytes: 0,
         placed: true,
+        meta_first: 0,
+        meta_last: 0,
     };
-    let (mut pos, mut frame) = (0usize, false);
+    let mut pos = 0usize;
     while let Some(&h) = data.get(pos) {
         let start = pos;
         pos = pos.saturating_add(if h & 0x04 != 0 { 2 } else { 1 });
@@ -1036,17 +1055,17 @@ fn obus(data: &[u8], mut meta: impl FnMut(&[u8])) -> Obus {
             }
             OBU_FRAME_HEADER | OBU_FRAME => {
                 o.frames += 1;
-                frame = true;
                 o.bytes = o.bytes.saturating_add(len);
             }
             OBU_TILE_GROUP => o.bytes = o.bytes.saturating_add(len),
             OBU_METADATA => {
+                if o.metadata == 0 {
+                    o.meta_first = o.frames;
+                }
+                o.meta_last = o.frames;
                 o.metadata += 1;
                 o.bytes = o.bytes.saturating_add(len);
                 meta(data.get(pos..end).unwrap_or_default());
-                if frame {
-                    o.placed = false;
-                }
             }
             OBU_REDUNDANT_FRAME_HEADER => {}
             _ => o.ok = false,
@@ -2661,9 +2680,10 @@ pub(crate) mod tests {
     }
 
     /// A Dolby Vision copy whose unit 1 is a hidden inter frame and a shown one, and unit 2 a
-    /// `show_existing_frame`, with the T.35 OBU of each unit before its first frame header,
-    /// passes `frames` and `metadata`; the OBU between the two frames of unit 1 fails `frames`
-    /// bit 7.
+    /// `show_existing_frame`, with unit 1's T.35 OBU between its hidden and its shown frame and
+    /// unit 2's before its frame header, passes `frames` and `metadata`. Unit 1's T.35 before
+    /// the hidden frame (common decoders attach it to that frame) or after the shown frame
+    /// fails `frames` bit 7; so does unit 2's after its `show_existing_frame`.
     #[test]
     fn hidden_inter_units_dolby_vision() {
         let rpus = [dm_rpu(1, None), dm_rpu(0, None), dm_rpu(0, None)];
@@ -2676,7 +2696,7 @@ pub(crate) mod tests {
         c.colr = (9, 18, 9, false);
         c.dvvc = Some(bx(b"dvvC", &crate::dolby::dvvc(1)));
         let (first, second) = (
-            [t35(1), hidden.clone(), shown.clone()].concat(),
+            [hidden.clone(), t35(1), shown.clone()].concat(),
             [t35(2), show_existing(2)].concat(),
         );
         c.samples[1] = (first, 20, INTER);
@@ -2684,10 +2704,19 @@ pub(crate) mod tests {
         let a = go(&src, &write(&src, &c)).unwrap();
         assert!(a.frames.ran && a.frames.pass, "{a:?}");
         assert_eq!(a.metadata, ok(0, -1));
+        for bad in [
+            [t35(1), hidden.clone(), shown.clone()].concat(),
+            [hidden.clone(), shown.clone(), t35(1)].concat(),
+        ] {
+            c.samples[1].0 = bad;
+            let a = go(&src, &write(&src, &c)).unwrap();
+            assert_eq!(a.frames, fails(128, 1));
+            assert_eq!(a.metadata, ok(0, -1));
+        }
         c.samples[1].0 = [hidden, t35(1), shown].concat();
+        c.samples[2].0 = [show_existing(2), t35(2)].concat();
         let a = go(&src, &write(&src, &c)).unwrap();
-        assert_eq!(a.frames, fails(128, 1));
-        assert_eq!(a.metadata, ok(0, -1));
+        assert_eq!(a.frames, fails(128, 2));
     }
 
     #[test]
@@ -2702,6 +2731,8 @@ pub(crate) mod tests {
             metadata: 0,
             bytes: (s.len() - h) as u64,
             placed: true,
+            meta_first: 0,
+            meta_last: 0,
         };
         assert_eq!(o, frame);
         // A metadata OBU between the sequence header and the frame counts and is placed.
@@ -2716,12 +2747,15 @@ pub(crate) mod tests {
         let mut payloads = Vec::new();
         obus(&with, |p| payloads.push(p.to_vec()));
         assert_eq!(payloads, [vec![6, 1, 2, 3, 0x80]]);
-        // Before the sequence header or after the frame it is not placed.
+        // Before the sequence header it is not placed; after the frame it counts that frame
+        // (`metadata_placed` then refuses it).
         assert!(!walk(&[&meta[..], s].concat()).placed);
-        assert!(!walk(&[s, &meta[..]].concat()).placed);
+        let late = walk(&[s, &meta[..]].concat());
+        assert_eq!((late.placed, late.meta_first, late.meta_last), (true, 1, 1));
         // A sample without a sequence header (an inter unit) may carry metadata before its frame.
         assert!(walk(&[&meta[..], &s[h..]].concat()).placed);
-        assert!(!walk(&[&s[h..], &meta[..]].concat()).placed);
+        let two = walk(&[&meta[..], &s[h..], &meta[..]].concat());
+        assert_eq!((two.meta_first, two.meta_last), (0, 1));
         // A size past the sample, a truncated LEB128, padding and tile list OBUs.
         assert!(!walk(&s[..s.len() - 1]).ok);
         assert!(!walk(&[0x32, 0x80]).ok);
