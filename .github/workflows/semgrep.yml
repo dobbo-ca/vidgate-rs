@@ -1,0 +1,18 @@
+# Semgrep OSS, fails only on new findings. Steps live in dobbo-ca/.github.
+name: semgrep
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: semgrep-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  semgrep:
+    uses: dobbo-ca/.github/.github/workflows/semgrep.yml@c8a24252c97940afd3e2a3d95f56a2502283ce83
