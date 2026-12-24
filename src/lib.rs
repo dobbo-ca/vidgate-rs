@@ -116,12 +116,12 @@ pub struct Params {
 }
 
 impl Default for Params {
-    /// Short side at most 1080, at most 30 frames per second, quality 85, first try.
+    /// Short side at most 1080, at most 30 frames per second, quality 75, first try.
     fn default() -> Self {
         Params {
             short_side_cap: Some(1080),
             full_frame_rate: false,
-            q: 85,
+            q: 75,
             r: 0,
         }
     }
