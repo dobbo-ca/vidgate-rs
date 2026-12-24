@@ -13,7 +13,10 @@ RUN mkdir src tests && touch src/lib.rs tests/census.rs tests/entry.rs tests/cop
 ENV CARGO_NET_OFFLINE=true
 
 FROM toolchain AS src
-COPY . .
+COPY rust-toolchain.toml ./
+COPY src/ src/
+COPY examples/ examples/
+COPY tests/ tests/
 
 # The checks run in the build, so a red check fails the build; a rerun of the same source is a
 # BuildKit cache hit. The target dir is a cache mount, shared by every branch: sharing=locked lets
@@ -25,9 +28,9 @@ RUN cargo fmt --check && cargo fmt --check --manifest-path tests/fuzz/Cargo.toml
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo clippy --locked --all-targets --all-features -- -D warnings
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
-    find src examples tests -type f -exec touch {} + && cargo test --locked
-# The peak heap of the copy decode again, with its output shown: the log carries the peak, the part
-# and the spare (tests/decode_peak.rs). The target dir builds the dev profile, where av1 is
+    find src examples tests -type f -exec touch {} + && cargo test --locked -- --skip decode_peak
+# The peak heap of the copy decode, skipped above, with its output shown: the log carries the peak,
+# the part and the spare (tests/decode_peak.rs). The target dir builds the dev profile, where av1 is
 # optimised ([profile.dev.package.av1]).
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo test --locked --test decode_peak -- --nocapture --test-threads=1
@@ -131,7 +134,8 @@ RUN sh /work/make.sh /fixtures
 # Real copies: vidcopy-rs's pipeline tests at a pinned commit encode the fixtures to fragmented
 # AV1 MP4 copies (Dolby Vision 8.4 sources to AV1 Dolby Vision 10.4 included) and keep every
 # checked copy in /copies. This stage only makes files; vidgate has
-# no Cargo dependency on vidcopy-rs.
+# no Cargo dependency on vidcopy-rs. The skipped tests write no copy, and vidcopy-rs's own CI runs
+# them: check the list again when the pin moves.
 FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS copies
 RUN git clone -q https://github.com/dobbo-ca/vidcopy-rs.git /vidcopy \
     && git -C /vidcopy checkout -q 3abb953f32357289850f0a2c7e5b2c8150ffd264 \
@@ -142,7 +146,7 @@ COPY --from=fixtures /fixtures /fixtures
 ENV VIDCOPY_FIXTURES=/fixtures VIDCOPY_OUT=/copies
 RUN --mount=type=cache,id=vidgate-copies-target,sharing=locked,target=/vidcopy/target \
     find src tests -type f -exec touch {} + \
-    && cargo test --release --locked --offline --features fixtures --test pipeline
+    && cargo test --release --locked --offline --features fixtures --test pipeline -- --skip encode_with_knobs --skip key_frame_at_every_fragment_start --skip peak_heap_does_not_grow_with_length --skip pre_check_inputs --skip keep_original_under_20_percent --skip copy_reports_its_bytes --skip encode_share_at_2184x1080
 
 # dav1d's output for every copy (tests/copies.rs, copies_match_dav1d): ffmpeg 5.1.3 decodes with
 # libdav1d, film grain off, to raw planar 4:2:0 in the pixel format of the stream (yuv420p for 8

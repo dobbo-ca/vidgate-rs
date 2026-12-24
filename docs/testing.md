@@ -7,8 +7,9 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
   separately from the pipeline) and that no file under `src/` other than `src/dovi_carry.rs`
   names the `dovi` crate (`dovi::`, `dovi as`, `extern crate dovi`), then runs
-  `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`,
-  `tests/decode_peak.rs` again with `--nocapture` (its peak lines), and the unit tests again with
+  `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`
+  (which skips the two `decode_peak` tests),
+  `tests/decode_peak.rs` with `--nocapture` (its peak lines), and the unit tests again with
   `VIDGATE_SIMD=scalar` (the scalar SHA-256 kernel and scalar SSIMULACRA2).
 - `arm64` installs the toolchain of `rust-toolchain.toml` with rustup and runs the unit tests
   natively on arm64 (the aarch64 SHA2 kernel and the NEON SSIMULACRA2 kernels), then again
