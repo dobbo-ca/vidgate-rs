@@ -555,8 +555,9 @@ fn codecs<R: Read + Seek>(
                     };
                     boxes::push(&mut audio, s, budget)?;
                 }
-                // Apple Positional Audio has no string here: a client plays the AAC track, and
-                // its string is the one to test. `tracks` compares the entry byte for byte.
+                // Apple Positional Audio has no string here. The copy keeps the source's track
+                // flags and order, and Chromium Media Source rejects a file with an `apac`
+                // track. `tracks` compares the entry byte for byte.
                 (b"soun", b"apac") => {}
                 _ => return Err(Error::Malformed),
             }

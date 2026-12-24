@@ -62,7 +62,7 @@ source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=9f8248ccb47f7ef1ec8ac12
 [[package]]
 name = "isobmff"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=b68e9efa84c3718b09e1150de2719ed21e8e308c#b68e9efa84c3718b09e1150de2719ed21e8e308c"
+source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=5e7ba39eb940742dd7438f2464e85f979fe1fa78#5e7ba39eb940742dd7438f2464e85f979fe1fa78"
 
 [[package]]
 name = "rayon"
@@ -91,7 +91,7 @@ dependencies = [
  "av1",
  "dovi",
  "hevc",
- "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=b68e9efa84c3718b09e1150de2719ed21e8e308c)",
+ "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=5e7ba39eb940742dd7438f2464e85f979fe1fa78)",
  "yuvscale",
 ]
 

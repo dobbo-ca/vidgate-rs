@@ -160,7 +160,8 @@ The RFC 6381 `codecs` strings of the copy, read with the crate's own box reader 
   payload bytes cannot be read. Without a `dvvC` there is no Dolby Vision string (`null`). The
   `av01` string stays the first one.
 - **Audio**, one string per `mp4a` audio track, in track order. An `apac` entry (Apple
-  Positional Audio Codec) gives no string: a client plays the AAC track. For an `mp4a` entry (version 0, whose `esds` is
+  Positional Audio Codec) gives no string. The copy keeps the source's track flags and order,
+  and Chromium Media Source rejects a file with an `apac` track, whatever the strings say. For an `mp4a` entry (version 0, whose `esds` is
   the first `esds` child after its 28 bytes of fields; an entry of version 1 or 2 is read from
   its rewrite as version 0, `docs/tracks.md`, source check 10). The
   `esds` holds an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; its optional
