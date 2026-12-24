@@ -20,11 +20,14 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
+      # Each job pulls the same base images; not all five at once.
+      max-parallel: 2
       matrix:
         target: [source, pair, record, ssimulacra2, rules]
     timeout-minutes: 90
     env:
-      MAX_TOTAL_TIME: ${{ inputs.max_total_time || (github.event_name == 'pull_request' && '120') || '600' }}
+      # record's saved corpus alone takes most of 120 s to run once.
+      MAX_TOTAL_TIME: ${{ inputs.max_total_time || (github.event_name == 'pull_request' && (matrix.target == 'record' && '300' || '120')) || '600' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false, persist-credentials: false }
@@ -53,21 +56,52 @@ jobs:
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       # docker create + start, not a RUN layer: a BuildKit cache hit would skip the fuzzing.
       # Seeds: tests/fuzz/seeds, made in the image build; new inputs go to the first corpus dir.
-      - run: |
+      # On main, a run that passes then minimises the corpus (cmin is libFuzzer -merge=1), so the
+      # saved corpus does not grow with inputs that add no coverage.
+      # The seconds from the start to INITED (every saved input and seed run once) and the run
+      # counts go to the job summary: a target whose corpus fills MAX_TOTAL_TIME mutates nothing,
+      # and stays green.
+      - shell: bash
+        env:
+          MERGE: ${{ github.ref == 'refs/heads/main' && '1' || '' }}
+        run: |
           mkdir -p corpus/${{ matrix.target }}
-          docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} vidgate-rs-fuzz:local \
-            sh -c 'echo "corpus seeds $TARGET: $(ls tests/fuzz/seeds/$TARGET | wc -l)" && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds/$TARGET -- -max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512'
+          docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} -e MERGE vidgate-rs-fuzz:local \
+            sh -c 'echo "corpus seeds $TARGET: $(ls tests/fuzz/seeds/$TARGET | wc -l)" && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds/$TARGET -- -max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512 && if [ -n "$MERGE" ]; then cargo +nightly fuzz cmin --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET -- -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512; fi'
           docker cp corpus fuzz:/src/tests/fuzz/
-          docker start -a fuzz
-      - if: failure()
+          start=$EPOCHSECONDS
+          docker start -a fuzz 2>&1 | while IFS= read -r l; do
+            printf '%s\n' "$l"
+            case $l in
+              *INITED*) echo "$((EPOCHSECONDS - start)) ${l%%[[:space:]]*}" > init.txt ;;
+              Done\ *\ runs\ in*) echo "$l" > done.txt ;;
+            esac
+          done
+      - if: always()
+        shell: bash
+        env:
+          T: ${{ matrix.target }}
+        run: |
+          if read -r s n < init.txt 2>/dev/null; then
+            n=${n#\#} d=$(cut -d' ' -f2 done.txt 2>/dev/null)
+            m=?; [ -z "$d" ] || m=$((d - n))
+            line="$T: corpus and seeds run once (INITED) after $s s at run $n; then $m mutation runs ($MAX_TOTAL_TIME s in all)"
+            [ $((2 * s)) -lt "$MAX_TOTAL_TIME" ] || echo "::warning title=Slow corpus::$line"
+          else
+            line="$T: INITED not reached in $MAX_TOTAL_TIME s (the corpus and seeds did not all run)"
+            echo "::warning title=Slow corpus::$line"
+          fi
+          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: failure() || cancelled()
         run: docker cp fuzz:/src/tests/fuzz/artifacts/${{ matrix.target }} ./crashers
-      - if: failure()
+      - if: failure() || cancelled()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: crashers-${{ matrix.target }}
           path: crashers
       - if: always()
-        run: docker cp fuzz:/src/tests/fuzz/corpus/${{ matrix.target }}/. corpus/${{ matrix.target }}/ || true
+        # Replaces the restored corpus: copying over it would keep what the minimise step dropped.
+        run: docker cp fuzz:/src/tests/fuzz/corpus/${{ matrix.target }} ./kept && rm -rf corpus/${{ matrix.target }} && mv kept corpus/${{ matrix.target }} || true
       - if: always()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

@@ -2,8 +2,8 @@
 
 use vidgate::{Limits, Params};
 
-/// Far below the `-malloc_limit_mb=512` of the fuzz run, so an allocation outside the limits is a
-/// crash.
+/// Half the `-malloc_limit_mb=512` of the fuzz run: a single allocation over 512 MiB is a crash.
+/// One over this limit and under that is not caught.
 pub const LIMITS: Limits = Limits::new(256 << 20);
 
 /// Splits `data` into the parameters, the source and the copy: an options byte (bit 0 full frame
