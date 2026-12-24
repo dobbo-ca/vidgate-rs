@@ -2610,6 +2610,34 @@ mod tests {
         );
     }
 
+    /// An `apac` audio track (its entry made up here: the gate reads nothing in it) is compared
+    /// as the AAC one, its entry byte for byte.
+    #[test]
+    fn apac_entry_compared() {
+        let body = [
+            &[0, 0, 0, 0, 0, 0, 0, 1][..],
+            &[0; 20],
+            &bx(b"dapa", &[1; 8]),
+        ]
+        .concat();
+        let a = Timed {
+            entry: bx(b"apac", &body),
+            ..audio()
+        };
+        let src = src_of(&video(&kids()), &video_extra(), &a, &audio_extra());
+        let good = copy(&src);
+        let t = go(&src, &good).unwrap();
+        assert!(t.tracks.pass && t.samples.pass && t.metadata.pass);
+        assert!(t.unequal.is_empty());
+        let mut c = good.clone();
+        let p = find(&c, b"dapa", 0);
+        c[p + 4] ^= 1;
+        let t = go(&src, &c).unwrap();
+        let paths: Vec<String> = t.unequal.iter().map(ToString::to_string).collect();
+        assert_eq!(paths, ["moov/trak@2/mdia/minf/stbl/stsd#0"]);
+        assert!(!t.metadata.pass);
+    }
+
     #[test]
     fn source_errors() {
         let good = copy(&source());
