@@ -21,7 +21,7 @@ COPY . .
 # that another branch wrote earlier (a cached artifact newer than the copied files would count as
 # fresh and cargo would build stale code).
 FROM src AS ci
-RUN cargo fmt --check
+RUN cargo fmt --check && cargo fmt --check --manifest-path tests/fuzz/Cargo.toml
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo clippy --locked --all-targets --all-features -- -D warnings
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
@@ -249,3 +249,38 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
 FROM scratch AS cost-inputs
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies
+
+# Fuzzing (fuzz.yml): nightly and cargo-fuzz, with the targets built into the image. The workflow
+# runs it with `docker create` + `docker start`, so a BuildKit cache hit cannot skip the fuzzing.
+FROM toolchain AS fuzz-tools
+ENV CARGO_NET_OFFLINE=false
+RUN rustup toolchain install nightly --profile minimal \
+    && cargo install cargo-fuzz --locked --version 0.13.1
+
+# Seeds, from the fixtures and the copies made of them, the small ones only (the large ones take
+# too long to decode under ASan): each fixture for `source`, and for `pair` and `record` each copy
+# with its source (tests/fuzz/common.rs, pair).
+FROM fuzz-tools AS fuzz
+COPY . .
+RUN cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml
+ENV CARGO_NET_OFFLINE=true
+COPY --from=fixtures /fixtures /fixtures
+COPY --from=copies /copies /copies
+RUN set -eu; \
+    s=tests/fuzz/seeds; \
+    mkdir -p $s/source $s/pair $s/record $s/ssimulacra2 $s/rules; \
+    find /fixtures -type f \( -name '*.mov' -o -name '*.mp4' \) -size -200k -exec cp {} $s/source/ \; ; \
+    for copy in /copies/*.av1.mp4; do \
+      name=$(basename "$copy" .av1.mp4); \
+      for src in "/fixtures/$name.mov" "/fixtures/$name.mp4"; do \
+        [ -f "$src" ] || continue; \
+        n=$(stat -c %s "$src"); \
+        [ $((n + $(stat -c %s "$copy"))) -lt 204800 ] || continue; \
+        { printf '\000'; \
+          for bits in 0 8 16 24; do printf "\\$(printf %o $(((n >> bits) & 255)))"; done; \
+          cat "$src" "$copy"; } > "$s/pair/$name"; \
+      done; \
+    done; \
+    cp $s/pair/* $s/record/; \
+    ls -l $s/source $s/pair
+RUN cargo +nightly fuzz build --fuzz-dir tests/fuzz
