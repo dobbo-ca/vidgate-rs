@@ -11,7 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 vidgate = { path = "../.." }
 # The same rev as vidgate's, for `Extent`.
-isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a" }
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "2cf031163211ab7c254b9a5c5db89a2a4ba73bf5" }
 
 # Not part of the root package: only this crate may depend on libfuzzer-sys.
 [workspace]
