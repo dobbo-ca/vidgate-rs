@@ -170,7 +170,7 @@ Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the ce
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
 commit `3abb953f32357289850f0a2c7e5b2c8150ffd264` (later than the fixture recipe's, with the same
 `make.sh` and `SHA256SUMS`; it builds with its own `Cargo.lock`) and
-runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
+runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies` (all but seven that write no copy), so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
 
