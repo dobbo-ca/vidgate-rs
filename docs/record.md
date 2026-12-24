@@ -17,7 +17,7 @@ pub struct Params {
     pub q: u8,                       // the AV1 quality the encoder started from, 0..=100
     pub r: u32,                      // the gate retry number, 0..=2
 }
-impl Default for Params // Some(1080), false, 85, 0
+impl Default for Params // Some(1080), false, 75, 0
 
 pub struct Record {
     pub rendition: Rendition,        // Av1
@@ -187,7 +187,7 @@ hundredths of a score.
 
 ```text
 {"v":1,"rendition":"av1",
- "params":{"short_side_cap":360|null,"full_frame_rate":false,"q":85,"r":0},
+ "params":{"short_side_cap":360|null,"full_frame_rate":false,"q":75,"r":0},
  "source":{"sha256":"<64 hex>","size":N},"copy":{"sha256":"<64 hex>","size":N},
  "pass":false,
  "rate":{"class":"at-most-30"|"cfr"|"vfr-above-30","sn":N|null,"sd":N|null,

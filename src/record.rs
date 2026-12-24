@@ -1479,7 +1479,7 @@ mod tests {
             .concat();
         let parts: [&str; 21] = [
             "{\"v\":1,\"rendition\":\"av1\",",
-            "\"params\":{\"short_side_cap\":360,\"full_frame_rate\":false,\"q\":85,\"r\":0},",
+            "\"params\":{\"short_side_cap\":360,\"full_frame_rate\":false,\"q\":75,\"r\":0},",
             &format!(
                 "\"source\":{{\"sha256\":\"{}\",\"size\":1000}},",
                 "ab".repeat(32)
