@@ -1,0 +1,52 @@
+[package]
+name = "vidgate-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vidgate = { path = "../.." }
+# The same rev as vidgate's, for `Extent`.
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a" }
+
+# Not part of the root package: only this crate may depend on libfuzzer-sys.
+[workspace]
+
+[[bin]]
+name = "source"
+path = "fuzz_targets/source.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pair"
+path = "fuzz_targets/pair.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record"
+path = "fuzz_targets/record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssimulacra2"
+path = "fuzz_targets/ssimulacra2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
+test = false
+doc = false
+bench = false

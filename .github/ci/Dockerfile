@@ -3,9 +3,9 @@
 # dependencies pinned by rev in public GitHub repos (yuvscale-rs brings rayon from crates.io,
 # pinned by the lockfile). They are fetched in their own layer from the manifest and lockfile
 # alone, so only a change to those fetches again; every later step runs offline.
-# The base images are the Docker Official Images, by digest, from Amazon ECR Public: CI does not pull
-# them from Docker Hub.
-FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS toolchain
+# The base images are the Docker Official Images, by digest, from mirror.gcr.io, a cache of Docker
+# Hub: CI does not pull them from Docker Hub.
+FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS toolchain
 RUN rustup component add rustfmt clippy
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -21,7 +21,7 @@ COPY . .
 # that another branch wrote earlier (a cached artifact newer than the copied files would count as
 # fresh and cargo would build stale code).
 FROM src AS ci
-RUN cargo fmt --check
+RUN cargo fmt --check && cargo fmt --check --manifest-path tests/fuzz/Cargo.toml
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
     find src examples tests -type f -exec touch {} + && cargo clippy --locked --all-targets --all-features -- -D warnings
 RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
@@ -45,7 +45,7 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
 # for the build architecture, checked by SHA-256. CI only: it makes the Dolby Vision fixtures and is
 # never linked into the crate. The binary is found by name, at the tarball root or in a directory.
 # The same stage as vidcopy-rs's, on the same Rust image by digest.
-FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS dovi-tool
+FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS dovi-tool
 ARG TARGETARCH
 RUN set -eu; \
     case "$TARGETARCH" in \
@@ -65,7 +65,7 @@ RUN set -eu; \
 # The image tools, pinned: the Debian 12.0 image with apt on the snapshot of the 12.0 release, so
 # ffmpeg (5.1.3) and x265 (3.5) never move (tests/oracle/run.sh and the fixtures), and dovi_tool
 # 2.3.4 (the Dolby Vision fixtures of the recipe below).
-FROM public.ecr.aws/docker/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS fixture-tools
+FROM mirror.gcr.io/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS fixture-tools
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
         > /etc/apt/sources.list \
@@ -80,7 +80,7 @@ COPY --from=dovi-tool /usr/local/bin/dovi_tool /usr/local/bin/dovi_tool
 # build is plain x86-64 (no -march), as docs/ssimulacra2.md assumes: Highway picks its AVX2 code
 # at run time and the scalar C++ is not contracted to FMA. The build tools come from the same
 # Debian snapshot as ffmpeg.
-FROM public.ecr.aws/docker/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS ssimulacra2
+FROM mirror.gcr.io/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS ssimulacra2
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
         > /etc/apt/sources.list \
@@ -115,7 +115,7 @@ COPY --from=oracle /report /
 # The fixture recipe of vidcopy-rs (tests/fixtures/make.sh and SHA256SUMS), fetched at a pinned
 # commit: a file fetch, not a Cargo dependency. vidgate runs the same script and checks the same
 # sums, so there is one recipe.
-FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS fixture-recipe
+FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS fixture-recipe
 RUN mkdir /recipe \
     && for f in make.sh SHA256SUMS; do \
          curl -fsSL -o "/recipe/$f" \
@@ -132,7 +132,7 @@ RUN sh /work/make.sh /fixtures
 # AV1 MP4 copies (Dolby Vision 8.4 sources to AV1 Dolby Vision 10.4 included) and keep every
 # checked copy in /copies. This stage only makes files; vidgate has
 # no Cargo dependency on vidcopy-rs.
-FROM public.ecr.aws/docker/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS copies
+FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS copies
 RUN git clone -q https://github.com/dobbo-ca/vidcopy-rs.git /vidcopy \
     && git -C /vidcopy checkout -q 3abb953f32357289850f0a2c7e5b2c8150ffd264 \
     && test "$(git -C /vidcopy rev-parse HEAD)" = 3abb953f32357289850f0a2c7e5b2c8150ffd264
@@ -193,7 +193,7 @@ RUN sh /work/colour.sh /colour
 # set, name, size and SHA-256, from hevc-rs's tests/parity/corpus.toml), unpacked to one directory
 # per stream. The server may refuse curl's default user agent and answers a burst of requests with
 # short error pages, so a short or failed fetch is retried after a growing pause.
-FROM public.ecr.aws/docker/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS conformance
+FROM mirror.gcr.io/library/debian:12.0-slim@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 AS conformance
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
         > /etc/apt/sources.list \
@@ -249,3 +249,38 @@ RUN --mount=type=cache,id=vidgate-target,sharing=locked,target=/src/target \
 FROM scratch AS cost-inputs
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies
+
+# Fuzzing (fuzz.yml): nightly and cargo-fuzz, with the targets built into the image. The workflow
+# runs it with `docker create` + `docker start`, so a BuildKit cache hit cannot skip the fuzzing.
+FROM toolchain AS fuzz-tools
+ENV CARGO_NET_OFFLINE=false
+RUN rustup toolchain install nightly --profile minimal \
+    && cargo install cargo-fuzz --locked --version 0.13.1
+
+# Seeds, from the fixtures and the copies made of them, the small ones only (the large ones take
+# too long to decode under ASan): each fixture for `source`, and for `pair` and `record` each copy
+# with its source (tests/fuzz/common.rs, pair).
+FROM fuzz-tools AS fuzz
+COPY . .
+RUN cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml
+ENV CARGO_NET_OFFLINE=true
+COPY --from=fixtures /fixtures /fixtures
+COPY --from=copies /copies /copies
+RUN set -eu; \
+    s=tests/fuzz/seeds; \
+    mkdir -p $s/source $s/pair $s/record $s/ssimulacra2 $s/rules; \
+    find /fixtures -type f \( -name '*.mov' -o -name '*.mp4' \) -size -200k -exec cp {} $s/source/ \; ; \
+    for copy in /copies/*.av1.mp4; do \
+      name=$(basename "$copy" .av1.mp4); \
+      for src in "/fixtures/$name.mov" "/fixtures/$name.mp4"; do \
+        [ -f "$src" ] || continue; \
+        n=$(stat -c %s "$src"); \
+        [ $((n + $(stat -c %s "$copy"))) -lt 204800 ] || continue; \
+        { printf '\000'; \
+          for bits in 0 8 16 24; do printf "\\$(printf %o $(((n >> bits) & 255)))"; done; \
+          cat "$src" "$copy"; } > "$s/pair/$name"; \
+      done; \
+    done; \
+    cp $s/pair/* $s/record/; \
+    ls -l $s/source $s/pair
+RUN cargo +nightly fuzz build --fuzz-dir tests/fuzz

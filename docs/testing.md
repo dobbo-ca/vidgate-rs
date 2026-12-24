@@ -390,3 +390,23 @@ A second line counts the exact pairs and the failed ones.
 above **0.001**. Why 0.001 and not 0.05 is explained under Tolerance in `docs/ssimulacra2.md`.
 The stage itself does not fail on a difference. The report (`oracle.txt`, `status`) is the build
 output, so a cache hit still prints it, and the workflow step fails on `status`.
+
+## Fuzzing (`tests/fuzz`, `fuzz.yml`)
+
+A cargo-fuzz crate, the only place that depends on `libfuzzer-sys`. Each target checks that the
+call returns: no panic, no hang (`-timeout=60`), no allocation above `-malloc_limit_mb=512`.
+
+| Target | Calls |
+|---|---|
+| `source` | `census::census`, `entry::source`, `entry::check`, `sha256::hash` |
+| `pair` | `tracks::check`, `timing::check`, `av1::check` on a source and a copy |
+| `record` | `check_av1` and `Record::to_json` |
+| `ssimulacra2` | `Ssimulacra2::new` and `score` |
+| `rules` | `rate::plan`, `timing::end`, `scale`, `level`, `dolby::t35` |
+
+`.github/workflows/fuzz.yml` runs 120 s per target on a pull request (300 s for `record`) and
+600 s weekly (and on dispatch, `max_total_time`). Seeds are made in the `fuzz` stage of
+`.github/ci/Dockerfile`; the grown corpus is kept in the Actions cache, minimised after a passing
+run on `main`, and crashing inputs are uploaded as artifacts. The job summary gives the time the
+corpus took to run once, with a warning from half of the run's time. A failed scheduled run opens
+an issue. Fuzzing runs in CI only.
