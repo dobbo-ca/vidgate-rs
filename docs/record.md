@@ -159,7 +159,8 @@ The RFC 6381 `codecs` strings of the copy, read with the crate's own box reader 
   of a Dolby Vision 8.4 source, whose `dvvC` `tracks.dolby` checks. A `dvvC` of fewer than 4
   payload bytes cannot be read. Without a `dvvC` there is no Dolby Vision string (`null`). The
   `av01` string stays the first one.
-- **Audio**, one string per audio track, in track order: an `mp4a` entry (version 0, whose `esds` is
+- **Audio**, one string per `mp4a` audio track, in track order. An `apac` entry (Apple
+  Positional Audio Codec) gives no string: a client plays the AAC track. For an `mp4a` entry (version 0, whose `esds` is
   the first `esds` child after its 28 bytes of fields; an entry of version 1 or 2 is read from
   its rewrite as version 0, `docs/tracks.md`, source check 10). The
   `esds` holds an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; its optional
@@ -173,7 +174,7 @@ The RFC 6381 `codecs` strings of the copy, read with the crate's own box reader 
 
 Any other case is `Malformed`, and so a `copy_readable` failure `[6, 1]` in the copy or an `Err`
 in the source's audio: no video track, a video entry other than `av01`, no `av1C`, one under 4
-bytes or with another first byte, an audio entry other than `mp4a`, no `esds`, a descriptor with
+bytes or with another first byte, an audio entry other than `mp4a` or `apac`, no `esds`, a descriptor with
 another tag, a size past its parent or of more than 4 bytes, an MPEG-4 audio `esds` without
 `DecoderSpecificInfo`, or an escaped object type without its second byte.
 The strings hold only letters, digits and `.`. Each is charged 16 bytes.

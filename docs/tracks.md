@@ -167,7 +167,8 @@ record's JSON as it is.
     others of its source checks, before the copy is read.
 11. The tracks after the video. The copy carries audio, timed metadata (handler `meta`, one
     `mebx` entry) and time code (handler `tmcd`, one `tmcd` entry) tracks byte for byte, after the
-    video track in the source's order, with the `tref` of every track. `av1::check` runs this
+    video track in the source's order, with the `tref` of every track. An audio track is `mp4a`
+    or `apac` (Apple Positional Audio Codec); an `apac` entry is not read. `av1::check` runs this
     rule after source check 10. For each track that is not video, in this order:
     1. A handler other than `soun`, `meta` and `tmcd`: `Unsupported(TrackType)`.
     2. A `meta` or `tmcd` track with other than one sample entry: `Unsupported(SampleEntryBox)`.

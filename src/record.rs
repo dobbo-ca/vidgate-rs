@@ -474,11 +474,12 @@ fn copy_steps<S: Read + Seek, C: Read + Seek>(
 }
 
 /// The codecs strings of a copy (`docs/record.md`, Codecs), read with the crate's own box reader
-/// from the `av1C` (and any `dvvC`) of the first video track and the `esds` of each audio track,
+/// from the `av1C` (and any `dvvC`) of the first video track and the `esds` of each `mp4a` track
+/// (an `apac` track has no string),
 /// each string charged to `budget`; with `copy` false, those of the audio tracks only, `video`
 /// left empty. [`Error::Malformed`] when a string cannot be read: no video track, a video entry
 /// other than `av01` or one without an `av1C` that starts with 0x81, a `dvvC` of fewer than 4
-/// payload bytes, an audio entry other than `mp4a`, or
+/// payload bytes, an audio entry other than `mp4a` or `apac`, or
 /// one without an `esds` of the descriptors below; or a missing `mdia`, `hdlr`, `minf`, `stbl`
 /// or `stsd` in a video or audio track.
 fn codecs<R: Read + Seek>(
@@ -554,6 +555,9 @@ fn codecs<R: Read + Seek>(
                     };
                     boxes::push(&mut audio, s, budget)?;
                 }
+                // Apple Positional Audio has no string here: a client plays the AAC track, and
+                // its string is the one to test. `tracks` compares the entry byte for byte.
+                (b"soun", b"apac") => {}
                 _ => return Err(Error::Malformed),
             }
         }
@@ -1130,6 +1134,27 @@ mod tests {
         // A channel count of 0 is not an entry the rule accepts: in the copy, a fault.
         entry[24..26].copy_from_slice(&[0, 0]);
         assert_eq!(codecs_of_entry(&entry), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn apac_has_no_codecs_string() {
+        let body = [
+            &[0, 0, 0, 0, 0, 0, 0, 1][..],
+            &[0; 20],
+            &esds(0x40, &[0x11, 0x90], false),
+        ]
+        .concat();
+        let traks = [
+            trak(1, b"vide", &av01(&[0x81, 0, 0, 0]), &[]),
+            trak(2, b"soun", &bx(b"mp4a", &body), &[]),
+            trak(3, b"soun", &bx(b"apac", &[0; 28]), &[]),
+        ];
+        let f = [bx(b"ftyp", b"iso6\0\0\0\0"), moov(&traks)].concat();
+        for copy in [true, false] {
+            let mut budget = L.max_alloc;
+            let c = codecs(&mut Cursor::new(&f), copy, &mut budget, &GO).unwrap();
+            assert_eq!(c.audio, ["mp4a.40.2"]);
+        }
     }
 
     #[test]
