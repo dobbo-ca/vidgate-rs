@@ -2,9 +2,9 @@
 //! sequence header, the colour, the frame size, the frame structure, the sample flags, the
 //! declared level, the AV1 Annex A limits with the byte-rate cap, the `btrt`, and the metadata
 //! OBUs against the source's SEI messages. The source facts come from its `hvcC` (hevc-rs
-//! `probe_hvcc`) and the crate's own SEI scan of its samples (`sei`); the copy is read with
-//! av1-rs's `HeaderReader` and with the crate's own OBU walk. A problem in the source is an
-//! `Err`; a problem in the copy is a failed [`Check`].
+//! `probe_hvcc`) or `avcC` (h264-rs `probe_avcc`) and the crate's own SEI scan of its samples
+//! (`sei`); the copy is read with av1-rs's `HeaderReader` and with the crate's own OBU walk. A
+//! problem in the source is an `Err`; a problem in the copy is a failed [`Check`].
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -22,7 +22,7 @@ use crate::mp4a;
 use crate::rate::{self, Gaps, Keep, Order};
 use crate::timing::{self, Fails, SKIPPED, int, movie};
 use crate::tracks::is_video;
-use crate::{Check, Error, Feature, Limits, Params, entry, other, scale, sei};
+use crate::{Check, Error, Feature, Limits, Params, avc, entry, other, scale, sei};
 
 const SAMPLE_ENTRY: Error = Error::Unsupported(Feature::SampleEntryBox);
 const CODEC: Error = Error::Unsupported(Feature::Codec);
@@ -150,6 +150,8 @@ pub(crate) struct Source {
     pub(crate) coded: (u32, u32),
     /// The copy's `chroma_sample_position`.
     pub(crate) position: u8,
+    /// An `avc1` source; else `hvc1` or `hev1`.
+    pub(crate) avc: bool,
 }
 
 /// Checks the AV1 bitstream of `copy` against `source` (`docs/av1.md`). `params` are the copy's
@@ -179,7 +181,8 @@ pub(crate) struct Source {
 /// Errors: first [`Error::InvalidParams`] for `params`; then, for the source, in this order:
 /// `Unsupported(VideoTrackCount)` for not exactly one video track;
 /// `Unsupported(SampleEntryBox)` for other than one sample entry;
-/// `Unsupported(Codec)` for an entry other than `hvc1` or `hev1` or without a parsed `hvcC`; the
+/// `Unsupported(Codec)` for an entry other than `hvc1`, `hev1` or `avc1`, or without its `hvcC`
+/// or `avcC`; for an `avc1` entry the errors and the order of `docs/av1.md`, H.264 sources; the
 /// hevc-rs probe of the `hvcC` (`Unsupported(ChromaOrDepth)` for 4:2:2, 4:4:4, a depth above 12
 /// or a range extension tool, [`Error::Malformed`] for invalid data, `Unsupported(Size)` for
 /// its size limits, `Unsupported(Codec)` for any other); `Unsupported(ChromaOrDepth)` for an
@@ -554,8 +557,8 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
 }
 
 /// The source checks (`docs/av1.md`, Errors), in order, and the SEI scan of the source samples
-/// that its `hvcC` starts (with `hashes`, see [`sei::Scan::new`]). `budget` is what is left of
-/// `max_alloc`. It also returns the `hvcC` payload.
+/// that its `hvcC` or `avcC` starts (with `hashes`, see [`sei::Scan::new`]; H.264 has no picture
+/// hash). `budget` is what is left of `max_alloc`. It also returns the `hvcC` or `avcC` payload.
 pub(crate) fn source_checks<R: Read + Seek>(
     r: &mut R,
     src: &Movie,
@@ -571,31 +574,44 @@ pub(crate) fn source_checks<R: Read + Seek>(
     let [entry] = video.entries.as_slice() else {
         return Err(SAMPLE_ENTRY);
     };
-    let hvcc = match (&entry.kind.0, entry.config().map(|p| &p.value)) {
-        (b"hvc1" | b"hev1", Some(PropValue::Hvcc(h))) => h.raw,
+    // An `hvc1` or `hev1` entry takes its `hvcC`, an `avc1` entry its `avcC`.
+    let (avc, record) = match (&entry.kind.0, entry.config()) {
+        (b"hvc1" | b"hev1", Some(p)) => match &p.value {
+            PropValue::Hvcc(h) => (false, h.raw),
+            _ => return Err(CODEC),
+        },
+        (b"avc1", Some(p)) if p.kind.0 == *b"avcC" => (true, p.range),
         _ => return Err(CODEC),
     };
     let mut bytes = Vec::new();
-    read_into(r, hvcc, &mut bytes, budget)?;
-    let hl = ::hevc::Limits {
-        max_alloc: budget.saturating_sub(bytes.len()),
-        max_threads: 1,
-        ..::hevc::Limits::default()
+    read_into(r, record, &mut bytes, budget)?;
+    let room = budget.saturating_sub(bytes.len());
+    let info = if avc {
+        // The record's first SPS. h264-rs refuses another profile, chroma format or depth; the
+        // record's profile bytes are not compared.
+        avc::info(::h264::probe_avcc(&bytes, &avc::limits(room)).map_err(avc::err)?)
+    } else {
+        let hl = ::hevc::Limits {
+            max_alloc: room,
+            max_threads: 1,
+            ..::hevc::Limits::default()
+        };
+        let info = ::hevc::probe_hvcc(&bytes, &hl).map_err(hevc_err)?;
+        if info.chroma_format != ::hevc::ChromaFormat::Yuv420
+            || info.bit_depth_luma != info.bit_depth_chroma
+            || !matches!(info.bit_depth_luma, 8 | 10)
+        {
+            return Err(CHROMA);
+        }
+        if !hvcc_matches(&bytes, &info) {
+            return Err(SAMPLE_ENTRY);
+        }
+        let (idc, compat) = (info.profile_idc, info.profile_compatibility_flags);
+        if !profile_ok(idc, compat, info.profile_constraint_flags) {
+            return Err(CHROMA);
+        }
+        info
     };
-    let info = ::hevc::probe_hvcc(&bytes, &hl).map_err(hevc_err)?;
-    if info.chroma_format != ::hevc::ChromaFormat::Yuv420
-        || info.bit_depth_luma != info.bit_depth_chroma
-        || !matches!(info.bit_depth_luma, 8 | 10)
-    {
-        return Err(CHROMA);
-    }
-    if !hvcc_matches(&bytes, &info) {
-        return Err(SAMPLE_ENTRY);
-    }
-    let (idc, compat) = (info.profile_idc, info.profile_compatibility_flags);
-    if !profile_ok(idc, compat, info.profile_constraint_flags) {
-        return Err(CHROMA);
-    }
     let vui = info.vui.ok_or(COLOUR)?;
     let allowed = matches!(vui.colour_primaries, 1 | 2 | 5 | 6 | 9)
         && matches!(
@@ -625,11 +641,20 @@ pub(crate) fn source_checks<R: Read + Seek>(
     if !walk.pass() {
         return Err(SAMPLE_ENTRY);
     }
-    let mut hdr: [Option<Vec<u8>>; 2] = [None, None];
-    for (slot, kind) in hdr.iter_mut().zip([b"mdcv", b"clli"]) {
+    // H.264 has no Dolby Vision form here: the Dolby Vision 8.4 rules are HEVC's.
+    let dv = |c: &entry::Child| matches!(&c.kind, b"dvcC" | b"dvvC");
+    if avc && walk.children.iter().any(dv) {
+        return Err(Error::Unsupported(Feature::DolbyVision));
+    }
+    let mut found: [Option<Vec<u8>>; 3] = [None, None, None];
+    for (slot, kind) in found.iter_mut().zip([b"mdcv", b"clli", b"pasp"]) {
         let Some(c) = walk.children.iter().find(|c| c.kind == *kind) else {
             continue;
         };
+        // Only the H.264 sample aspect ratio rule reads `pasp`.
+        if !avc && c.kind == *b"pasp" {
+            continue;
+        }
         let payload = Extent {
             offset: c.offset.saturating_add(8),
             length: c.length.saturating_sub(8),
@@ -640,13 +665,20 @@ pub(crate) fn source_checks<R: Read + Seek>(
         *slot = Some(v);
     }
     drop(walk);
+    let [mdcv, clli, pasp] = found;
+    let hdr = [mdcv, clli];
     let first = sei::First {
         depth: info.bit_depth_luma,
         size,
         colour: sei::colour(&vui),
     };
     let cap = budget.saturating_sub(bytes.len());
-    let scan = sei::Scan::new(&bytes, first, hdr, hashes, cap)?;
+    let scan = if avc {
+        let pasp = pasp.as_deref().and_then(avc::pasp);
+        sei::Scan::avc(&bytes, first, hdr, pasp, cap)?
+    } else {
+        sei::Scan::new(&bytes, first, hdr, hashes, cap)?
+    };
     let s = Source {
         coded: (info.coded_width, info.coded_height),
         depth: info.bit_depth_luma,
@@ -654,6 +686,7 @@ pub(crate) fn source_checks<R: Read + Seek>(
         size: copy_size,
         cropped: size,
         position,
+        avc,
     };
     mp4a::check(r, src, cap.saturating_sub(scan.held()), cancel)?;
     chan::check(r, src, cap.saturating_sub(scan.held()), cancel)?;
@@ -2171,6 +2204,89 @@ pub(crate) mod tests {
             run.map(|_| ()),
             Err(Error::Unsupported(Feature::AudioCodec))
         );
+    }
+
+    /// An H.264 SPS NAL unit (H.264 7.3.2.1.1 and E.1.1): Baseline, 64 wide and `mbs_high`
+    /// macroblocks high, frames only, a BT.709 limited-range VUI and `aspect_ratio_idc` `sar`
+    /// (0: none).
+    fn avc_sps(sar: u8, mbs_high: u32) -> Vec<u8> {
+        let mut b = Bits::default();
+        b.put(24, (66 << 16) | 30); // profile_idc, constraint flags, level_idc
+        b.ue(0); // seq_parameter_set_id
+        b.ue(0); // log2_max_frame_num_minus4
+        b.ue(2); // pic_order_cnt_type
+        b.ue(1); // max_num_ref_frames
+        b.put(1, 0); // gaps_in_frame_num_value_allowed_flag
+        b.ue(3); // pic_width_in_mbs_minus1
+        b.ue(mbs_high - 1); // pic_height_in_map_units_minus1
+        // frame_mbs_only, direct_8x8_inference, no cropping, vui_parameters_present.
+        b.put(4, 0b1101);
+        b.put(1, u64::from(sar != 0)); // aspect_ratio_info_present_flag
+        if sar != 0 {
+            b.put(8, u64::from(sar));
+        }
+        b.put(2, 0b01); // no overscan info, video_signal_type_present_flag
+        b.put(5, 0b10101); // video_format 5, limited range, colour_description_present_flag
+        b.put(24, 0x01_01_01); // primaries, transfer, matrix
+        // No chroma location, timing, HRD, pic_struct or bitstream restriction.
+        b.put(6, 0);
+        [vec![0x67], escape(&b.trailing())].concat()
+    }
+
+    /// An `avc1` source of three times the sample of `nals`: a 64x48 entry with an `avcC` of the
+    /// SPS `sps` and the children `extra`.
+    fn avc_source(sps: &[u8], extra: &[Vec<u8>], nals: &[&[u8]]) -> Vec<u8> {
+        let len = u16::try_from(sps.len()).unwrap().to_be_bytes();
+        let record = [&[1, 66, 0, 30, 0xFF, 0xE1][..], &len, sps, &[0]].concat();
+        let kids = [vec![bx(b"avcC", &record)], extra.to_vec()].concat();
+        let sample = au(nals);
+        let size = u32::try_from(sample.len()).unwrap();
+        let trak = video_trak_sized(1, visual(b"avc1", &kids), size);
+        [head_bytes(&[&sample[..]; 3].concat()), moov(&[trak])].concat()
+    }
+
+    #[test]
+    fn avc_sources() {
+        let copy = write(&source(), &spec(&enc()));
+        let run = |src: Vec<u8>| go(&src, &copy).map(|_| ());
+        let err = |f: Feature| -> Result<(), Error> { Err(Error::Unsupported(f)) };
+        // The first bytes of an IDR slice.
+        let idr: &[u8] = &[0x65, 0x88, 0x80];
+        let sps = avc_sps(0, 3);
+        let plain = |extra: &[Vec<u8>]| avc_source(&sps, extra, &[idr]);
+        assert_eq!(run(plain(&[])), Ok(()));
+        // The copy's only source of the sample aspect ratio is `pasp`: 4:3 is idc 14.
+        let pasp = |h: u32, v: u32| bx(b"pasp", &[h.to_be_bytes(), v.to_be_bytes()].concat());
+        let wide = |extra: &[Vec<u8>]| run(avc_source(&avc_sps(14, 3), extra, &[idr]));
+        assert_eq!(wide(&[]), err(Feature::SampleEntryBox));
+        assert_eq!(wide(&[pasp(1, 1)]), err(Feature::SampleEntryBox));
+        assert_eq!(wide(&[pasp(4, 3)]), Ok(()));
+        // An entry size other than the SPS's.
+        let tall = avc_source(&avc_sps(0, 4), &[], &[idr]);
+        assert_eq!(run(tall), err(Feature::SampleEntryBox));
+        // The configuration must match the entry type.
+        let other = |kind: &[u8; 4], child: Vec<u8>| file(&[video_trak(1, visual(kind, &[child]))]);
+        let avc_hvcc = other(b"avc1", hvcc_of(&SPS, &[]));
+        assert_eq!(run(avc_hvcc), err(Feature::Codec));
+        let hevc_avcc = other(b"hvc1", bx(b"avcC", &[1, 66, 0, 30, 0xFF, 0xE0, 0]));
+        assert_eq!(run(hevc_avcc), err(Feature::Codec));
+        let dv = bx(b"dvvC", &crate::dolby::dvvc(1));
+        assert_eq!(run(plain(&[dv])), err(Feature::DolbyVision));
+        // An SPS in a sample: the same one passes, another size does not.
+        assert_eq!(run(avc_source(&sps, &[], &[&sps, idr])), Ok(()));
+        let grown = avc_source(&sps, &[], &[&avc_sps(0, 4), idr]);
+        assert_eq!(run(grown), err(Feature::Size));
+        // SEI: pic_timing (1) and type 132 are not given to the copy; frame packing (45), a
+        // Dolby T.35 message and a unit without its trailing byte are refused.
+        let msg = |m: &[u8]| run(avc_source(&sps, &[], &[m, idr]));
+        assert_eq!(msg(&[0x06, 1, 1, 0, 0x80]), Ok(()));
+        assert_eq!(msg(&[0x06, 132, 1, 0, 0x80]), Ok(()));
+        assert_eq!(msg(&[0x06, 45, 1, 0, 0x80]), err(Feature::Sei));
+        let dolby = [0x06, 4, 5, 0xB5, 0x00, 0x3B, 0x00, 0x01, 0x80];
+        assert_eq!(msg(&dolby), err(Feature::DolbyVision));
+        assert_eq!(msg(&[0x06, 45, 1, 0, 0x81]), err(Feature::Sei));
+        // A `forbidden_zero_bit`.
+        assert_eq!(msg(&[0x86, 0x80]), Err(Error::Malformed));
     }
 
     #[test]

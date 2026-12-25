@@ -266,6 +266,15 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   Real phone Dolby Vision clips are not used here: they carry location metadata, and public CI
   would have to fetch them by URL, strip it before use and carry the CC-BY attribution of one.
 
+H.264 (`avc1`) sources have tests of their own. `h264_copies_pass`: the record of the
+`h264_full`, `h264_slices` and `h264_rot` copies passes (cap 360), with no picture hash
+checked. `h264_altered_copy_fails`: the `h264_slices` copy with the second half of its first
+sample inverted does not pass. `h264_refusals`: High 10 (`ChromaOrDepth`), interlace (`Codec`),
+a second picture without its second slice and a `frame_num` gap (`Malformed`), a start that is
+not an IDR picture (`Codec`), and `av1::check` of `h264_sar.mov` with a `pasp` of 1:1
+(`SampleEntryBox`). The damaged sources are made in the test by turning slice NAL units into
+filler data, so no size or offset moves; each gives a record before it is damaged.
+
 ## Reference path (`src/reference.rs`, `src/md5.rs`, job `fixtures`)
 
 The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `fixtures` feature:

@@ -1,7 +1,7 @@
 # vidgate-rs
 
 A quality gate for video copies, in pure Rust. Its dependencies, each pinned by git rev, are
-isobmff-rs (the container parser it checks against), av1-rs and hevc-rs (whose header readers
+isobmff-rs (the container parser it checks against), av1-rs, hevc-rs and h264-rs (whose header readers
 give the bitstream facts of the copy and of the source), and yuvscale-rs (the scaler of the
 reference path, with rayon for its threads). `unsafe` appears only in the SHA-256
 kernel modules (`src/sha256.rs`), and each region is listed in `docs/safety.md`.
@@ -41,7 +41,7 @@ Its first module is **SSIMULACRA2**, ported from the `ssimulacra2` tool of libjx
   with its x86_64 SHA-NI and aarch64 SHA2 kernels, picked at run time (`VIDGATE_SIMD=scalar`
   forces the scalar kernel); `sha256::kernel` names the kernel in use. It takes `&Limits` and a
   cancel flag, which it checks before every read.
-- `check_av1` runs every check above on one AV1 copy against its HEVC source, with the `ftyp`
+- `check_av1` runs every check above on one AV1 copy against its HEVC or H.264 source, with the `ftyp`
   brand check, the copy's RFC 6381 codecs strings, the paths and count of its metadata items
   and the size and SHA-256 of both files, and returns a `Record` with a pass rule
   and a JSON form (`docs/record.md`). Last it runs the reference checks (`docs/reference.md`):

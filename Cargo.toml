@@ -12,6 +12,8 @@ isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "2cf031163211a
 av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "1cf9514ba3ce610aa562af66b63667f857f64d6c" }
 hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "c148cdc2f5e2b50044946fe36dcd9cbb177e1d16" }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "2943356e592b63e25345e99e3fa1dd24482e6564", default-features = false }
+# H.264 (`avc1`) sources.
+h264 = { git = "https://github.com/dobbo-ca/h264-rs", rev = "108d2846d2289e4de188fa519ab0e56555cc9255" }
 # Only src/dovi_carry.rs names it (a CI step checks).
 dovi = { git = "https://github.com/dobbo-ca/dovi-rs", rev = "3fe7e1ea96471beadb1f91366925cf329c15425a" }
 
@@ -41,6 +43,9 @@ required-features = ["fixtures"]
 # and the scaler are optimised in dev and test builds too, so those tests run in time. The
 # crate's own code is not: the conversion and SSIMULACRA2 times they print are unoptimised.
 [profile.dev.package.hevc]
+opt-level = 3
+
+[profile.dev.package.h264]
 opt-level = 3
 
 [profile.dev.package.yuvscale]

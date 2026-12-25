@@ -1,9 +1,9 @@
 //! The reference path (`docs/reference.md`). The source side: one walk of the source video
-//! samples through hevc-rs's decoder and the crate's own SEI scan, a second walk of their
-//! presentation times that pairs each decoded picture with its rank and its kept decision, the
-//! source picture hash over each uncropped picture, and each kept picture cropped and scaled to
-//! the copy's size by yuvscale-rs. The copy side: a third walk, of the copy's video samples,
-//! each decoded by av1-rs and scored against its reference frame.
+//! samples through hevc-rs's decoder (h264-rs's for `avc1`) and the crate's own SEI scan, a
+//! second walk of their presentation times that pairs each decoded picture with its rank and its
+//! kept decision, the source picture hash over each uncropped picture, and each kept picture
+//! cropped and scaled to the copy's size by yuvscale-rs. The copy side: a third walk, of the
+//! copy's video samples, each decoded by av1-rs and scored against its reference frame.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -15,6 +15,7 @@ use isobmff::{Extent, Sample};
 use yuvscale::{ChromaLoc, Filter, Frame420, Frame420Mut, Scaler, Spec};
 
 use crate::av1::{av1_fatal, hevc_err, read_into, source_checks};
+use crate::avc;
 use crate::boxes::{self, Shared};
 use crate::colour::Converter;
 use crate::dovi_carry::{self, Rpu};
@@ -448,6 +449,11 @@ fn frame_bytes(f: &::av1::Frame) -> Option<usize> {
 /// held. Their worst case, 32 MiB (1 MiB, the limit of one dovi-rs call, each), is taken from the
 /// source decode part, and the 64 KiB RPU NAL unit buffer is charged to the walks part.
 ///
+/// An `avc1` source is decoded by h264-rs, with metadata on, so a picture timing time code is
+/// refused. h264-rs gets the source decode part as its `max_alloc`; its pictures are already
+/// cropped and it has no picture hash. Its errors are mapped by `avc::err` (`docs/av1.md`,
+/// H.264 sources).
+///
 /// Errors, for the source: those of the source checks and the SEI scan of `av1::check`;
 /// `Unsupported(DolbyVision)` for a Dolby Vision 8.4 sample that breaks a rule, or a 33rd RPU
 /// held; `LimitExceeded` for a source decode part below 32 MiB with a Dolby Vision source;
@@ -470,9 +476,9 @@ pub(crate) fn source<R: Read + Seek>(
     let split = Split::new(limits.max_alloc, params.short_side_cap.is_none())?;
     let mut budget = split.walks;
     let m = movie(&mut r, &mut budget, cancel)?;
-    let (src, mut scan, hvcc) =
+    let (src, mut scan, record) =
         source_checks(&mut r, &m, params.short_side_cap, budget, true, cancel)?;
-    rate::charge::<u8>(hvcc.capacity().saturating_add(scan.held()), &mut budget)?;
+    rate::charge::<u8>(record.capacity().saturating_add(scan.held()), &mut budget)?;
     let video = m
         .tracks
         .iter()
@@ -523,21 +529,33 @@ pub(crate) fn source<R: Read + Seek>(
     let scaler = Scaler::new(&spec, &sl, cancel).map_err(scale_err)?;
 
     // The decoder, with its own part, less the held RPUs of a Dolby Vision source.
-    let opts = ::hevc::Options {
-        metadata: false,
-        uncropped: true,
-        ..::hevc::Options::default()
-    };
     let part = split
         .source
         .checked_sub(dv.map_or(0, |_| dovi_carry::BUFFER))
         .ok_or(Error::LimitExceeded)?;
-    let hl = ::hevc::Limits {
-        max_alloc: part,
-        max_threads: limits.max_threads,
-        ..::hevc::Limits::default()
+    let mut dec = if src.avc {
+        // h264-rs decodes on one thread. With `metadata` it refuses a picture timing time code
+        // and a malformed SEI message.
+        let opts = ::h264::Options {
+            metadata: true,
+            ..::h264::Options::default()
+        };
+        let dec = ::h264::Decoder::with_avcc(&record, &opts, &avc::limits(part));
+        Video::H264(Box::new(dec.map_err(avc::err)?))
+    } else {
+        let opts = ::hevc::Options {
+            metadata: false,
+            uncropped: true,
+            ..::hevc::Options::default()
+        };
+        let hl = ::hevc::Limits {
+            max_alloc: part,
+            max_threads: limits.max_threads,
+            ..::hevc::Limits::default()
+        };
+        let dec = Decoder::with_hvcc(&record, &opts, &hl);
+        Video::Hevc(Box::new(dec.map_err(hevc_err)?))
     };
-    let mut dec = Decoder::with_hvcc(&hvcc, &opts, &hl).map_err(hevc_err)?;
 
     // The two sample walks side by side, then the sample buffer and the SEI scan.
     let room = budget;
@@ -594,7 +612,7 @@ pub(crate) fn source<R: Read + Seek>(
             walk.held.push((i, h));
         }
         drop(msgs);
-        dec.push(&sample, i, cancel).map_err(hevc_err)?;
+        dec.push(&sample, i, cancel)?;
         let buf = Buffer {
             bytes: &mut sample,
             free: room.saturating_sub(scan.held()),
@@ -603,7 +621,7 @@ pub(crate) fn source<R: Read + Seek>(
     }
     // `flush` takes no cancel flag.
     boxes::check(cancel)?;
-    dec.flush().map_err(hevc_err)?;
+    dec.flush()?;
     let buf = Buffer {
         bytes: &mut sample,
         free: room.saturating_sub(scan.held()),
@@ -665,6 +683,36 @@ fn hash_of(msgs: &[sei::Message]) -> Result<Option<Hashes>, Error> {
     Ok(all.iter().any(Option::is_some).then_some(all))
 }
 
+/// The source video decoder: hevc-rs, or h264-rs for an `avc1` source, whose pictures come out
+/// in hevc-rs's form ([`avc::picture`]).
+enum Video {
+    Hevc(Box<Decoder>),
+    H264(Box<::h264::Decoder>),
+}
+
+impl Video {
+    fn push(&mut self, sample: &[u8], tag: u64, cancel: &AtomicBool) -> Result<(), Error> {
+        match self {
+            Video::Hevc(d) => d.push(sample, tag, cancel).map_err(hevc_err),
+            Video::H264(d) => d.push(sample, tag, cancel).map_err(avc::err),
+        }
+    }
+
+    fn pull(&mut self) -> Option<(u64, ::hevc::Picture)> {
+        match self {
+            Video::Hevc(d) => d.pull(),
+            Video::H264(d) => d.pull().map(|(tag, p)| (tag, avc::picture(p))),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        match self {
+            Video::Hevc(d) => d.flush().map_err(hevc_err),
+            Video::H264(d) => d.flush().map_err(avc::err),
+        }
+    }
+}
+
 /// The decode walk's state between pictures.
 struct Walk<I> {
     ranks: Ranks<I>,
@@ -687,7 +735,7 @@ impl<I: Iterator<Item = Result<i128, Error>>> Walk<I> {
     /// Takes every picture the decoder has output. `room`: the bytes one picture may take.
     fn drain(
         &mut self,
-        dec: &mut Decoder,
+        dec: &mut Video,
         room: usize,
         cancel: &AtomicBool,
         buf: Buffer<'_>,

@@ -7,6 +7,7 @@
 
 use std::fs::File;
 use std::io::{BufReader, Cursor};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -568,4 +569,141 @@ fn dolby_vision_copies() {
     assert!(r.pass(), "{name}: {r:?}");
     let dolby = r.codecs.as_ref().and_then(|c| c.dolby.as_deref());
     assert_eq!(dolby, None, "{name}");
+}
+
+/// The H.264 (`avc1`) sources with a copy: the source fixture, the copy, the kept frames and the
+/// audio codecs.
+const H264: [(&str, &str, u64, &[&str]); 3] = [
+    ("h264_full.mp4", "h264_full.av1.mp4", 120, &["mp4a.40.2"]),
+    ("h264_slices.mov", "h264_slices.av1.mp4", 3, &[]),
+    ("h264_rot.mov", "h264_rot.av1.mp4", 3, &[]),
+];
+
+/// The record of every H.264 copy passes. H.264 has no decoded picture hash, so none is
+/// checked.
+#[test]
+fn h264_copies_pass() {
+    let cancel = AtomicBool::new(false);
+    for (source, name, frames, audio) in H264 {
+        let r = vidgate::check_av1(fixture(source), open(name), &params(360), &LIMITS, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        all_but_ssimulacra2(&r, name);
+        let k = i64::try_from(frames).unwrap();
+        assert_eq!(r.reference[2].summary, [0, -1], "{name}");
+        assert_eq!(r.reference[3].summary, [k, -1], "{name}");
+        let codecs = r.codecs.as_ref().unwrap_or_else(|| panic!("{name}: {r:?}"));
+        assert_eq!(codecs.audio, audio, "{name}");
+        let [ssim, ..] = r.reference;
+        assert!(ssim.ran && ssim.pass && r.pass(), "{name}: {r:?}");
+    }
+}
+
+/// The bytes of the file `name` in the directory of the variable `var`.
+fn read(var: &str, name: &str) -> Vec<u8> {
+    let dir = PathBuf::from(std::env::var_os(var).expect(var));
+    std::fs::read(dir.join(name)).expect(name)
+}
+
+/// The byte range of each video sample of `file`, in decode order.
+fn video_samples(file: &[u8]) -> Vec<Range<usize>> {
+    let cancel = AtomicBool::new(false);
+    let iso = isobmff::Limits::default();
+    let movie = isobmff::parse_movie(file, &iso, &cancel).unwrap();
+    let video = movie.tracks.iter().find(|t| t.handler.0 == *b"vide");
+    video
+        .unwrap()
+        .samples(Cursor::new(file), &iso, &cancel)
+        .map(|s| {
+            let r = s.unwrap().range;
+            let at = usize::try_from(r.offset).unwrap();
+            at..at + usize::try_from(r.length).unwrap()
+        })
+        .collect()
+}
+
+/// An H.264 copy with its first sample altered does not pass: the second half of that sample,
+/// coded picture data, is inverted. The source side still runs and passes.
+#[test]
+fn h264_altered_copy_fails() {
+    let cancel = AtomicBool::new(false);
+    let mut copy = read("VIDGATE_COPIES", "h264_slices.av1.mp4");
+    let s = video_samples(&copy)[0].clone();
+    for b in &mut copy[s.start + s.len() / 2..s.end] {
+        *b ^= 0xFF;
+    }
+    let source = fixture("h264_slices.mov");
+    let r = vidgate::check_av1(source, Cursor::new(copy), &params(360), &LIMITS, &cancel).unwrap();
+    let [ssim, _, hash, decode] = r.reference;
+    assert!(hash.ran && hash.pass, "{r:?}");
+    assert!(!(decode.pass && ssim.pass) && !r.pass(), "{r:?}");
+}
+
+/// `file` with the `keep`-th and later slice NAL units (type 1 or 5) of its video sample `k`
+/// made filler data (type 12), which a decoder skips; the sample lengths are 4 bytes, so every
+/// size and offset stays.
+fn without_slices(mut file: Vec<u8>, k: usize, keep: usize) -> Vec<u8> {
+    let s = video_samples(&file)[k].clone();
+    let mut at = s.start;
+    let mut slices = 0;
+    while at < s.end {
+        let n = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+        if matches!(file[at + 4] & 0x1F, 1 | 5) {
+            if slices >= keep {
+                file[at + 4] = 12;
+            }
+            slices += 1;
+        }
+        at += 4 + usize::try_from(n).unwrap();
+    }
+    assert!(slices > keep, "sample {k} has {slices} slices");
+    file
+}
+
+/// The H.264 sources a copy must not stand for, as vidcopy-rs refuses them: High 10, interlace,
+/// a picture its slices do not cover, a `frame_num` gap, a start that is not an IDR picture and
+/// a sample aspect ratio that no `pasp` keeps. Each but the first two is made from a source that
+/// gives a record.
+#[test]
+fn h264_refusals() {
+    let cancel = AtomicBool::new(false);
+    let copy = "h264_slices.av1.mp4";
+    let record = |src: Vec<u8>| {
+        let src = Cursor::new(src);
+        vidgate::check_av1(src, open(copy), &params(360), &LIMITS, &cancel).map(|_| ())
+    };
+    let source = |name: &str| read("VIDGATE_FIXTURES", name);
+    let refused = |f: Feature| -> Result<(), Error> { Err(Error::Unsupported(f)) };
+    assert_eq!(
+        record(source("h264_hi10.mov")),
+        refused(Feature::ChromaOrDepth)
+    );
+    // An interlaced `fiel`, if the muxer wrote one, is made progressive, so the refusal is the
+    // decoder's and not the sample-entry walk's.
+    let mut f = source("h264_i.mov");
+    if let Some(at) = f.windows(4).rposition(|w| w == b"fiel") {
+        f[at + 4..at + 6].copy_from_slice(&[1, 0]);
+    }
+    assert_eq!(record(f), refused(Feature::Codec));
+    // The second picture without its second slice.
+    let f = source("h264_slices.mov");
+    assert_eq!(record(f.clone()), Ok(()));
+    assert_eq!(record(without_slices(f, 1, 1)), Err(Error::Malformed));
+    // Decode order I P B without the P picture.
+    let f = source("h264_gap.mov");
+    assert_eq!(record(f.clone()), Ok(()));
+    assert_eq!(record(without_slices(f, 1, 0)), Err(Error::Malformed));
+    // Without its IDR picture.
+    let f = source("h264_open.mov");
+    assert_eq!(record(f.clone()), Ok(()));
+    assert_eq!(record(without_slices(f, 0, 0)), refused(Feature::Codec));
+    // The VUI says 4:3, and so does `pasp`; a `pasp` of 1:1 does not keep it.
+    let mut f = source("h264_sar.mov");
+    let av1 = |src: &[u8]| {
+        let src = Cursor::new(src);
+        vidgate::av1::check(src, open(copy), &params(360), &LIMITS, &cancel).map(|_| ())
+    };
+    assert_eq!(av1(&f), Ok(()));
+    let at = f.windows(4).rposition(|w| w == b"pasp").unwrap() + 4;
+    f[at..at + 8].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]);
+    assert_eq!(av1(&f), refused(Feature::SampleEntryBox));
 }

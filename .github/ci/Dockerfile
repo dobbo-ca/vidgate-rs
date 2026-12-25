@@ -1,5 +1,5 @@
 # CI image: every check runs inside this Dockerfile, so CI and a local `docker buildx build` run the
-# same steps. The dependencies, isobmff-rs, av1-rs, hevc-rs, yuvscale-rs and dovi-rs, are git
+# same steps. The dependencies, isobmff-rs, av1-rs, hevc-rs, h264-rs, yuvscale-rs and dovi-rs, are git
 # dependencies pinned by rev in public GitHub repos (yuvscale-rs brings rayon from crates.io,
 # pinned by the lockfile). They are fetched in their own layer from the manifest and lockfile
 # alone, so only a change to those fetches again; every later step runs offline.
