@@ -418,9 +418,10 @@ call returns: no panic, no hang (`-timeout=60`), no allocation above `-malloc_li
 | `ssimulacra2` | `Ssimulacra2::new` and `score` |
 | `rules` | `rate::plan`, `timing::end`, `scale`, `level`, `dolby::t35` |
 
-`.github/workflows/fuzz.yml` runs 120 s per target from a `/ci` comment (300 s for `record`) and
-600 s weekly (and on dispatch, `max_total_time`). Seeds are made in the `fuzz` stage of
-`.github/ci/Dockerfile`; the grown corpus is kept in the Actions cache, minimised after a passing
-run on `main`, and crashing inputs are uploaded as artifacts. The job summary gives the time the
-corpus took to run once, with a warning from half of the run's time. A failed scheduled run opens
-an issue. Fuzzing runs in CI only.
+`.github/workflows/fuzz.yml` runs 120 s per target from a `/ci` comment (300 s for `record`) and 600
+s weekly (and on dispatch, `max_total_time`). A `build` job makes the targets and the seeds once, in
+the `fuzz` stage of `.github/ci/Dockerfile`, and each target's job runs its binary natively, as one
+libFuzzer process; the grown corpus is kept in the Actions cache, minimised after a passing run on
+`main`, and crashing inputs are uploaded as artifacts. The job summary gives the time the corpus
+took to run once, with a warning from half of the run's time. A failed scheduled run opens an issue.
+Fuzzing runs in CI only.
