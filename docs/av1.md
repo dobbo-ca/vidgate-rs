@@ -151,9 +151,7 @@ and in a sample, is checked against the first: the depth (`ChromaOrDepth`), the 
 **Interlace.** An SPS with `frame_mbs_only_flag` 0, in the `avcC` or in a sample, is
 `Unsupported(Codec)`, with MBAFF or without, also when every picture is a frame. h264-rs decodes
 such frames, so the two fields of an interlaced picture would be scaled together and the scores
-would not see it. h264-rs's `Info` does not hold the flag: vidgate reads the SPS up to it, after
-h264-rs has accepted the SPS, for the profiles h264-rs takes at its pin (another profile is
-refused too).
+would not see it. vidgate reads the flag from h264-rs's `Info` of each SPS.
 
 **Sample aspect ratio.** The copy's only source of it is the entry's `pasp`, so a VUI ratio
 other than 1:1 needs a `pasp` of the same ratio, else `Unsupported(SampleEntryBox)`. An

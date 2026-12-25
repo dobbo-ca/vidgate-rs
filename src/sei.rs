@@ -185,67 +185,6 @@ fn sps_head(r: &mut Bits<'_>) -> Option<usize> {
     r.ue(15).map(|v| v as usize)
 }
 
-/// `frame_mbs_only_flag` of an H.264 SPS RBSP (H.264 7.3.2.1.1), which h264-rs's `Info` does not
-/// hold. `None` for a profile other than those h264-rs takes at its pin (66, 77, 88 and 100),
-/// whose fields this would not know, and for a short or invalid SPS.
-fn frame_mbs_only(rbsp: &[u8]) -> Option<bool> {
-    let profile = *rbsp.first()?;
-    let mut r = Bits { b: rbsp, pos: 0 };
-    // profile_idc, the constraint flags and level_idc.
-    r.skip(24);
-    r.ue(31)?; // seq_parameter_set_id
-    match profile {
-        66 | 77 | 88 => {}
-        100 => {
-            if r.ue(3)? != 1 {
-                return None; // chroma_format_idc
-            }
-            r.ue(6)?; // bit_depth_luma_minus8
-            r.ue(6)?; // bit_depth_chroma_minus8
-            r.skip(1); // qpprime_y_zero_transform_bypass_flag
-            // seq_scaling_matrix_present_flag, then six 4x4 and two 8x8 lists.
-            if r.bit()? == 1 {
-                for size in [16, 16, 16, 16, 16, 16, 64, 64] {
-                    if r.bit()? == 0 {
-                        continue;
-                    }
-                    let mut scale = 8;
-                    for _ in 0..size {
-                        // delta_scale, se(v); a scale of 0 ends the list.
-                        let v = r.ue(256)?;
-                        let delta = if v % 2 == 1 { v / 2 + 1 } else { 256 - v / 2 };
-                        scale = (scale + delta) % 256;
-                        if scale == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        _ => return None,
-    }
-    r.ue(12)?; // log2_max_frame_num_minus4
-    match r.ue(2)? {
-        0 => {
-            r.ue(12)?; // log2_max_pic_order_cnt_lsb_minus4
-        }
-        1 => {
-            r.skip(1); // delta_pic_order_always_zero_flag
-            r.ue(u32::MAX)?; // offset_for_non_ref_pic
-            r.ue(u32::MAX)?; // offset_for_top_to_bottom_field
-            for _ in 0..r.ue(255)? {
-                r.ue(u32::MAX)?; // offset_for_ref_frame
-            }
-        }
-        _ => {}
-    }
-    r.ue(16)?; // max_num_ref_frames
-    r.skip(1); // gaps_in_frame_num_value_allowed_flag
-    r.ue(u32::MAX)?; // pic_width_in_mbs_minus1
-    r.ue(u32::MAX)?; // pic_height_in_map_units_minus1
-    r.bit().map(|b| b == 1)
-}
-
 /// `sps_max_dec_pic_buffering_minus1 + 1` and `sps_max_num_reorder_pics` of the highest
 /// sub-layer, from the payload of an SPS NAL unit (H.265 7.3.2.2.1).
 #[cfg(all(test, feature = "fixtures"))]
@@ -376,7 +315,9 @@ fn avc_sps(nal: &[u8], first: &First, pasp: Pasp, cap: usize) -> Result<(), Erro
     record.extend_from_slice(nal);
     record.push(0);
     let limits = avc::limits(cap.saturating_sub(n));
-    let i = avc::info(::h264::probe_avcc(&record, &limits).map_err(avc::err)?);
+    let i = ::h264::probe_avcc(&record, &limits).map_err(avc::err)?;
+    let frames_only = i.frame_mbs_only;
+    let i = avc::info(i);
     if i.bit_depth_luma != first.depth {
         return Err(CHROMA);
     }
@@ -387,10 +328,7 @@ fn avc_sps(nal: &[u8], first: &First, pasp: Pasp, cap: usize) -> Result<(), Erro
     if !avc::sar_kept(&v, pasp) {
         return Err(SAMPLE_ENTRY);
     }
-    // The RBSP takes the record's place: it is shorter.
-    record.clear();
-    unescape(nal.get(1..).unwrap_or_default(), &mut record);
-    if frame_mbs_only(&record) != Some(true) {
+    if !frames_only {
         return Err(CODEC);
     }
     Ok(())
@@ -1254,52 +1192,6 @@ pub(crate) mod tests {
             256_000,
             82,
         )
-    }
-
-    /// Every field before `frame_mbs_only_flag` is read past: High profile with a scaling matrix
-    /// (a whole list, one that a scale of 0 ends, absent ones and an 8x8 one) and POC type 1.
-    #[test]
-    fn frame_mbs_only_flag() {
-        let sps = |profile: u64, flag: u64| {
-            let mut b = Writer::default();
-            b.put(24, profile << 16);
-            b.ue(0); // seq_parameter_set_id
-            b.ue(1); // chroma_format_idc
-            b.ue(0); // bit_depth_luma_minus8
-            b.ue(0); // bit_depth_chroma_minus8
-            b.put(2, 0b01); // no transform bypass, a scaling matrix
-            b.put(1, 1); // list 0: 16 deltas of 0
-            for _ in 0..16 {
-                b.ue(0);
-            }
-            b.put(1, 1); // list 1: a delta of -8, a scale of 0
-            b.ue(16);
-            b.put(5, 0); // lists 2 to 6 absent
-            b.put(1, 1); // list 7: 64 deltas of 0
-            for _ in 0..64 {
-                b.ue(0);
-            }
-            b.ue(0); // log2_max_frame_num_minus4
-            b.ue(1); // pic_order_cnt_type
-            b.put(1, 0); // delta_pic_order_always_zero_flag
-            b.ue(1); // offset_for_non_ref_pic
-            b.ue(2); // offset_for_top_to_bottom_field
-            b.ue(2); // num_ref_frames_in_pic_order_cnt_cycle
-            b.ue(3);
-            b.ue(4);
-            b.ue(1); // max_num_ref_frames
-            b.put(1, 0); // gaps_in_frame_num_value_allowed_flag
-            b.ue(3); // pic_width_in_mbs_minus1
-            b.ue(1); // pic_height_in_map_units_minus1
-            b.put(1, flag); // frame_mbs_only_flag
-            b.trailing()
-        };
-        assert_eq!(frame_mbs_only(&sps(100, 1)), Some(true));
-        assert_eq!(frame_mbs_only(&sps(100, 0)), Some(false));
-        // A profile whose fields are not known, and a short SPS.
-        assert_eq!(frame_mbs_only(&sps(110, 1)), None);
-        assert_eq!(frame_mbs_only(&sps(100, 1)[..4]), None);
-        assert_eq!(frame_mbs_only(&[]), None);
     }
 
     #[test]
