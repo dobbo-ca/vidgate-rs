@@ -1793,8 +1793,9 @@ mod tests {
         .collect()
     }
 
-    /// The cost of each stage of the reference path on the real copies of `m4a_full` and
-    /// `m4_full` (`docs/reference.md`, Cost), with 1 and 4 threads, in milliseconds per kept frame:
+    /// The cost of each stage of the reference path on the real copies of `m4a_full`,
+    /// `m4_full` and the HLG `hdr` (`docs/reference.md`, Cost), with 1 and 4 threads, in
+    /// milliseconds per kept frame:
     /// the source decode alone (hevc-rs), the scale and the source hash (the source side less the
     /// decode), the copy decode alone (av1-rs), the conversion of both frames and SSIMULACRA2 (on
     /// the reference frames), and the whole path (`check`). Each copy passes every reference check;
@@ -1820,6 +1821,7 @@ mod tests {
         for (name, copy) in [
             ("m4a_full.mp4", "m4a_full.av1.mp4"),
             ("m4_full.mp4", "m4_full.av1.mp4"),
+            ("hdr.mov", "hdr.av1.mp4"),
         ] {
             let l = Limits::new(64 << 20);
             let timed = crate::timing::check(open(F, name), open(C, copy), false, &l, &GO);

@@ -319,11 +319,11 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
   not run.
 - `fixture_reference_limits_and_cancel`: a `max_alloc` of 1 MiB is `LimitExceeded`, and a set
   cancel flag is `Cancelled`.
-- `fixture_reference_cost`: `check` over `m4a_full` and `m4_full` and their copies with 1 and 4
-  threads. Every reference check passes, and the log gives the milliseconds per kept frame of
-  the source decode, the rest of the source side (read, SEI scan, scale and hash), the copy
-  decode, the conversion of both frames, SSIMULACRA2 and the whole path (`docs/reference.md`,
-  Cost).
+- `fixture_reference_cost`: `check` over `m4a_full`, `m4_full` and the HLG `hdr` and their
+  copies with 1 and 4 threads. Every reference check passes, and the log gives the milliseconds
+  per kept frame of the source decode, the rest of the source side (read, SEI scan, scale and
+  hash), the copy decode, the conversion of both frames, SSIMULACRA2 and the whole path
+  (`docs/reference.md`, Cost).
 
 ## Colour conversion (`src/colour.rs`, `tests/oracle/colour.sh`, job `fixtures`)
 
