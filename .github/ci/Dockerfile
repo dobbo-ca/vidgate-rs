@@ -130,6 +130,13 @@ RUN mkdir /recipe \
 FROM fixture-tools AS fixtures
 COPY --from=fixture-recipe /recipe/ /work/
 RUN sh /work/make.sh /fixtures
+# One fixture that the recipe does not make (tests/copies.rs, h264_refusals): H.264 with
+# frame_mbs_only_flag 0, no MBAFF and every picture a frame (x264 fake-interlaced), with the size
+# of h264_slices.mov. Its test needs only the refusal, so no sum is pinned.
+RUN ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x180:rate=30 \
+      -frames:v 3 -pix_fmt yuv420p -c:v libx264 -preset fast -color_primaries bt709 -color_trc bt709 \
+      -colorspace bt709 -color_range tv -x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709:fake-interlaced=1 \
+      -f mov /fixtures/h264_fi.mov
 
 # Real copies: vidcopy-rs's pipeline tests at a pinned commit encode the fixtures to fragmented
 # AV1 MP4 copies (Dolby Vision 8.4 sources to AV1 Dolby Vision 10.4 included) and keep every

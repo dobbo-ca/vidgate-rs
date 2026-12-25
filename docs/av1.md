@@ -125,8 +125,8 @@ chroma depths, or another depth: `Unsupported(ChromaOrDepth)`; another cropped s
 ## H.264 sources
 
 An `avc1` entry with an `avcC` (ISO/IEC 14496-15 5.3.3.1) is an H.264 source; `avc3` and the
-other entry types stay `Unsupported(Codec)`. The errors and the refusals are vidcopy-rs's. The
-steps above change as follows:
+other entry types stay `Unsupported(Codec)`. The errors and the refusals are vidcopy-rs's, but
+for interlace (below). The steps above change as follows:
 
 - Step 3: an `avc1` entry without an `avcC` as its first configuration child is
   `Unsupported(Codec)`.
@@ -148,6 +148,13 @@ and in a sample, is checked against the first: the depth (`ChromaOrDepth`), the 
 (`Size`), the colour fields of the VUI (`Colour`) and the sample aspect ratio
 (`SampleEntryBox`). HEVC checks only the SPS a picture uses; this is stricter.
 
+**Interlace.** An SPS with `frame_mbs_only_flag` 0, in the `avcC` or in a sample, is
+`Unsupported(Codec)`, with MBAFF or without, also when every picture is a frame. h264-rs decodes
+such frames, so the two fields of an interlaced picture would be scaled together and the scores
+would not see it. h264-rs's `Info` does not hold the flag: vidgate reads the SPS up to it, after
+h264-rs has accepted the SPS, for the profiles h264-rs takes at its pin (another profile is
+refused too).
+
 **Sample aspect ratio.** The copy's only source of it is the entry's `pasp`, so a VUI ratio
 other than 1:1 needs a `pasp` of the same ratio, else `Unsupported(SampleEntryBox)`. An
 unspecified or reserved `aspect_ratio_idc` needs none.
@@ -159,7 +166,7 @@ H.264 and is dropped. h264-rs keeps every message, so one past the 1 MiB of a pi
 `LimitExceeded`, not left out; a malformed SEI NAL unit is `Unsupported(Sei)`, not
 `Malformed`.
 
-`av1::check` does not decode. What only the decoder refuses (interlace, a `frame_num` gap, a
+`av1::check` does not decode. What only the decoder refuses (a `frame_num` gap, a
 picture its slices do not cover, a first picture that is not IDR, a picture timing time code)
 is refused by the reference path (`docs/reference.md`), as for HEVC.
 

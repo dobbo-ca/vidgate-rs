@@ -230,8 +230,8 @@ pub enum Feature {
     /// A video sample entry other than HEVC, AVC or AV1, or an HEVC entry without a readable
     /// `hvcC`; for [`av1::check`], any source entry other than `hvc1` or `hev1` with an `hvcC` and
     /// `avc1` with an `avcC`, or an HEVC extension hevc-rs does not read; for the reference path,
-    /// an H.264 feature h264-rs does not decode (interlace among them) or a stream whose first
-    /// picture is not an IDR picture.
+    /// an H.264 feature h264-rs does not decode or a stream whose first picture is not an IDR
+    /// picture; for both, an H.264 SPS with `frame_mbs_only_flag` 0 (interlace).
     Codec,
     /// A source `mp4a` entry of version 1 or 2 that cannot be written as an entry of version 0
     /// (`docs/plans/2026-12-14-quicktime-mp4a.md`), or with a `chan` box whose channel order

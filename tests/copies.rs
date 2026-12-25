@@ -684,6 +684,8 @@ fn h264_refusals() {
         f[at + 4..at + 6].copy_from_slice(&[1, 0]);
     }
     assert_eq!(record(f), refused(Feature::Codec));
+    // Interlace by the SPS alone (frame_mbs_only_flag 0, no MBAFF): every picture is a frame.
+    assert_eq!(record(source("h264_fi.mov")), refused(Feature::Codec));
     // The second picture without its second slice.
     let f = source("h264_slices.mov");
     assert_eq!(record(f.clone()), Ok(()));

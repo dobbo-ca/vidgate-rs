@@ -2207,9 +2207,10 @@ pub(crate) mod tests {
     }
 
     /// An H.264 SPS NAL unit (H.264 7.3.2.1.1 and E.1.1): Baseline, 64 wide and `mbs_high`
-    /// macroblocks high, frames only, a BT.709 limited-range VUI and `aspect_ratio_idc` `sar`
-    /// (0: none).
-    fn avc_sps(sar: u8, mbs_high: u32) -> Vec<u8> {
+    /// macroblocks high, a BT.709 limited-range VUI and `aspect_ratio_idc` `sar` (0: none).
+    /// `fields` None is `frame_mbs_only_flag` 1; else it is 0, with that
+    /// `mb_adaptive_frame_field_flag`.
+    fn avc_sps(sar: u8, mbs_high: u32, fields: Option<bool>) -> Vec<u8> {
         let mut b = Bits::default();
         b.put(24, (66 << 16) | 30); // profile_idc, constraint flags, level_idc
         b.ue(0); // seq_parameter_set_id
@@ -2218,9 +2219,22 @@ pub(crate) mod tests {
         b.ue(1); // max_num_ref_frames
         b.put(1, 0); // gaps_in_frame_num_value_allowed_flag
         b.ue(3); // pic_width_in_mbs_minus1
-        b.ue(mbs_high - 1); // pic_height_in_map_units_minus1
-        // frame_mbs_only, direct_8x8_inference, no cropping, vui_parameters_present.
-        b.put(4, 0b1101);
+        if let Some(mbaff) = fields {
+            // Map units of two macroblock rows: an odd `mbs_high` is cropped by 16 lines.
+            b.ue(mbs_high.div_ceil(2) - 1); // pic_height_in_map_units_minus1
+            b.put(1, 0); // frame_mbs_only_flag
+            b.put(1, u64::from(mbaff));
+            b.put(2, 0b11); // direct_8x8_inference, frame_cropping
+            // Left, right, top and bottom, the last two in units of 4 lines.
+            for v in [0, 0, 0, (mbs_high % 2) * 4] {
+                b.ue(v);
+            }
+            b.put(1, 1); // vui_parameters_present_flag
+        } else {
+            b.ue(mbs_high - 1); // pic_height_in_map_units_minus1
+            // frame_mbs_only, direct_8x8_inference, no cropping, vui_parameters_present.
+            b.put(4, 0b1101);
+        }
         b.put(1, u64::from(sar != 0)); // aspect_ratio_info_present_flag
         if sar != 0 {
             b.put(8, u64::from(sar));
@@ -2252,17 +2266,17 @@ pub(crate) mod tests {
         let err = |f: Feature| -> Result<(), Error> { Err(Error::Unsupported(f)) };
         // The first bytes of an IDR slice.
         let idr: &[u8] = &[0x65, 0x88, 0x80];
-        let sps = avc_sps(0, 3);
+        let sps = avc_sps(0, 3, None);
         let plain = |extra: &[Vec<u8>]| avc_source(&sps, extra, &[idr]);
         assert_eq!(run(plain(&[])), Ok(()));
         // The copy's only source of the sample aspect ratio is `pasp`: 4:3 is idc 14.
         let pasp = |h: u32, v: u32| bx(b"pasp", &[h.to_be_bytes(), v.to_be_bytes()].concat());
-        let wide = |extra: &[Vec<u8>]| run(avc_source(&avc_sps(14, 3), extra, &[idr]));
+        let wide = |extra: &[Vec<u8>]| run(avc_source(&avc_sps(14, 3, None), extra, &[idr]));
         assert_eq!(wide(&[]), err(Feature::SampleEntryBox));
         assert_eq!(wide(&[pasp(1, 1)]), err(Feature::SampleEntryBox));
         assert_eq!(wide(&[pasp(4, 3)]), Ok(()));
         // An entry size other than the SPS's.
-        let tall = avc_source(&avc_sps(0, 4), &[], &[idr]);
+        let tall = avc_source(&avc_sps(0, 4, None), &[], &[idr]);
         assert_eq!(run(tall), err(Feature::SampleEntryBox));
         // The configuration must match the entry type.
         let other = |kind: &[u8; 4], child: Vec<u8>| file(&[video_trak(1, visual(kind, &[child]))]);
@@ -2274,8 +2288,17 @@ pub(crate) mod tests {
         assert_eq!(run(plain(&[dv])), err(Feature::DolbyVision));
         // An SPS in a sample: the same one passes, another size does not.
         assert_eq!(run(avc_source(&sps, &[], &[&sps, idr])), Ok(()));
-        let grown = avc_source(&sps, &[], &[&avc_sps(0, 4), idr]);
+        let grown = avc_source(&sps, &[], &[&avc_sps(0, 4, None), idr]);
         assert_eq!(run(grown), err(Feature::Size));
+        // frame_mbs_only_flag 0 is interlace, with MBAFF or without, in the record or in a
+        // sample, though every picture here is a frame.
+        for mbaff in [false, true] {
+            let fields = avc_sps(0, 3, Some(mbaff));
+            let record = avc_source(&fields, &[], &[idr]);
+            assert_eq!(run(record), err(Feature::Codec), "{mbaff}");
+            let sample = avc_source(&sps, &[], &[&fields, idr]);
+            assert_eq!(run(sample), err(Feature::Codec), "{mbaff}");
+        }
         // SEI: pic_timing (1) and type 132 are not given to the copy; frame packing (45), a
         // Dolby T.35 message and a unit without its trailing byte are refused.
         let msg = |m: &[u8]| run(avc_source(&sps, &[], &[m, idr]));

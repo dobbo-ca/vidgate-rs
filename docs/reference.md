@@ -64,7 +64,7 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
   refused (`Unsupported(Sei)`). It gets the source decode part as `max_alloc`, and no picture
   limit (it counts pictures over its life). Its pictures are already cropped and carry no
   picture hash. It refuses a picture its slices do not cover and a `frame_num` gap
-  (`Malformed`), and a first picture that is not IDR, interlace and SVC or MVC units
+  (`Malformed`), and a first picture that is not IDR, MBAFF, field pictures and SVC or MVC units
   (`Unsupported(Codec)`), so no damaged H.264 source gives a record.
 - **Timestamp cursor.** A second walk of the same samples reads only the presentation times. It
   feeds `rate::Order::push_indexed` and `rate::Keep::new(ts, Timing.rate.target,

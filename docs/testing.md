@@ -157,7 +157,9 @@ Eight Dolby Vision MP4 files are HLG with an RPU in every sample: two 8.4 source
 scaled (`dv84_720.mp4`), one at 640x360 with B-frames (`dv84_b.mp4`, not read by vidgate's
 tests), and four that a source check refuses (`dv81.mp4`, `dv84_hev1.mp4`, `dv84_nal63.mp4`,
 `dv84_8bit.mp4`, 256x144); only `tests/copies.rs` and the reference path read them.
-The recipe also makes H.264 (`avc1`) movies (`h264_*`, libx264).
+The recipe also makes H.264 (`avc1`) movies (`h264_*`, libx264). The `fixtures` stage adds one
+that the recipe does not make, `h264_fi.mov` (x264 `fake-interlaced=1`: `frame_mbs_only_flag` 0
+with frame pictures), with no pinned sum.
 
 The `fixture-tests` stage puts them in `/fixtures` (`VIDGATE_FIXTURES`) and runs the two tests,
 which need the `fixtures` feature, so a plain `cargo test` skips them:
@@ -269,7 +271,8 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
 H.264 (`avc1`) sources have tests of their own. `h264_copies_pass`: the record of the
 `h264_full`, `h264_slices` and `h264_rot` copies passes (cap 360), with no picture hash
 checked. `h264_altered_copy_fails`: the `h264_slices` copy with the second half of its first
-sample inverted does not pass. `h264_refusals`: High 10 (`ChromaOrDepth`), interlace (`Codec`),
+sample inverted does not pass. `h264_refusals`: High 10 (`ChromaOrDepth`), interlace (`Codec`,
+MBAFF in `h264_i.mov` and `frame_mbs_only_flag` 0 with frame pictures only in `h264_fi.mov`),
 a second picture without its second slice and a `frame_num` gap (`Malformed`), a start that is
 not an IDR picture (`Codec`), and `av1::check` of `h264_sar.mov` with a `pasp` of 1:1
 (`SampleEntryBox`). The damaged sources are made in the test by turning slice NAL units into
