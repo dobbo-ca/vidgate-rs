@@ -3,7 +3,8 @@
 //! NAL units of each source sample (H.265 7.3.1, 7.3.2.4, 7.3.5) and groups the SEI messages by
 //! picture as hevc-rs's decoder does: a prefix SEI waits for the next picture, the prefix SEI
 //! arrays of the `hvcC` for the first picture in decode order, and a suffix SEI belongs to the
-//! picture of its sample. The mapping follows H.265 D.2 and AV1 5.8 and 6.7.
+//! picture of its sample. The mapping follows H.265 D.2 and AV1 5.8 and 6.7. An H.264 source's
+//! messages are read the same way and take the same mapping (`docs/av1.md`, H.264 sources).
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek};
@@ -12,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use isobmff::{Extent, Sample};
 
 use crate::av1::{hevc_err, read_into};
+use crate::avc::{self, Pasp};
 use crate::dovi_carry::{Carry, Rpu};
 use crate::rate::{Keep, Order};
 use crate::{Error, Feature, boxes};
@@ -21,6 +23,8 @@ const CHROMA: Error = Error::Unsupported(Feature::ChromaOrDepth);
 const COLOUR: Error = Error::Unsupported(Feature::Colour);
 const SIZE: Error = Error::Unsupported(Feature::Size);
 const TIMING: Error = Error::Unsupported(Feature::Timing);
+const SAMPLE_ENTRY: Error = Error::Unsupported(Feature::SampleEntryBox);
+const CODEC: Error = Error::Unsupported(Feature::Codec);
 
 /// The ITU-T T.35 country code (United States) and provider code of a Dolby Vision RPU.
 const DOLBY_T35: [u8; 3] = [0xB5, 0x00, 0x3B];
@@ -289,6 +293,47 @@ fn sps(nal: &[u8], first: &First, cap: usize) -> Result<(), Error> {
     }
 }
 
+/// The H.264 SPS NAL unit `nal` against `first`, read as h264-rs reads an `avcC` record that
+/// holds it: another depth, `ChromaOrDepth`; another cropped size, `Size`; no VUI, or other
+/// colour fields, `Colour`; a sample aspect ratio that `pasp` does not keep, `SampleEntryBox`.
+/// h264-rs refuses another profile or chroma format. `frame_mbs_only_flag` 0 is interlace,
+/// `Codec`, even when every picture is a frame: h264-rs decodes such frames. `cap`: the bytes it
+/// may use.
+fn avc_sps(nal: &[u8], first: &First, pasp: Pasp, cap: usize) -> Result<(), Error> {
+    let len = u16::try_from(nal.len()).map_err(|_| Error::Malformed)?;
+    let n = nal.len().saturating_add(9);
+    if n > cap {
+        return Err(Error::LimitExceeded);
+    }
+    let mut record = Vec::new();
+    record
+        .try_reserve_exact(n)
+        .map_err(|_| Error::LimitExceeded)?;
+    // configurationVersion 1, the profile and level bytes, 4-byte lengths, one SPS, no PPS.
+    record.extend_from_slice(&[1, 0, 0, 0, 0xFF, 1]);
+    record.extend_from_slice(&len.to_be_bytes());
+    record.extend_from_slice(nal);
+    record.push(0);
+    let limits = avc::limits(cap.saturating_sub(n));
+    let i = ::h264::probe_avcc(&record, &limits).map_err(avc::err)?;
+    let frames_only = i.frame_mbs_only;
+    let i = avc::info(i);
+    if i.bit_depth_luma != first.depth {
+        return Err(CHROMA);
+    }
+    if (i.width, i.height) != first.size {
+        return Err(SIZE);
+    }
+    let v = i.vui.filter(|v| colour(v) == first.colour).ok_or(COLOUR)?;
+    if !avc::sar_kept(&v, pasp) {
+        return Err(SAMPLE_ENTRY);
+    }
+    if !frames_only {
+        return Err(CODEC);
+    }
+    Ok(())
+}
+
 /// The type of a NAL unit of layer 0 from its header bytes (H.265 7.3.1.2); `None` for another
 /// layer, which hevc-rs skips. `forbidden_zero_bit` set or `nuh_temporal_id_plus1` 0 is
 /// `Malformed`.
@@ -390,6 +435,28 @@ fn dropped_hash(rbsp: &[u8], used: usize) -> bool {
 /// `cap` bytes.
 fn sei(nal: &[u8], into: &mut Vec<Message>, cap: usize, hashes: bool) -> Result<(), Error> {
     let payload = nal.get(2..).unwrap_or_default();
+    messages(payload, into, cap, hashes).map(drop)
+}
+
+/// The messages of the H.264 SEI NAL unit `nal`, appended to `into`. h264-rs keeps every one,
+/// so one that would take `into` past [`MAX_METADATA`] is `LimitExceeded`, not dropped. A
+/// malformed unit is `Unsupported(Sei)`, as vidcopy-rs reports it.
+fn avc_sei(nal: &[u8], into: &mut Vec<Message>, cap: usize) -> Result<(), Error> {
+    match messages(nal.get(1..).unwrap_or_default(), into, cap, false) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Error::LimitExceeded),
+        Err(Error::Malformed) => Err(SEI),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`sei`] of the escaped `payload` after a NAL unit header; `true` when a message was dropped.
+fn messages(
+    payload: &[u8],
+    into: &mut Vec<Message>,
+    cap: usize,
+    hashes: bool,
+) -> Result<bool, Error> {
     let left = cap.checked_sub(payload.len()).ok_or(Error::LimitExceeded)?;
     let mut rbsp = Vec::new();
     rbsp.try_reserve_exact(payload.len())
@@ -417,7 +484,7 @@ fn sei(nal: &[u8], into: &mut Vec<Message>, cap: usize, hashes: bool) -> Result<
         v.extend_from_slice(p);
         into.push(Message { ty, payload: v });
     }
-    Ok(())
+    Ok(n < walk(&rbsp).count())
 }
 
 /// The scan of the source samples, in decode order.
@@ -436,9 +503,63 @@ pub(crate) struct Scan {
     hdr: [Option<Vec<u8>>; 2],
     /// Refuse to drop a decoded picture hash (the reference path checks every one).
     hashes: bool,
+    /// The entry's `pasp`, when the source is H.264 (`avc1`); `None` for HEVC.
+    avc: Option<Pasp>,
 }
 
 impl Scan {
+    /// The scan of the samples of the `avcC` payload `avcc` (ISO/IEC 14496-15 5.3.3.1) of an
+    /// H.264 source whose entry has `pasp`. Every SPS NAL unit, in either list of the record or
+    /// in a sample, is checked against `first` (see [`avc_sps`]); the record holds no SEI
+    /// message. `cap`: the bytes it may use. A record that does not parse is `Malformed`.
+    // ponytail: every SPS is checked, not only those a picture uses (the HEVC scan): stricter, so
+    // a stream with an unused odd SPS is refused. Track the PPS and slice ids if that matters.
+    pub(crate) fn avc(
+        avcc: &[u8],
+        first: First,
+        hdr: [Option<Vec<u8>>; 2],
+        pasp: Pasp,
+        cap: usize,
+    ) -> Result<Scan, Error> {
+        let (Some(&b4), Some(mut rest)) = (avcc.get(4), avcc.get(5..)) else {
+            return Err(Error::Malformed);
+        };
+        let len = (b4 & 3) + 1;
+        if len == 3 {
+            return Err(Error::Malformed);
+        }
+        let s = Scan {
+            len,
+            first,
+            pending: Vec::new(),
+            sps: Default::default(),
+            pps: [None; 64],
+            hdr,
+            hashes: false,
+            avc: Some(pasp),
+        };
+        // The SPS list, whose count is the low 5 bits, and the PPS list. h264-rs takes an SPS
+        // from either.
+        for mask in [0x1F, 0xFF] {
+            let [count, tail @ ..] = rest else {
+                return Err(Error::Malformed);
+            };
+            rest = tail;
+            for _ in 0..(*count & mask) {
+                let [l0, l1, tail @ ..] = rest else {
+                    return Err(Error::Malformed);
+                };
+                let n = usize::from(u16::from_be_bytes([*l0, *l1]));
+                let (nal, tail) = tail.split_at_checked(n).ok_or(Error::Malformed)?;
+                rest = tail;
+                if nal.first().is_some_and(|h| h & 0x1F == 7) {
+                    avc_sps(nal, &s.first, pasp, cap.saturating_sub(s.held()))?;
+                }
+            }
+        }
+        Ok(s)
+    }
+
     /// The scan of the samples of the `hvcC` payload `hvcc` (ISO/IEC 14496-15 8.3.3.1): its SPS
     /// and PPS NAL units are kept for the pictures that use them, and the messages of its prefix
     /// SEI NAL units wait for the first picture; a suffix SEI there has no picture and is left
@@ -470,6 +591,7 @@ impl Scan {
             pps: [None; 64],
             hdr,
             hashes,
+            avc: None,
         };
         for _ in 0..arrays {
             let [_, n0, n1, tail @ ..] = rest else {
@@ -573,6 +695,10 @@ impl Scan {
     /// at every NAL unit. A length past the sample, or a NAL unit shorter than its header or
     /// with a bad one, is `Malformed`. With `hashes`, so is a decoded picture hash with no open
     /// picture, and a second picture in the sample is `Unsupported(Timing)`.
+    ///
+    /// In H.264 the picture starts at the first slice (NAL unit type 1 or 5) of the sample, a
+    /// SEI after it waits for the next picture, as in h264-rs, and each SPS is checked where it
+    /// is (see [`avc_sps`]). payloadType 132 is no hash there and is not given to the caller.
     pub(crate) fn sample<R: Read + Seek>(
         &mut self,
         r: &mut R,
@@ -599,14 +725,39 @@ impl Scan {
                 .checked_add(n)
                 .filter(|&x| x <= end)
                 .ok_or(Error::Malformed)?;
-            let [h0, h1]: [u8; 2] = boxes::bytes(r, start, pos)?;
-            let Some(kind) = nal_type(h0, h1)? else {
-                continue;
-            };
             let held = used
                 .saturating_add(self.held())
                 .saturating_add(pic.as_ref().map_or(0, cost));
             let room = cap.saturating_sub(held);
+            if let Some(pasp) = self.avc {
+                let [h]: [u8; 1] = boxes::bytes(r, start, pos)?;
+                if h & 0x80 != 0 {
+                    return Err(Error::Malformed);
+                }
+                match h & 0x1F {
+                    1 | 5 if pic.is_none() => pic = Some(std::mem::take(&mut self.pending)),
+                    kind @ (6 | 7) => {
+                        let mut nal = Vec::new();
+                        let at = Extent {
+                            offset: start,
+                            length: n,
+                        };
+                        read_into(r, at, &mut nal, room)?;
+                        let left = room.saturating_sub(nal.capacity());
+                        if kind == 6 {
+                            avc_sei(&nal, &mut self.pending, left)?;
+                        } else {
+                            avc_sps(&nal, &self.first, pasp, left)?;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let [h0, h1]: [u8; 2] = boxes::bytes(r, start, pos)?;
+            let Some(kind) = nal_type(h0, h1)? else {
+                continue;
+            };
             match kind {
                 0..=9 | 16..=21 => {
                     let mut nal = Vec::new();
@@ -657,7 +808,9 @@ impl Scan {
             }
         }
         let mut pic = pic.unwrap_or_default();
-        if self.hashes {
+        if self.avc.is_some() {
+            pic.retain(|m| m.ty != HASH);
+        } else if self.hashes {
             pic.retain(|m| m.ty != PREFIX_HASH);
         }
         Ok(pic)
@@ -1246,6 +1399,7 @@ pub(crate) mod tests {
             pps: [None; 64],
             hdr: [None, None],
             hashes,
+            avc: None,
         };
         s.sps[0] = Some((Vec::new(), true));
         s.pps[0] = Some(0);

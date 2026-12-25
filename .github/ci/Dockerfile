@@ -1,5 +1,5 @@
 # CI image: every check runs inside this Dockerfile, so CI and a local `docker buildx build` run the
-# same steps. The dependencies, isobmff-rs, av1-rs, hevc-rs, yuvscale-rs and dovi-rs, are git
+# same steps. The dependencies, isobmff-rs, av1-rs, hevc-rs, h264-rs, yuvscale-rs and dovi-rs, are git
 # dependencies pinned by rev in public GitHub repos (yuvscale-rs brings rayon from crates.io,
 # pinned by the lockfile). They are fetched in their own layer from the manifest and lockfile
 # alone, so only a change to those fetches again; every later step runs offline.
@@ -121,8 +121,8 @@ COPY --from=oracle /report /
 FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS fixture-recipe
 RUN mkdir /recipe \
     && for f in make.sh SHA256SUMS; do \
-         curl -fsSL -o "/recipe/$f" \
-           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/d076a48735790897caedd00962deea5e1c8bde7d/tests/fixtures/$f"; \
+         curl -fsSL --retry 6 --retry-all-errors --retry-delay 5 -o "/recipe/$f" \
+           "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/5e8fd061ed03101a783d5217856e3e0f157c39d1/tests/fixtures/$f"; \
        done
 
 # The fixtures, made by that script with the tools of the fixture-tools stage and checked against
@@ -130,6 +130,13 @@ RUN mkdir /recipe \
 FROM fixture-tools AS fixtures
 COPY --from=fixture-recipe /recipe/ /work/
 RUN sh /work/make.sh /fixtures
+# One fixture that the recipe does not make (tests/copies.rs, h264_refusals): H.264 with
+# frame_mbs_only_flag 0, no MBAFF and every picture a frame (x264 fake-interlaced), with the size
+# of h264_slices.mov. Its test needs only the refusal, so no sum is pinned.
+RUN ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x180:rate=30 \
+      -frames:v 3 -pix_fmt yuv420p -c:v libx264 -preset fast -color_primaries bt709 -color_trc bt709 \
+      -colorspace bt709 -color_range tv -x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709:fake-interlaced=1 \
+      -f mov /fixtures/h264_fi.mov
 
 # Real copies: vidcopy-rs's pipeline tests at a pinned commit encode the fixtures to fragmented
 # AV1 MP4 copies (Dolby Vision 8.4 sources to AV1 Dolby Vision 10.4 included) and keep every
@@ -138,8 +145,8 @@ RUN sh /work/make.sh /fixtures
 # them: check the list again when the pin moves.
 FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS copies
 RUN git clone -q https://github.com/dobbo-ca/vidcopy-rs.git /vidcopy \
-    && git -C /vidcopy checkout -q d076a48735790897caedd00962deea5e1c8bde7d \
-    && test "$(git -C /vidcopy rev-parse HEAD)" = d076a48735790897caedd00962deea5e1c8bde7d
+    && git -C /vidcopy checkout -q 5e8fd061ed03101a783d5217856e3e0f157c39d1 \
+    && test "$(git -C /vidcopy rev-parse HEAD)" = 5e8fd061ed03101a783d5217856e3e0f157c39d1
 WORKDIR /vidcopy
 RUN cargo fetch --locked
 COPY --from=fixtures /fixtures /fixtures

@@ -1,7 +1,7 @@
 //! A quality gate for video copies, in pure Rust. Its dependencies are isobmff-rs, the
-//! container parser it checks against, av1-rs and hevc-rs, whose header readers give the
+//! container parser it checks against, av1-rs, hevc-rs and h264-rs, whose header readers give the
 //! bitstream facts of the copy and of the source, and yuvscale-rs, the scaler of the reference
-//! path, where hevc-rs also decodes the source (`docs/reference.md`).
+//! path, where hevc-rs or h264-rs also decodes the source (`docs/reference.md`).
 //!
 //! - [`Ssimulacra2`]: SSIMULACRA2 as computed by the `ssimulacra2` tool of libjxl v0.11.2, ported
 //!   operation for operation (`docs/ssimulacra2.md`). One value holds the buffers for one frame
@@ -49,6 +49,7 @@
 )]
 
 pub mod av1;
+mod avc;
 mod boxes;
 pub mod census;
 mod chan;
@@ -159,7 +160,9 @@ pub enum Error {
     /// exactly the 0x80 trailing byte, an MDCV SEI message other than 24 bytes or a CLL one other
     /// than 4; for the reference path (`docs/reference.md`), a decoded picture hash payload other
     /// than `1 + 3 * n` bytes, two hashes of one picture and type that differ, a hash outside a
-    /// picture, or a source sample that hevc-rs finds invalid.
+    /// picture, or a source sample that hevc-rs finds invalid. For an `avc1` source: an `avcC`
+    /// record or a sample that h264-rs finds invalid, a `frame_num` gap and a picture its slices
+    /// do not cover among it.
     Malformed,
     /// isobmff-rs cannot parse the file; the text is its error class (`truncated`, `malformed`,
     /// `no-moov`, ...).
@@ -190,14 +193,16 @@ pub enum Feature {
     /// No video track, or no video samples.
     VideoTrackCount,
     /// A short side outside 16..=2160, or a short-side cap outside 16..=1080; for `av1::check`,
-    /// also the hevc-rs size limits of the `hvcC` probe, or an SPS in the `hvcC` or a sample with
-    /// another cropped size; for the reference path, a decoded picture of another cropped size or
-    /// a conformance window that leaves no sample.
+    /// also the hevc-rs size limits of the `hvcC` probe (h264-rs's limits on an `avcC` are
+    /// `LimitExceeded`), or an SPS in the `hvcC`, the `avcC` or a sample with another cropped
+    /// size; for the reference path, a decoded picture of another cropped size or a conformance
+    /// window that leaves no sample.
     Size,
     /// Colour metadata outside the allow-list: a chroma sample location type above 5; for
     /// [`av1::check`], also no VUI, VUI code points outside the allow-list, or a `colr` that
-    /// differs from the VUI, or an SPS in the `hvcC` or a sample with another VUI colour, or an
-    /// MDCV (CLL) SEI message whose payload differs from the source entry's `mdcv` (`clli`).
+    /// differs from the VUI, or an SPS in the `hvcC`, the `avcC` or a sample with another VUI
+    /// colour, or an MDCV (CLL) SEI message whose payload differs from the source entry's `mdcv`
+    /// (`clli`).
     Colour,
     /// An edit list shape other than one edit, or one empty edit and one edit, or an edit of a
     /// track that is not video that ends at least one movie tick after its media.
@@ -206,8 +211,9 @@ pub enum Feature {
     EditListRate,
     /// A video track with other than one sample entry, an entry the sample-entry walk fails, or
     /// a `clap` with a denominator of 0; for [`av1::check`], also `hvcC` profile, tier and level
-    /// bytes that differ from the SPS, or an entry size other than the SPS's cropped size; a
-    /// `meta` or `tmcd` track with other than one sample entry.
+    /// bytes that differ from the SPS, or an entry size other than the SPS's cropped size, or,
+    /// for an `avc1` entry, a VUI sample aspect ratio other than 1:1 that its `pasp` does not
+    /// keep; a `meta` or `tmcd` track with other than one sample entry.
     SampleEntryBox,
     /// A `tapt` on a track that is not video, a second `tapt`, or one with children other than
     /// one each of `clef`, `prof` and `enof` of 20 bytes.
@@ -222,8 +228,10 @@ pub enum Feature {
     /// ITU-T T.35 SEI message with the Dolby Vision prefix.
     DolbyVision,
     /// A video sample entry other than HEVC, AVC or AV1, or an HEVC entry without a readable
-    /// `hvcC`; for [`av1::check`], any source entry other than HEVC, or an HEVC extension hevc-rs
-    /// does not read.
+    /// `hvcC`; for [`av1::check`], any source entry other than `hvc1` or `hev1` with an `hvcC` and
+    /// `avc1` with an `avcC`, or an HEVC extension hevc-rs does not read; for the reference path,
+    /// an H.264 feature h264-rs does not decode or a stream whose first picture is not an IDR
+    /// picture; for both, an H.264 SPS with `frame_mbs_only_flag` 0 (interlace).
     Codec,
     /// A source `mp4a` entry of version 1 or 2 that cannot be written as an entry of version 0
     /// (`docs/plans/2026-12-14-quicktime-mp4a.md`), or with a `chan` box whose channel order
@@ -232,13 +240,15 @@ pub enum Feature {
     AudioCodec,
     /// An HEVC source that is not 4:2:0 at 8 or 10 bits with equal luma and chroma depths, uses a
     /// range extension tool, or is not Main, Main 10, Main Intra or Main 10 Intra; for
-    /// [`av1::check`], also an SPS in the `hvcC` or a sample with another depth.
+    /// [`av1::check`], also an SPS in the `hvcC` or a sample with another depth. An H.264 source
+    /// that is not Baseline, Main or High, 4:2:0, 8 bits.
     ChromaOrDepth,
     /// An SEI message the copy does not carry (`docs/av1.md`, Metadata): a `payloadType` other
     /// than 0, 1, 3, 5, 6, 129, 130, 132, 136, 137, 144, 147 and 148, an ITU-T T.35 message
     /// other than Dolby Vision's, or a mastering display value AV1 cannot hold; for the reference
     /// path, a decoded picture hash with a reserved `hash_type`, or one past the 1 MiB of SEI a
-    /// picture may hold.
+    /// picture may hold. For an `avc1` source, also a malformed SEI message and, for the reference
+    /// path, a picture timing time code.
     Sei,
     /// A track whose handler is not `vide`, `pict`, `soun`, `meta` or `tmcd`, a `meta` track whose
     /// entry is not `mebx`, or a `tmcd` track whose entry is not `tmcd` (`docs/tracks.md`, source

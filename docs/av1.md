@@ -1,14 +1,15 @@
 # AV1 bitstream checks
 
-`av1::check` checks the AV1 bitstream of a copy against its HEVC source: the `av1C` and the
-sequence header, the colour, the frame size, the frame structure, the sample flags, the declared
-level, the AV1 Annex A limits with the byte-rate cap, the `btrt`, and the metadata OBUs against
-the source's SEI messages. The source facts come from its `hvcC`, read with hevc-rs's
-`probe_hvcc`, and from the crate's own scan of the source samples' NAL units; the copy is read
-with av1-rs's `HeaderReader` and with the crate's own OBU walk. Specs: AV1 (OBUs 5.3 and 6.2,
-the sequence header 5.5, metadata 5.8 and 6.7, the frame header 5.9, Annex A.3), AV1-ISOBMFF
-(`av1C` 2.3), H.265 (NAL units 7.3.1, the SPS 7.3.2.2, SEI 7.3.5 and D.2, the profiles A.3) and
-ISO/IEC 14496-15 (`hvcC` 8.3.3).
+`av1::check` checks the AV1 bitstream of a copy against its HEVC or H.264 source: the `av1C` and
+the sequence header, the colour, the frame size, the frame structure, the sample flags, the
+declared level, the AV1 Annex A limits with the byte-rate cap, the `btrt`, and the metadata OBUs
+against the source's SEI messages. The source facts come from its `hvcC`, read with hevc-rs's
+`probe_hvcc` (an H.264 source: its `avcC`, with h264-rs's `probe_avcc`; H.264 sources, below),
+and from the crate's own scan of the source samples' NAL units; the copy is read with av1-rs's
+`HeaderReader` and with the crate's own OBU walk. Specs: AV1 (OBUs 5.3 and 6.2, the sequence
+header 5.5, metadata 5.8 and 6.7, the frame header 5.9, Annex A.3), AV1-ISOBMFF (`av1C` 2.3),
+H.265 (NAL units 7.3.1, the SPS 7.3.2.2, SEI 7.3.5 and D.2, the profiles A.3), H.264 (the SPS
+7.3.2.1, the VUI E.1) and ISO/IEC 14496-15 (`avcC` 5.3.3, `hvcC` 8.3.3).
 
 ## API
 
@@ -63,7 +64,8 @@ end in every case, so a source error in a late sample is always an `Err`.
 
 1. Not exactly one video track (handler `vide` or `pict`): `Unsupported(VideoTrackCount)`.
 2. A video track with other than one sample entry: `Unsupported(SampleEntryBox)`.
-3. An entry other than `hvc1` or `hev1`, or one without a parsed `hvcC`: `Unsupported(Codec)`.
+3. An entry other than `hvc1`, `hev1` or `avc1` (H.264 sources, below), or an `hvc1` or `hev1`
+   one without a parsed `hvcC`: `Unsupported(Codec)`.
 4. The hevc-rs probe of the `hvcC` payload fails: 4:2:2, 4:4:4, a depth above 12 or a range
    extension tool: `Unsupported(ChromaOrDepth)`; invalid data, or no SPS: `Malformed`; its
    width, height or picture size limits: `Unsupported(Size)`; its allocation limit:
@@ -119,6 +121,52 @@ not checked. A probe error maps as in step 4; not 4:2:0 at 8 or 10 bits with equ
 chroma depths, or another depth: `Unsupported(ChromaOrDepth)`; another cropped size:
 `Unsupported(Size)`; no VUI, or other primaries, transfer, matrix, `video_full_range_flag` or
 `chroma_sample_loc_type_top_field`: `Unsupported(Colour)`.
+
+## H.264 sources
+
+An `avc1` entry with an `avcC` (ISO/IEC 14496-15 5.3.3.1) is an H.264 source; `avc3` and the
+other entry types stay `Unsupported(Codec)`. The errors and the refusals are vidcopy-rs's, but
+for interlace (below). The steps above change as follows:
+
+- Step 3: an `avc1` entry without an `avcC` as its first configuration child is
+  `Unsupported(Codec)`.
+- Steps 4 to 7: h264-rs's `probe_avcc` reads the first SPS of the record. A profile, chroma
+  format or depth it does not take (High 10, 4:2:2 and 4:4:4 are profiles of their own):
+  `Unsupported(ChromaOrDepth)`; invalid data, or no SPS: `Malformed`; its size and allocation
+  limits: `LimitExceeded`; any other feature it refuses: `Unsupported(Codec)`. The profile and
+  level bytes of the record are not compared.
+- Steps 8 to 10: as for HEVC, with the cropped size of the SPS.
+- Step 11: the same walk. An entry with a `dvcC` or `dvvC` is `Unsupported(DolbyVision)`: the
+  Dolby Vision 8.4 rules are HEVC's. The payload of `pasp` is kept too.
+- Step 12: the record holds no SEI message. A record that does not parse, or a NAL unit length
+  size of 3, is `Malformed`.
+- Step 14: the SEI scan reads the one-byte NAL unit header; `forbidden_zero_bit` set, or a NAL
+  unit of no bytes, is `Malformed`.
+
+**SPS rule.** Every SPS NAL unit, in either list of the `avcC` (h264-rs takes one from both)
+and in a sample, is checked against the first: the depth (`ChromaOrDepth`), the cropped size
+(`Size`), the colour fields of the VUI (`Colour`) and the sample aspect ratio
+(`SampleEntryBox`). HEVC checks only the SPS a picture uses; this is stricter.
+
+**Interlace.** An SPS with `frame_mbs_only_flag` 0, in the `avcC` or in a sample, is
+`Unsupported(Codec)`, with MBAFF or without, also when every picture is a frame. h264-rs decodes
+such frames, so the two fields of an interlaced picture would be scaled together and the scores
+would not see it. vidgate reads the flag from h264-rs's `Info` of each SPS.
+
+**Sample aspect ratio.** The copy's only source of it is the entry's `pasp`, so a VUI ratio
+other than 1:1 needs a `pasp` of the same ratio, else `Unsupported(SampleEntryBox)`. An
+unspecified or reserved `aspect_ratio_idc` needs none.
+
+**SEI.** The picture of a sample starts at its first slice (NAL unit type 1 or 5) and takes the
+messages before it; a SEI NAL unit (type 6) after it waits for the next picture, as in h264-rs.
+The messages take the mapping of SEI rules below, but payloadType 132 is no picture hash in
+H.264 and is dropped. h264-rs keeps every message, so one past the 1 MiB of a picture is
+`LimitExceeded`, not left out; a malformed SEI NAL unit is `Unsupported(Sei)`, not
+`Malformed`.
+
+`av1::check` does not decode. What only the decoder refuses (a `frame_num` gap, a
+picture its slices do not cover, a first picture that is not IDR, a picture timing time code)
+is refused by the reference path (`docs/reference.md`), as for HEVC.
 
 ## Rules
 

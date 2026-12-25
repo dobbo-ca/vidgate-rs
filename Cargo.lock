@@ -16,6 +16,11 @@ version = "0.1.0"
 source = "git+https://github.com/dobbo-ca/dovi-rs?rev=3fe7e1ea96471beadb1f91366925cf329c15425a#3fe7e1ea96471beadb1f91366925cf329c15425a"
 
 [[package]]
+name = "h264"
+version = "0.1.0"
+source = "git+https://github.com/dobbo-ca/h264-rs?rev=0e15174e76716b309ad55c4e26b782d9f27510a5#0e15174e76716b309ad55c4e26b782d9f27510a5"
+
+[[package]]
 name = "hevc"
 version = "0.1.0"
 source = "git+https://github.com/dobbo-ca/hevc-rs?rev=c148cdc2f5e2b50044946fe36dcd9cbb177e1d16#c148cdc2f5e2b50044946fe36dcd9cbb177e1d16"
@@ -39,6 +44,7 @@ version = "0.1.0"
 dependencies = [
  "av1",
  "dovi",
+ "h264",
  "hevc",
  "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=2cf031163211ab7c254b9a5c5db89a2a4ba73bf5)",
  "yuvscale",

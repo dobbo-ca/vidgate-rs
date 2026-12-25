@@ -31,7 +31,7 @@ source samples, decode order        source timestamps        copy samples
 The path calls the shared libraries directly and never the pipeline crate (the CI grep on
 `Cargo.toml` stays). The sample walk, the kept-frame decision, the picture pairing, the hash,
 the colour conversion, the scores and every pass/fail rule are this crate's code. The decoders
-(hevc-rs, av1-rs) and the scaler (yuvscale-rs) are shared with the pipeline; that is the
+(hevc-rs, h264-rs, av1-rs) and the scaler (yuvscale-rs) are shared with the pipeline; that is the
 shared-code risk the gate accepts and documents.
 
 ## Inputs
@@ -59,6 +59,13 @@ kept frame, cropped and scaled, in presentation order with its kept index. It re
   own scan is what refuses a malformed SEI NAL unit (`Malformed`, as in `docs/av1.md`); the
   decoder runs with `Options::metadata` off, so its `strict_sei` has no effect and is not relied
   on.
+- **H.264 sources** (`docs/av1.md`, H.264 sources). The same walk, with h264-rs's decoder for
+  hevc-rs's (`Decoder::with_avcc`), its `Options::metadata` on, so a picture timing time code is
+  refused (`Unsupported(Sei)`). It gets the source decode part as `max_alloc`, and no picture
+  limit (it counts pictures over its life). Its pictures are already cropped and carry no
+  picture hash. It refuses a picture its slices do not cover and a `frame_num` gap
+  (`Malformed`), and a first picture that is not IDR, MBAFF, field pictures and SVC or MVC units
+  (`Unsupported(Codec)`), so no damaged H.264 source gives a record.
 - **Timestamp cursor.** A second walk of the same samples reads only the presentation times. It
   feeds `rate::Order::push_indexed` and `rate::Keep::new(ts, Timing.rate.target,
   params.full_frame_rate)` (the same construction as `timing::check`) and runs ahead of the

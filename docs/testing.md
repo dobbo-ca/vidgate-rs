@@ -141,7 +141,7 @@ distinct references, the current frame and 4 tile workers, not the estimate's ca
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`d076a48735790897caedd00962deea5e1c8bde7d` (a file fetch, not a Cargo dependency). The `fixtures`
+`5e8fd061ed03101a783d5217856e3e0f157c39d1` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, and dovi_tool 2.3.4 from its GitHub release,
 checked by SHA-256: the pins of vidcopy-rs's own fixture stage), and the script checks every file
@@ -157,6 +157,9 @@ Eight Dolby Vision MP4 files are HLG with an RPU in every sample: two 8.4 source
 scaled (`dv84_720.mp4`), one at 640x360 with B-frames (`dv84_b.mp4`, not read by vidgate's
 tests), and four that a source check refuses (`dv81.mp4`, `dv84_hev1.mp4`, `dv84_nal63.mp4`,
 `dv84_8bit.mp4`, 256x144); only `tests/copies.rs` and the reference path read them.
+The recipe also makes H.264 (`avc1`) movies (`h264_*`, libx264). The `fixtures` stage adds one
+that the recipe does not make, `h264_fi.mov` (x264 `fake-interlaced=1`: `frame_mbs_only_flag` 0
+with frame pictures), with no pinned sum.
 
 The `fixture-tests` stage puts them in `/fixtures` (`VIDGATE_FIXTURES`) and runs the two tests,
 which need the `fixtures` feature, so a plain `cargo test` skips them:
@@ -170,7 +173,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `d076a48735790897caedd00962deea5e1c8bde7d` (the fixture recipe's commit;
+commit `5e8fd061ed03101a783d5217856e3e0f157c39d1` (the fixture recipe's commit;
 it builds with its own `Cargo.lock`) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies` (all but seven that write no copy), so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
@@ -264,6 +267,16 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   `copies_match_dav1d` does not read these copies yet (the `dav1d` stage decodes them as well).
   Real phone Dolby Vision clips are not used here: they carry location metadata, and public CI
   would have to fetch them by URL, strip it before use and carry the CC-BY attribution of one.
+
+H.264 (`avc1`) sources have tests of their own. `h264_copies_pass`: the record of the
+`h264_full`, `h264_slices` and `h264_rot` copies passes (cap 360), with no picture hash
+checked. `h264_altered_copy_fails`: the `h264_slices` copy with the second half of its first
+sample inverted does not pass. `h264_refusals`: High 10 (`ChromaOrDepth`), interlace (`Codec`,
+MBAFF in `h264_i.mov` and `frame_mbs_only_flag` 0 with frame pictures only in `h264_fi.mov`),
+a second picture without its second slice and a `frame_num` gap (`Malformed`), a start that is
+not an IDR picture (`Codec`), and `av1::check` of `h264_sar.mov` with a `pasp` of 1:1
+(`SampleEntryBox`). The damaged sources are made in the test by turning slice NAL units into
+filler data, so no size or offset moves; each gives a record before it is damaged.
 
 ## Reference path (`src/reference.rs`, `src/md5.rs`, job `fixtures`)
 
