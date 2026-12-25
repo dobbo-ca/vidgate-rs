@@ -1218,7 +1218,7 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::boxes::tests::Bits as Writer;
+    use crate::boxes::build::Bits as Writer;
 
     fn msg(ty: u32, payload: &[u8]) -> Message {
         Message {
