@@ -141,7 +141,7 @@ distinct references, the current frame and 4 tile workers, not the estimate's ca
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`6546d0f979d3430993747ef713001280726a3122` (a file fetch, not a Cargo dependency). The `fixtures`
+`d076a48735790897caedd00962deea5e1c8bde7d` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, and dovi_tool 2.3.4 from its GitHub release,
 checked by SHA-256: the pins of vidcopy-rs's own fixture stage), and the script checks every file
@@ -152,10 +152,11 @@ with PCM audio and with two video tracks, MP4 files with AAC audio and `udta`/`m
 a file with a `tapt`, an HLG file with `mdcv` and `clli` boxes, files with BT.601 625-line and
 525-line colour codes, PQ files whose HDR metadata is in SEI messages, in boxes, or in both, and
 two PQ files whose SEI differs from the boxes (`pq_boxes_differ.mov`, `pq_mdcv_differ.mov`).
-Six Dolby Vision MP4 files are 256x144 HLG with an RPU in every sample: two 8.4 sources at 24 and
-60 frames per second (`dv84.mp4`, `dv84_60.mp4`), and four that a source check refuses
-(`dv81.mp4`, `dv84_hev1.mp4`, `dv84_nal63.mp4`, `dv84_8bit.mp4`); only `tests/copies.rs` and
-the reference path read them.
+Eight Dolby Vision MP4 files are HLG with an RPU in every sample: two 8.4 sources at 24 and
+60 frames per second (`dv84.mp4`, `dv84_60.mp4`, 256x144), one at 1280x720 that is copied
+scaled (`dv84_720.mp4`), one at 640x360 with B-frames (`dv84_b.mp4`, not read by vidgate's
+tests), and four that a source check refuses (`dv81.mp4`, `dv84_hev1.mp4`, `dv84_nal63.mp4`,
+`dv84_8bit.mp4`, 256x144); only `tests/copies.rs` and the reference path read them.
 
 The `fixture-tests` stage puts them in `/fixtures` (`VIDGATE_FIXTURES`) and runs the two tests,
 which need the `fixtures` feature, so a plain `cargo test` skips them:
@@ -169,8 +170,8 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `3abb953f32357289850f0a2c7e5b2c8150ffd264` (later than the fixture recipe's, with the same
-`make.sh` and `SHA256SUMS`; it builds with its own `Cargo.lock`) and
+commit `d076a48735790897caedd00962deea5e1c8bde7d` (the fixture recipe's commit;
+it builds with its own `Cargo.lock`) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies` (all but seven that write no copy), so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
@@ -250,15 +251,13 @@ release (`cargo test --release`) with `--show-output`, so the per-copy scores pr
   alone do not refuse the negatives, and the configuration and per-sample rules have unit tests
   in `src/dovi_carry.rs`.
 - `dolby_vision_copies`: the three copies of the Dolby Vision 8.4 sources, `dv84.av1.mp4` and
-  `dv84_60.av1.mp4` (cap 360, 48 and 24 frames) and `dv84_72.av1.mp4` (`dv84.mp4` at a cap of 72,
-  128x72, 48 frames), made by vidcopy-rs at the pinned commit (AV1 Dolby Vision 10.4: a `dvvC` and
-  one T.35 RPU OBU per unit). Each passes the census and the sample-entry walk (one `av01` entry
-  with one `dvvC`), and `check_av1` against its source gives a record whose every check runs and
-  passes, `tracks.dolby` and `av1.metadata` included, with `decode` `[frames, -1]` and the
-  codecs Dolby Vision string `dav1.10.01`; `pass()` is true for the two 256x144 copies. The
-  128x72 copy is below the SSIMULACRA2 floors at quality 75, so for it only
-  `reference.ssimulacra2` may fail, with a `p1` of at least 5500 (the waiver of vidcopy-rs's own
-  gate). The control is the `hdr` copy against `hdr.mov`, a 10-bit HLG pair with no Dolby Vision
+  `dv84_60.av1.mp4` (cap 360, 48 and 24 frames) and `dv84_360.av1.mp4` (`dv84_720.mp4` at a cap
+  of 360, 640x360, 48 frames), made by vidcopy-rs at the pinned commit (AV1 Dolby Vision 10.4: a
+  `dvvC` and one T.35 RPU OBU per unit). Each passes the census and the sample-entry walk (one
+  `av01` entry with one `dvvC`), and `check_av1` against its source gives a record whose every
+  check runs and passes, `tracks.dolby` and `av1.metadata` included, with `decode`
+  `[frames, -1]` and the codecs Dolby Vision string `dav1.10.01`; `pass()` is true for all
+  three. The control is the `hdr` copy against `hdr.mov`, a 10-bit HLG pair with no Dolby Vision
   on either side: every check passes and its codecs string has no Dolby Vision part. The copies
   stage cannot make a copy of a source with the Dolby Vision stripped (the pipeline tests of
   vidcopy-rs copy only their own fixtures), so the stripped-source control is this pair.
