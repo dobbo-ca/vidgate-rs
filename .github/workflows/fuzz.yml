@@ -1,7 +1,5 @@
 name: fuzz
 on:
-  # A short run of every target on a pull request.
-  pull_request: {}
   # Wednesday 12:23 UTC.
   schedule: [{ cron: '23 12 * * 3' }]
   workflow_dispatch:
@@ -9,11 +7,19 @@ on:
       max_total_time:
         description: Seconds per target
         default: '600'
+  # A short run of every target on a PR, from a /ci comment (pr.yml).
+  workflow_call:
+    inputs:
+      ref:
+        description: PR head to fuzz (set by pr.yml)
+        type: string
+        required: true
 permissions:
   contents: read
 # A new run waits for the one before it; it does not cancel it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A /ci run gets its own group: pr.yml cancels superseded runs.
+  group: ${{ inputs.ref && format('fuzz-call-{0}', github.run_id) || format('fuzz-{0}', github.ref) }}
   cancel-in-progress: false
 jobs:
   fuzz:
@@ -27,10 +33,10 @@ jobs:
     timeout-minutes: 90
     env:
       # record's saved corpus alone takes most of 120 s to run once.
-      MAX_TOTAL_TIME: ${{ inputs.max_total_time || (github.event_name == 'pull_request' && (matrix.target == 'record' && '300' || '120')) || '600' }}
+      MAX_TOTAL_TIME: ${{ inputs.max_total_time || (inputs.ref && (matrix.target == 'record' && '300' || '120')) || '600' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false, persist-credentials: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       # ASan cannot map its shadow memory with the 32-bit mmap randomisation of recent kernels.
       - run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -46,7 +52,7 @@ jobs:
           cache-from: |
             type=gha,scope=vidgate-rs-fuzz
             type=gha,scope=vidgate-rs-fixtures
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=vidgate-rs-fuzz' || '' }}
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=vidgate-rs-fuzz' || '' }}
       # The corpus is kept between runs: restored here, copied into the container, copied back
       # out and saved, so a run goes on from where the last one stopped. One cache per target.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -63,7 +69,7 @@ jobs:
       # and stays green.
       - shell: bash
         env:
-          MERGE: ${{ github.ref == 'refs/heads/main' && '1' || '' }}
+          MERGE: ${{ !inputs.ref && github.ref == 'refs/heads/main' && '1' || '' }}
         run: |
           mkdir -p corpus/${{ matrix.target }}
           docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} -e MERGE vidgate-rs-fuzz:local \
@@ -102,7 +108,8 @@ jobs:
       - if: always()
         # Replaces the restored corpus: copying over it would keep what the minimise step dropped.
         run: docker cp fuzz:/src/tests/fuzz/corpus/${{ matrix.target }} ./kept && rm -rf corpus/${{ matrix.target }} && mv kept corpus/${{ matrix.target }} || true
-      - if: always()
+      # Not from /ci: it runs on the default branch, so PR code would write the nightly corpus.
+      - if: always() && !inputs.ref
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: corpus

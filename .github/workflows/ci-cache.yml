@@ -1,0 +1,47 @@
+# Default branch: saves the BuildKit layers that /ci restores (dependency fetch, the libjxl tool,
+# the fixtures and copies, the fuzz tools). It builds no check stage. /ci never saves. GitHub
+# removes a cache that nothing reads for 7 days: then run this by hand (workflow_dispatch).
+name: ci-cache
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - tests/conformance.txt
+      - tests/oracle/colour.sh
+      - .github/ci/Dockerfile
+      - .github/workflows/ci-cache.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  warm:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scope: test, target: toolchain }
+          - { scope: oracle, target: ssimulacra2 }
+          - { scope: fixtures, target: warm-fixtures }
+          - { scope: fuzz, target: fuzz-tools }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with: { driver-opts: 'image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c' }
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          target: ${{ matrix.target }}
+          push: false
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=vidgate-rs-${{ matrix.scope }}
+          cache-to: type=gha,mode=max,scope=vidgate-rs-${{ matrix.scope }}
