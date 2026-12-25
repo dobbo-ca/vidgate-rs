@@ -1,6 +1,7 @@
 # Testing
 
-CI (`.github/workflows/ci.yml`) has five jobs. `test`, `oracle` and `fixtures` run on
+CI (`.github/workflows/ci.yml`) runs on a PR from a `/ci` comment (`.github/workflows/pr.yml`),
+with fuzzing and Semgrep; a push to a PR starts nothing. It has five jobs. `test`, `oracle` and `fixtures` run on
 GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`; `arm64` runs on
 `ubuntu-24.04-arm` without Docker; so does `cost-arm64`.
 
@@ -405,7 +406,7 @@ call returns: no panic, no hang (`-timeout=60`), no allocation above `-malloc_li
 | `ssimulacra2` | `Ssimulacra2::new` and `score` |
 | `rules` | `rate::plan`, `timing::end`, `scale`, `level`, `dolby::t35` |
 
-`.github/workflows/fuzz.yml` runs 120 s per target on a pull request (300 s for `record`) and
+`.github/workflows/fuzz.yml` runs 120 s per target from a `/ci` comment (300 s for `record`) and
 600 s weekly (and on dispatch, `max_total_time`). Seeds are made in the `fuzz` stage of
 `.github/ci/Dockerfile`; the grown corpus is kept in the Actions cache, minimised after a passing
 run on `main`, and crashing inputs are uploaded as artifacts. The job summary gives the time the

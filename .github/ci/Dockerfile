@@ -254,6 +254,16 @@ FROM scratch AS cost-inputs
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies
 
+# Every stage of fixture-tests that does not need the crate's source, as one target: ci-cache.yml
+# saves them on the default branch (one cache export per scope).
+FROM scratch AS warm-fixtures
+COPY --from=fixtures /fixtures /fixtures
+COPY --from=copies /copies /copies
+COPY --from=hash-fixtures /hash /hash
+COPY --from=conformance /conformance /conformance
+COPY --from=colour-fixtures /colour /colour
+COPY --from=dav1d /dav1d /dav1d
+
 # Fuzzing (fuzz.yml): nightly and cargo-fuzz, with the targets built into the image. The workflow
 # runs it with `docker create` + `docker start`, so a BuildKit cache hit cannot skip the fuzzing.
 FROM toolchain AS fuzz-tools
