@@ -7,8 +7,9 @@ GitHub-hosted `ubuntu-24.04` runners and are built from `.github/ci/Dockerfile`;
 - `test` checks that `Cargo.toml` and `Cargo.lock` do not name vidcopy (the gate is written
   separately from the pipeline) and that no file under `src/` other than `src/dovi_carry.rs`
   names the `dovi` crate (`dovi::`, `dovi as`, `extern crate dovi`), then runs
-  `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`,
-  `tests/decode_peak.rs` again with `--nocapture` (its peak lines), and the unit tests again with
+  `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`
+  (which skips the two `decode_peak` tests),
+  `tests/decode_peak.rs` with `--nocapture` (its peak lines), and the unit tests again with
   `VIDGATE_SIMD=scalar` (the scalar SHA-256 kernel and scalar SSIMULACRA2).
 - `arm64` installs the toolchain of `rust-toolchain.toml` with rustup and runs the unit tests
   natively on arm64 (the aarch64 SHA2 kernel and the NEON SSIMULACRA2 kernels), then again
@@ -169,7 +170,7 @@ Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the ce
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
 commit `3abb953f32357289850f0a2c7e5b2c8150ffd264` (later than the fixture recipe's, with the same
 `make.sh` and `SHA256SUMS`; it builds with its own `Cargo.lock`) and
-runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies`, so every checked
+runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies` (all but seven that write no copy), so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
 `test` job fails if `Cargo.toml` or `Cargo.lock` names it.
 
