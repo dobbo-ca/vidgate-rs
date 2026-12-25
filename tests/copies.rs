@@ -478,13 +478,11 @@ fn dolby_vision_sources() {
 }
 
 /// The copies of the Dolby Vision 8.4 sources (`docs/testing.md`, Copies): the source fixture, the
-/// copy, the short-side cap, the kept frames, and whether the copy is too small for the
-/// SSIMULACRA2 floors (128x72 at quality 75: only `reference.ssimulacra2` may fail, with a `p1`
-/// of at least 5500, as in vidcopy-rs's own gate).
-const DV_COPIES: [(&str, &str, u32, u64, bool); 3] = [
-    ("dv84.mp4", "dv84.av1.mp4", 360, 48, false),
-    ("dv84_60.mp4", "dv84_60.av1.mp4", 360, 24, false),
-    ("dv84.mp4", "dv84_72.av1.mp4", 72, 48, true),
+/// copy, the short-side cap and the kept frames.
+const DV_COPIES: [(&str, &str, u32, u64); 3] = [
+    ("dv84.mp4", "dv84.av1.mp4", 360, 48),
+    ("dv84_60.mp4", "dv84_60.av1.mp4", 360, 24),
+    ("dv84_720.mp4", "dv84_360.av1.mp4", 360, 48),
 ];
 
 /// Every check of a record but `reference.ssimulacra2` runs and passes.
@@ -537,7 +535,7 @@ fn all_but_ssimulacra2(r: &vidgate::Record, name: &str) {
 #[test]
 fn dolby_vision_copies() {
     let cancel = AtomicBool::new(false);
-    for (source, name, cap, frames, waived) in DV_COPIES {
+    for (source, name, cap, frames) in DV_COPIES {
         let c = vidgate::census::census(open(name), &LIMITS, &cancel)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(c.pass(), "{name}: {c:?}");
@@ -555,12 +553,7 @@ fn dolby_vision_copies() {
         let dolby = r.codecs.as_ref().and_then(|c| c.dolby.as_deref());
         assert_eq!(dolby, Some("dav1.10.01"), "{name}: {r:?}");
         let [ssim, ..] = r.reference;
-        if waived {
-            let p1 = r.ssimulacra2.map(|s| s.p1);
-            assert!(p1.is_some_and(|p| p >= 5500), "{name}: {r:?}");
-        } else {
-            assert!(ssim.ran && ssim.pass && r.pass(), "{name}: {r:?}");
-        }
+        assert!(ssim.ran && ssim.pass && r.pass(), "{name}: {r:?}");
     }
     let name = "hdr.av1.mp4";
     let r = vidgate::check_av1(
