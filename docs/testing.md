@@ -141,7 +141,7 @@ distinct references, the current frame and 4 tile workers, not the estimate's ca
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`d076a48735790897caedd00962deea5e1c8bde7d` (a file fetch, not a Cargo dependency). The `fixtures`
+`93ac8a1e8e500eef631cb6e69962c818253e33fc` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, and dovi_tool 2.3.4 from its GitHub release,
 checked by SHA-256: the pins of vidcopy-rs's own fixture stage), and the script checks every file
@@ -157,6 +157,7 @@ Eight Dolby Vision MP4 files are HLG with an RPU in every sample: two 8.4 source
 scaled (`dv84_720.mp4`), one at 640x360 with B-frames (`dv84_b.mp4`, not read by vidgate's
 tests), and four that a source check refuses (`dv81.mp4`, `dv84_hev1.mp4`, `dv84_nal63.mp4`,
 `dv84_8bit.mp4`, 256x144); only `tests/copies.rs` and the reference path read them.
+The recipe also makes H.264 (`avc1`) movies (`h264_*`, libx264).
 
 The `fixture-tests` stage puts them in `/fixtures` (`VIDGATE_FIXTURES`) and runs the two tests,
 which need the `fixtures` feature, so a plain `cargo test` skips them:
@@ -170,7 +171,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `d076a48735790897caedd00962deea5e1c8bde7d` (the fixture recipe's commit;
+commit `93ac8a1e8e500eef631cb6e69962c818253e33fc` (the fixture recipe's commit;
 it builds with its own `Cargo.lock`) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies` (all but seven that write no copy), so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the
