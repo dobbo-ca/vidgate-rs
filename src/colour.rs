@@ -915,9 +915,8 @@ mod tests {
                     let y: Vec<u16> = (0..w * h).map(sample).collect();
                     let cb: Vec<u16> = (0..cw * 2).map(|i| sample(i + 7)).collect();
                     let cr: Vec<u16> = (0..cw * 2).map(|i| sample(i + 77)).collect();
-                    let clip = |p: &[u16]| -> Vec<u8> {
-                        p.iter().map(|&v| v.min(255) as u8).collect()
-                    };
+                    let clip =
+                        |p: &[u16]| -> Vec<u8> { p.iter().map(|&v| v.min(255) as u8).collect() };
                     let narrow = [clip(&y), clip(&cb), clip(&cr)];
                     let planes = if depth == 8 {
                         [&narrow[0][..], &narrow[1][..], &narrow[2][..]].map(Samples::U8)
@@ -943,11 +942,7 @@ mod tests {
                         let ly = (value(y, i) - c.y_off) / c.y_range;
                         let pb = (value(cb, ci) - c.c_off) / c.c_range;
                         let pr = (value(cr, ci) - c.c_off) / c.c_range;
-                        let e = [
-                            ly + c.rv * pr,
-                            ly + c.gu * pb + c.gv * pr,
-                            ly + c.bu * pb,
-                        ];
+                        let e = [ly + c.rv * pr, ly + c.gu * pb + c.gv * pr, ly + c.bu * pb];
                         let want = c
                             .encode(e.map(|v| v.clamp(0.0, 1.0)))
                             .map(|v| (v + 0.5) as u16);
