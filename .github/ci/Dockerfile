@@ -121,7 +121,7 @@ COPY --from=oracle /report /
 FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS fixture-recipe
 RUN mkdir /recipe \
     && for f in make.sh SHA256SUMS; do \
-         curl -fsSL -o "/recipe/$f" \
+         curl -fsSL --retry 6 --retry-all-errors --retry-delay 5 -o "/recipe/$f" \
            "https://raw.githubusercontent.com/dobbo-ca/vidcopy-rs/5e8fd061ed03101a783d5217856e3e0f157c39d1/tests/fixtures/$f"; \
        done
 
