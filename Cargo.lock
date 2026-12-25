@@ -18,7 +18,7 @@ source = "git+https://github.com/dobbo-ca/dovi-rs?rev=3fe7e1ea96471beadb1f913669
 [[package]]
 name = "h264"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/h264-rs?rev=108d2846d2289e4de188fa519ab0e56555cc9255#108d2846d2289e4de188fa519ab0e56555cc9255"
+source = "git+https://github.com/dobbo-ca/h264-rs?rev=0e15174e76716b309ad55c4e26b782d9f27510a5#0e15174e76716b309ad55c4e26b782d9f27510a5"
 
 [[package]]
 name = "hevc"

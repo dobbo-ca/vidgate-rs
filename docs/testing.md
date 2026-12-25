@@ -141,7 +141,7 @@ distinct references, the current frame and 4 tile workers, not the estimate's ca
 
 There is one fixture recipe, vidcopy-rs's `tests/fixtures/make.sh` with its `SHA256SUMS`. The
 `fixture-recipe` stage fetches both from raw.githubusercontent.com at the pinned commit
-`93ac8a1e8e500eef631cb6e69962c818253e33fc` (a file fetch, not a Cargo dependency). The `fixtures`
+`5e8fd061ed03101a783d5217856e3e0f157c39d1` (a file fetch, not a Cargo dependency). The `fixtures`
 stage runs the script on the `fixture-tools` image (Debian 12.0 with apt on the 2023-06-12
 snapshot: `ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1, and dovi_tool 2.3.4 from its GitHub release,
 checked by SHA-256: the pins of vidcopy-rs's own fixture stage), and the script checks every file
@@ -173,7 +173,7 @@ which need the `fixtures` feature, so a plain `cargo test` skips them:
 
 Every copy that vidgate checks is a fragmented MP4, so the `trun` path of the census needs real
 files as well as the byte builders. The `copies` stage clones vidcopy-rs, checks out the pinned
-commit `93ac8a1e8e500eef631cb6e69962c818253e33fc` (the fixture recipe's commit;
+commit `5e8fd061ed03101a783d5217856e3e0f157c39d1` (the fixture recipe's commit;
 it builds with its own `Cargo.lock`) and
 runs its pipeline tests in release over the fixtures with `VIDCOPY_OUT=/copies` (all but seven that write no copy), so every checked
 copy is kept. The stage only makes files: vidgate has no Cargo dependency on vidcopy-rs, and the

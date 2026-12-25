@@ -13,7 +13,7 @@ av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "1cf9514ba3ce610aa562a
 hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "c148cdc2f5e2b50044946fe36dcd9cbb177e1d16" }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "2943356e592b63e25345e99e3fa1dd24482e6564", default-features = false }
 # H.264 (`avc1`) sources.
-h264 = { git = "https://github.com/dobbo-ca/h264-rs", rev = "108d2846d2289e4de188fa519ab0e56555cc9255" }
+h264 = { git = "https://github.com/dobbo-ca/h264-rs", rev = "0e15174e76716b309ad55c4e26b782d9f27510a5" }
 # Only src/dovi_carry.rs names it (a CI step checks).
 dovi = { git = "https://github.com/dobbo-ca/dovi-rs", rev = "3fe7e1ea96471beadb1f91366925cf329c15425a" }
 
