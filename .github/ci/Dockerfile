@@ -6,14 +6,16 @@
 # The base images are the Docker Official Images, by digest, from mirror.gcr.io, a cache of Docker
 # Hub: CI does not pull them from Docker Hub.
 FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS toolchain
-RUN rustup component add rustfmt clippy
 WORKDIR /src
+# No rust:1.101.0-bookworm image is published yet, so rustup installs the channel and components
+# of rust-toolchain.toml into the 1.99.1 image.
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src tests && touch src/lib.rs tests/census.rs tests/entry.rs tests/copies.rs && cargo fetch --locked && rm -rf src tests
 ENV CARGO_NET_OFFLINE=true
 
 FROM toolchain AS src
-COPY rust-toolchain.toml ./
 COPY src/ src/
 COPY examples/ examples/
 COPY tests/ tests/
