@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       max_total_time:
-        description: Seconds per target
+        description: CPU seconds per target
         default: '600'
   # A short run of every target on a PR, from a /ci comment (pr.yml).
   workflow_call:
@@ -22,92 +22,124 @@ concurrency:
   group: ${{ inputs.ref && format('fuzz-call-{0}', github.run_id) || format('fuzz-{0}', github.ref) }}
   cancel-in-progress: false
 jobs:
-  fuzz:
+  # The targets and their seeds are built once, in the image; the fuzz jobs run the binaries.
+  build:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      # Each job pulls the same base images; not all five at once.
-      max-parallel: 2
-      matrix:
-        target: [source, pair, record, ssimulacra2, rules]
-    timeout-minutes: 90
-    env:
-      # record's saved corpus alone takes most of 120 s to run once.
-      MAX_TOTAL_TIME: ${{ inputs.max_total_time || (inputs.ref && (matrix.target == 'record' && '300' || '120')) || '600' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
-      # ASan cannot map its shadow memory with the 32-bit mmap randomisation of recent kernels.
-      - run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with: { driver-opts: 'image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c' }
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: .github/ci/Dockerfile
-          target: fuzz
-          load: true
+          target: fuzz-out
           push: false
-          tags: vidgate-rs-fuzz:local
+          outputs: type=local,dest=out
           cache-from: |
             type=gha,scope=vidgate-rs-fuzz
             type=gha,scope=vidgate-rs-fixtures
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=vidgate-rs-fuzz' || '' }}
-      # The corpus is kept between runs: restored here, copied into the container, copied back
-      # out and saved, so a run goes on from where the last one stopped. One cache per target.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: fuzz-build, path: out, retention-days: 1, overwrite: true }
+
+  fuzz:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [source, pair, record, ssimulacra2, rules]
+    timeout-minutes: 90
+    env:
+      # CPU seconds per target. record's saved corpus alone takes most of 120 s to run once.
+      MAX_TOTAL_TIME: ${{ inputs.max_total_time || (inputs.ref && (matrix.target == 'record' && '300' || '120')) || '600' }}
+      T: ${{ matrix.target }}
+      # As cargo fuzz sets it.
+      ASAN_OPTIONS: detect_odr_violation=0
+    steps:
+      # ASan cannot map its shadow memory with the 32-bit mmap randomisation of recent kernels.
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: fuzz-build }
+      # The corpus is kept between runs: restored here and saved below, so a run goes on from
+      # where the last one stopped. One cache per target.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: corpus
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
-      # docker create + start, not a RUN layer: a BuildKit cache hit would skip the fuzzing.
-      # Seeds: tests/fuzz/seeds, made in the image build; new inputs go to the first corpus dir.
-      # On main, a run that passes then minimises the corpus (cmin is libFuzzer -merge=1), so the
-      # saved corpus does not grow with inputs that add no coverage.
-      # The seconds from the start to INITED (every saved input and seed run once) and the run
-      # counts go to the job summary: a target whose corpus fills MAX_TOTAL_TIME mutates nothing,
+      # One libFuzzer process per CPU, each for MAX_TOTAL_TIME / CPUs seconds: the same CPU
+      # seconds in less time. The saved corpus is dealt out between them, each file to one
+      # process, so every saved input still runs; every process runs all the seeds (tests/fuzz/
+      # seeds, made in the image build). A crash, timeout or OOM in any process fails the job.
+      # The seconds from the start to INITED (its inputs run once) and the run counts of each
+      # process go to the job summary: a process whose inputs fill its time mutates nothing,
       # and stays green.
       - shell: bash
-        env:
-          MERGE: ${{ !inputs.ref && github.ref == 'refs/heads/main' && '1' || '' }}
         run: |
-          mkdir -p corpus/${{ matrix.target }}
-          docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} -e MERGE vidgate-rs-fuzz:local \
-            sh -c 'echo "corpus seeds $TARGET: $(ls tests/fuzz/seeds/$TARGET | wc -l)" && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds/$TARGET -- -max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512 && if [ -n "$MERGE" ]; then cargo +nightly fuzz cmin --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET -- -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512; fi'
-          docker cp corpus fuzz:/src/tests/fuzz/
-          start=$EPOCHSECONDS
-          docker start -a fuzz 2>&1 | while IFS= read -r l; do
-            printf '%s\n' "$l"
-            case $l in
-              *INITED*) echo "$((EPOCHSECONDS - start)) ${l%%[[:space:]]*}" > init.txt ;;
-              Done\ *\ runs\ in*) echo "$l" > done.txt ;;
-            esac
-          done
+          shopt -s nullglob
+          n=$(nproc) i=0
+          mkdir -p "corpus/$T" "seeds/$T" crashers
+          chmod +x "bin/$T"
+          for ((k = 0; k < n; k++)); do mkdir "w$k"; done
+          for f in "corpus/$T"/*; do mv "$f" "w$((i++ % n))/"; done
+          # Nothing may be left out of the processes' corpora.
+          [ -z "$(ls -A "corpus/$T")" ]
+          seeds=("seeds/$T"/*)
+          t=$(((MAX_TOTAL_TIME + n - 1) / n))
+          echo "corpus seeds $T: ${#seeds[@]}; saved corpus: $i files; $n processes of $t s"
+          fuzz() {
+            "./bin/$T" "w$1" "seeds/$T" -max_total_time="$t" -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512 -artifact_prefix=crashers/ 2>&1 |
+              while IFS= read -r l; do
+                printf '%s| %s\n' "$1" "$l"
+                case $l in
+                  *INITED*) echo "$((EPOCHSECONDS - start)) ${l%%[[:space:]]*}" > "init$1.txt" ;;
+                  Done\ *\ runs\ in*) echo "$l" > "done$1.txt" ;;
+                esac
+              done
+          }
+          start=$EPOCHSECONDS pids=()
+          for ((k = 0; k < n; k++)); do fuzz "$k" & pids+=("$!"); done
+          rc=0
+          for p in "${pids[@]}"; do wait "$p" || rc=1; done
+          exit "$rc"
       - if: always()
         shell: bash
-        env:
-          T: ${{ matrix.target }}
         run: |
-          if read -r s n < init.txt 2>/dev/null; then
-            n=${n#\#} d=$(cut -d' ' -f2 done.txt 2>/dev/null)
-            m=?; [ -z "$d" ] || m=$((d - n))
-            line="$T: corpus and seeds run once (INITED) after $s s at run $n; then $m mutation runs ($MAX_TOTAL_TIME s in all)"
-            [ $((2 * s)) -lt "$MAX_TOTAL_TIME" ] || echo "::warning title=Slow corpus::$line"
-          else
-            line="$T: INITED not reached in $MAX_TOTAL_TIME s (the corpus and seeds did not all run)"
-            echo "::warning title=Slow corpus::$line"
-          fi
-          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
-      - if: failure() || cancelled()
-        run: docker cp fuzz:/src/tests/fuzz/artifacts/${{ matrix.target }} ./crashers
+          # The processes' corpora become one again (file names are content hashes).
+          mkdir -p "corpus/$T"
+          find . -path './w[0-9]*' -type f -exec mv -f -t "corpus/$T" {} +
+          n=$(nproc)
+          t=$(((MAX_TOTAL_TIME + n - 1) / n))
+          for ((k = 0; k < n; k++)); do
+            if read -r s r < "init$k.txt" 2>/dev/null; then
+              r=${r#\#}
+              d=$(cut -d' ' -f2 "done$k.txt" 2>/dev/null) || d=
+              m='?'; [ -z "$d" ] || m=$((d - r))
+              line="$T process $k: its corpus and the seeds run once (INITED) after $s s at run $r; then $m mutation runs ($t s in all)"
+              [ "$((2 * s))" -lt "$t" ] || echo "::warning title=Slow corpus::$line"
+            else
+              line="$T process $k: INITED not reached in $t s (its corpus and the seeds did not all run)"
+              echo "::warning title=Slow corpus::$line"
+            fi
+            echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      # On main, a run that passes then minimises the corpus (as cargo fuzz cmin does, with
+      # libFuzzer -merge=1), so the saved corpus does not grow with inputs that add no coverage.
+      - if: ${{ !inputs.ref && github.ref == 'refs/heads/main' }}
+        run: |
+          mkdir min
+          "./bin/$T" -merge=1 min "corpus/$T" -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512 -artifact_prefix=crashers/
+          rm -rf "corpus/$T"
+          mv min "corpus/$T"
       - if: failure() || cancelled()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: crashers-${{ matrix.target }}
           path: crashers
-      - if: always()
-        # Replaces the restored corpus: copying over it would keep what the minimise step dropped.
-        run: docker cp fuzz:/src/tests/fuzz/corpus/${{ matrix.target }} ./kept && rm -rf corpus/${{ matrix.target }} && mv kept corpus/${{ matrix.target }} || true
       # Not from /ci: it runs on the default branch, so PR code would write the nightly corpus.
       - if: always() && !inputs.ref
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -119,7 +151,7 @@ jobs:
   # failed" (label scheduled-failure), or adds a comment to it while it is open. A green run or
   # a manual run does nothing.
   alert:
-    needs: [fuzz]
+    needs: [build, fuzz]
     if: always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     permissions:

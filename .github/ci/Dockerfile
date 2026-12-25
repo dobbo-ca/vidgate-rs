@@ -272,7 +272,8 @@ COPY --from=colour-fixtures /colour /colour
 COPY --from=dav1d /dav1d /dav1d
 
 # Fuzzing (fuzz.yml): nightly and cargo-fuzz, with the targets built into the image. The workflow
-# runs it with `docker create` + `docker start`, so a BuildKit cache hit cannot skip the fuzzing.
+# takes the binaries out (stage fuzz-out) and runs them, so a BuildKit cache hit cannot skip the
+# fuzzing.
 FROM toolchain AS fuzz-tools
 ENV CARGO_NET_OFFLINE=false
 RUN rustup toolchain install nightly --profile minimal \
@@ -285,6 +286,8 @@ FROM fuzz-tools AS fuzz
 COPY . .
 RUN cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml
 ENV CARGO_NET_OFFLINE=true
+# Before the fixtures and copies: BuildKit then builds the targets while it makes those.
+RUN cargo +nightly fuzz build --fuzz-dir tests/fuzz
 COPY --from=fixtures /fixtures /fixtures
 COPY --from=copies /copies /copies
 RUN set -eu; \
@@ -304,4 +307,10 @@ RUN set -eu; \
     done; \
     cp $s/pair/* $s/record/; \
     ls -l $s/source $s/pair
-RUN cargo +nightly fuzz build --fuzz-dir tests/fuzz
+
+# The fuzz binaries and the seeds, which fuzz.yml builds once and gives to one job per target.
+FROM scratch AS fuzz-out
+COPY --from=fuzz /src/tests/fuzz/target/*/release/source /src/tests/fuzz/target/*/release/pair \
+    /src/tests/fuzz/target/*/release/record /src/tests/fuzz/target/*/release/ssimulacra2 \
+    /src/tests/fuzz/target/*/release/rules /bin/
+COPY --from=fuzz /src/tests/fuzz/seeds /seeds
