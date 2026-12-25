@@ -11,7 +11,7 @@ use std::thread::{Scope, ScopedJoinHandle};
 
 use crate::{Error, Limits};
 
-mod simd;
+pub(crate) mod simd;
 
 use simd::{Simd, run};
 
@@ -243,10 +243,10 @@ impl Ssimulacra2 {
     }
 }
 
-/// A task of a score, run through [`run`]. Each `go` is `#[inline(always)]`, so it compiles into
-/// the AVX2 and FMA trampoline with all it calls; a closure would not, since its body is a
-/// function of its own.
-trait Job {
+/// A task of a score or of the colour conversion, run through [`run`]. Each `go` is
+/// `#[inline(always)]`, so it compiles into the AVX2 and FMA trampoline with all it calls; a
+/// closure would not, since its body is a function of its own.
+pub(crate) trait Job {
     type Out;
     fn go(self, simd: Option<Simd>) -> Self::Out;
 }
