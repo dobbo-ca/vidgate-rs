@@ -165,7 +165,13 @@ fn check_with<S: Read + Seek, C: Read + Seek>(
     let m = movie(&mut copy, &mut budget, cancel)?;
     let held = split.walks.saturating_sub(budget);
     let (matrix, transfer, full) = colour;
-    let conv = Converter::new(matrix, transfer, full, depth, &Limits::new(budget))?;
+    // The conversion's threads never run beside the scorer's, are no more and have the same
+    // stack, so the scorer's part holds their stacks.
+    let conv_limits = Limits {
+        max_alloc: budget,
+        max_threads: limits.max_threads,
+    };
+    let conv = Converter::new(matrix, transfer, full, depth, &conv_limits)?;
     // The `u16` samples of one RGB16 frame.
     let rgb = size.0.checked_mul(size.1).and_then(|n| n.checked_mul(3));
     let rgb = rgb.ok_or(SIZE)?;

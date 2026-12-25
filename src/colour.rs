@@ -25,19 +25,21 @@
 //! - HLG: the inverse OETF is smooth, with a second derivative of at most 31 (and the same slope on
 //!   both sides of `E' = 0.5`). The final sRGB OETF has a second derivative of at most 2.4e3 above
 //!   its knee at 0.0031308 and none below. The OOTF factor `Ys^0.2` is not smooth near 0, so it is
-//!   one direct [`pow`] per pixel and no table.
+//!   computed for each pixel and no table: [`fifth_roots`] gives the bits of the port's
+//!   `pow(Ys, 0.2)` in vector code.
 //!
-//! A row is converted in blocks of [`BLOCK`] pixels in fixed arrays: the samples, the matrix and
-//! the table positions compile to vector code (AVX2 on x86_64 through the trampoline of
+//! A row is converted in blocks of [`BLOCK`] pixels in fixed arrays: the samples, the matrix, the
+//! table positions and `Ys^0.2` compile to vector code (AVX2 on x86_64 through the trampoline of
 //! `ssimulacra2::simd`, unless `VIDGATE_SIMD=scalar`; NEON on aarch64), and the table reads stay
-//! one at a time. No operation changes or changes order, so the codes are the same.
+//! one at a time. The rows of a frame are split over the threads of the converter's limits. The
+//! codes are those of the formula taken one pixel at a time.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hash::Samples;
 use crate::reference::Frame;
-use crate::ssimulacra2::Job;
-use crate::ssimulacra2::simd::{Simd, run};
+use crate::ssimulacra2::simd::Simd;
+use crate::ssimulacra2::{Job, MAX_THREADS, SMALL, parallel};
 use crate::{Error, Feature, Limits};
 
 const COLOUR: Error = Error::Unsupported(Feature::Colour);
@@ -366,9 +368,50 @@ fn between(t: &[f32; NODES + 1], i: u32, f: f32) -> f32 {
 }
 
 /// Linear interpolation in a table at node position `pos`, held to `[0, NODES]` at the end.
+#[cfg(test)]
 fn lerp(t: &[f32], pos: f32) -> f32 {
     let (i, f) = place(pos);
     t.first_chunk().map_or(0.0, |t| between(t, i, f))
+}
+
+/// How near the midpoint of two `f32` numbers, in units in the last place of an `f64`,
+/// [`fifth_roots`] leaves the rounding to [`pow`].
+const NEAR: u64 = 256;
+
+/// `pow(f64::from(x), 0.2) as f32` of each `x` in `[0, 2]` (not -0.0), bit for bit, mostly in
+/// operations that vectorize. `r`, near `x^-0.2`, starts within 4% from the high word of `x` and
+/// takes three Newton steps `r (6 - x r^5) / 5`; `y = x r^4` then takes one more on `y^5 = x`,
+/// which leaves it within 64 `f64` units in the last place of `pow`'s result (`pow`'s exponent is
+/// the `f64` next to 0.2, not 1/5). Both round to the same `f32` unless `y` is within [`NEAR`]
+/// units of a midpoint, where `pow` decides. A test compares every `f32` of the domain.
+#[inline(always)]
+fn fifth_roots(x: &[f32; BLOCK]) -> [f32; BLOCK] {
+    let mut y = [0.0f64; BLOCK];
+    for (y, &x) in y.iter_mut().zip(x) {
+        let x = f64::from(x);
+        let high = (x.to_bits() >> 32) as u32;
+        let mut r = f64::from_bits(u64::from(0x4CB8_CCCD - high / 5) << 32);
+        for _ in 0..3 {
+            let r2 = r * r;
+            // `x * r` first: for `x = 0`, `r^5` alone can overflow.
+            r *= 1.2 - 0.2 * (x * r * r2 * r2);
+        }
+        let r4 = (r * r) * (r * r);
+        let a = x * r4;
+        let a2 = a * a;
+        *y = a - 0.2 * (a2 * a2 * a - x) * r4;
+    }
+    // The 29 bits of `y` below an `f32`'s last place; half of it is `1 << 28`.
+    let near = |y: f64| (y.to_bits() & 0x1FFF_FFFF).wrapping_sub((1 << 28) - NEAR) <= 2 * NEAR;
+    let mut out = y.map(|y| y as f32);
+    if y.iter().fold(false, |any, &y| any | near(y)) {
+        for ((o, &y), &x) in out.iter_mut().zip(&y).zip(x) {
+            if near(y) {
+                *o = pow(f64::from(x), 0.2) as f32;
+            }
+        }
+    }
+    out
 }
 
 // ---- The converter ----
@@ -394,12 +437,16 @@ pub(crate) struct Converter {
     first: Vec<f32>,
     /// The final OETF, HLG only.
     last: Vec<f32>,
+    /// The most threads a conversion uses, the calling thread included (`1..=MAX_THREADS`).
+    threads: usize,
 }
 
 impl Converter {
     /// The converter for the VUI `matrix` and `transfer` codes, the full range flag and the bit
     /// depth (8 or 10). Matrix 1 and 2 are BT.709, 5 and 6 BT.601, 9 BT.2020 non-constant
     /// luminance; transfer 1, 2, 6, 14 and 15 are BT.1886, 13 sRGB, 16 PQ and 18 HLG.
+    /// [`Converter::convert`] uses `limits.max_threads` threads (0 is read as 1, more than 8
+    /// as 8).
     ///
     /// Errors: [`Error::Unsupported`]`(`[`Feature::Colour`]`)` for any other code,
     /// `Unsupported(`[`Feature::ChromaOrDepth`]`)` for another depth, [`Error::LimitExceeded`]
@@ -456,6 +503,7 @@ impl Converter {
             } else {
                 Vec::new()
             },
+            threads: limits.max_threads.clamp(1, MAX_THREADS),
         })
     }
 
@@ -464,26 +512,31 @@ impl Converter {
         (self.first.len() + self.last.len()) * size_of::<f32>()
     }
 
-    /// The 16-bit codes, not rounded, of R'G'B' in `[0, 1]`.
+    /// The 16-bit codes, not rounded, of R'G'B' in `[0, 1]`: the formula of one pixel, which
+    /// [`Converter::row`] takes a block at a time.
+    #[cfg(test)]
     fn encode(&self, e: [f32; 3]) -> [f32; 3] {
         if self.transfer != Transfer::Hlg {
             return e.map(|v| lerp(&self.first, v * self.scale));
         }
         let s = e.map(|v| lerp(&self.first, v * NODES_F));
         let ys = YS[0] * s[0] + YS[1] * s[1] + YS[2] * s[2];
-        // One direct pow per pixel: Ys^0.2 is steep near 0, which no table of this size holds.
+        // A direct pow: Ys^0.2 is steep near 0, which no table of this size holds.
         let f = pow(f64::from(ys), 0.2) as f32;
         let out = |v: f32| lerp(&self.last, (v * f).clamp(0.0, 1.0) * NODES_F);
         s.map(out)
     }
 
     /// Converts `frame` to interleaved RGB16 in `out`, which the caller owns: `3 * width *
-    /// height` values, rows packed. The cancel flag is read once per row.
+    /// height` values, rows packed. The cancel flag is read once per row. The rows are split in
+    /// equal bands, one for each thread; a frame of fewer than [`SMALL`] pixels stays on the
+    /// calling thread.
     ///
     /// Errors: [`Error::SizeMismatch`] for a luma plane that is not `width * height` samples, a
     /// chroma plane that is not `width.div_ceil(2) * height.div_ceil(2)`, or an `out` of another
     /// length; `Unsupported(`[`Feature::ChromaOrDepth`]`)` when the frame's depth is not the
-    /// converter's; [`Error::Cancelled`].
+    /// converter's; [`Error::Cancelled`]; [`Error::LimitExceeded`] when the OS refuses a
+    /// thread.
     pub(crate) fn convert(
         &self,
         frame: &Frame<'_>,
@@ -505,22 +558,20 @@ impl Converter {
         if luma == 0 {
             return Ok(());
         }
-        let cw = w.div_ceil(2);
-        let simd = Simd::get();
-        for (row, px) in out.chunks_exact_mut(3 * w).enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::Cancelled);
-            }
-            let job = RowJob {
+        let threads = if luma < SMALL { 1 } else { self.threads };
+        let band = h.div_ceil(threads);
+        let jobs = out
+            .chunks_mut(3 * w * band)
+            .enumerate()
+            .map(|(i, out)| BandJob {
                 conv: self,
                 planes: &frame.planes,
-                y0: row * w,
-                c0: (row / 2) * cw,
-                out: px,
-            };
-            run(simd, job);
-        }
-        Ok(())
+                width: w,
+                row: i * band,
+                out,
+                cancel,
+            });
+        parallel(Simd::get(), jobs, |()| {})
     }
 
     /// The RGB16 of one row of pixels into `out`, from luma sample `y0` and chroma sample `c0`.
@@ -558,14 +609,6 @@ impl Converter {
                 e[2][k] = (ly + b_pb[j]).clamp(0.0, 1.0);
             }
             let pixels = block.as_chunks_mut::<3>().0;
-            if self.transfer == Transfer::Hlg {
-                let [r, g, b] = &e;
-                for (o, ((&r, &g), &b)) in pixels.iter_mut().zip(r.iter().zip(g).zip(b)) {
-                    // Saturates at 65535.
-                    *o = self.encode([r, g, b]).map(|v| (v + 0.5) as u16);
-                }
-                continue;
-            }
             let mut node = [[0u32; BLOCK]; 3];
             let mut part = [[0.0f32; BLOCK]; 3];
             for ((e, node), part) in e.iter().zip(&mut node).zip(&mut part) {
@@ -573,10 +616,35 @@ impl Converter {
                     (node[k], part[k]) = place(v * self.scale);
                 }
             }
+            let mut table = first;
+            // HLG only: the first table gave scene light, which takes the OOTF `Ys^0.2` and then
+            // the second table (its span is 1, so its positions are `NODES_F` times the value).
+            if self.transfer == Transfer::Hlg
+                && let Some(last) = self.last.first_chunk::<{ NODES + 1 }>()
+            {
+                let mut s = [[0.0f32; BLOCK]; 3];
+                for ((s, node), part) in s.iter_mut().zip(&node).zip(&part) {
+                    for (k, s) in s.iter_mut().enumerate() {
+                        *s = between(first, node[k], part[k]);
+                    }
+                }
+                let [r, g, b] = &s;
+                let mut ys = [0.0f32; BLOCK];
+                for (k, ys) in ys.iter_mut().enumerate() {
+                    *ys = YS[0] * r[k] + YS[1] * g[k] + YS[2] * b[k];
+                }
+                let f = fifth_roots(&ys);
+                for ((s, node), part) in s.iter().zip(&mut node).zip(&mut part) {
+                    for (k, (&v, &f)) in s.iter().zip(&f).enumerate() {
+                        (node[k], part[k]) = place((v * f).clamp(0.0, 1.0) * NODES_F);
+                    }
+                }
+                table = last;
+            }
             for (k, o) in (0..BLOCK).zip(pixels) {
                 for ((d, node), part) in o.iter_mut().zip(&node).zip(&part) {
                     // Saturates at 65535.
-                    *d = (between(first, node[k], part[k]) + 0.5) as u16;
+                    *d = (between(table, node[k], part[k]) + 0.5) as u16;
                 }
             }
         }
@@ -586,21 +654,30 @@ impl Converter {
 /// Pixels of a row the conversion takes at a time.
 const BLOCK: usize = 16;
 
-/// [`Converter::row`] as a [`Job`], so that it compiles with AVX2 on x86_64.
-struct RowJob<'a, 'f> {
+/// [`Converter::row`] of the rows of `out`, from row `row` of the frame, as a [`Job`], so that
+/// it compiles with AVX2 on x86_64.
+struct BandJob<'a, 'f> {
     conv: &'a Converter,
     planes: &'a [Samples<'f>; 3],
-    y0: usize,
-    c0: usize,
+    width: usize,
+    row: usize,
     out: &'a mut [u16],
+    cancel: &'a AtomicBool,
 }
 
-impl Job for RowJob<'_, '_> {
-    type Out = ();
+impl Job for BandJob<'_, '_> {
+    type Out = Result<(), Error>;
 
     #[inline(always)]
-    fn go(self, _: Option<Simd>) {
-        self.conv.row(self.planes, self.y0, self.c0, self.out);
+    fn go(self, _: Option<Simd>) -> Result<(), Error> {
+        let (w, cw) = (self.width, self.width.div_ceil(2));
+        for (row, px) in (self.row..).zip(self.out.chunks_exact_mut(3 * w)) {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            self.conv.row(self.planes, row * w, (row / 2) * cw, px);
+        }
+        Ok(())
     }
 }
 
@@ -643,6 +720,7 @@ fn widen<T: Copy + Into<f32>, const N: usize>(v: &[T], start: usize, out: &mut [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssimulacra2::simd::run;
 
     static GO: AtomicBool = AtomicBool::new(false);
     static STOP: AtomicBool = AtomicBool::new(true);
@@ -760,6 +838,94 @@ mod tests {
         for i in -3000..3000 {
             let x = f64::from(i) / 1000.0;
             assert!(ulps(exp(x), x.exp()) <= 2, "exp({x})");
+        }
+    }
+
+    /// The `f32` numbers with bits in `from..to` whose [`fifth_roots`] differ in a bit from the
+    /// port's `pow(x, 0.2)`, counted; a [`Job`], so the vector code of the conversion runs.
+    struct Roots(u32, u32);
+
+    impl Job for Roots {
+        type Out = u64;
+
+        #[inline(always)]
+        fn go(self, _: Option<Simd>) -> u64 {
+            let Roots(from, to) = self;
+            let mut bad = 0;
+            for start in (from..to).step_by(BLOCK) {
+                let x: [f32; BLOCK] =
+                    std::array::from_fn(|i| f32::from_bits((start + i as u32).min(to - 1)));
+                for (got, x) in fifth_roots(&x).into_iter().zip(x) {
+                    let want = pow(f64::from(x), 0.2) as f32;
+                    bad += u64::from(got.to_bits() != want.to_bits());
+                }
+            }
+            bad
+        }
+    }
+
+    /// The whole domain of [`fifth_roots`], which holds every `Ys` of the conversion (at most 1
+    /// and a last-place error): every `f32` from 0 to 2. In the release tests only, for its time.
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_fifth_roots_of_every_f32() {
+        let end = 2.0f32.to_bits() + 1;
+        let threads = std::thread::available_parallelism();
+        let threads = threads.map_or(1, |n| n.get() as u32);
+        let part = end.div_ceil(threads);
+        let bad: u64 = std::thread::scope(|scope| {
+            let parts: Vec<_> = (0..threads)
+                .map(|t| {
+                    let job = Roots(t * part, end.min((t + 1) * part));
+                    scope.spawn(move || run(Simd::get(), job))
+                })
+                .collect();
+            parts.into_iter().map(|p| p.join().unwrap()).sum()
+        });
+        assert_eq!(bad, 0, "of {end} values");
+    }
+
+    /// [`fifth_roots`] on every target, in the dev tests: every 4099th `f32` of the domain.
+    #[test]
+    fn fifth_roots_of_sampled_f32() {
+        let end = 2.0f32.to_bits() + 1;
+        for from in (0..end - BLOCK as u32).step_by(4099 * BLOCK) {
+            assert_eq!(
+                run(Simd::get(), Roots(from, from + BLOCK as u32)),
+                0,
+                "{from:#x}"
+            );
+        }
+        let one = 1.0f32.to_bits();
+        assert_eq!(run(Simd::get(), Roots(one - 8, one + 8)), 0);
+    }
+
+    /// Threads split the rows and change no code; the cancel flag stops them.
+    #[test]
+    fn threads_give_the_codes_of_one_thread() {
+        // Above SMALL pixels, with an odd height, so the bands differ in size.
+        let (w, h) = (97usize, 71usize);
+        let y: Vec<u8> = (0..w * h).map(|i| (i * 7 % 251) as u8).collect();
+        let c: Vec<u8> = (0..w.div_ceil(2) * h.div_ceil(2))
+            .map(|i| (i * 13 % 241) as u8)
+            .collect();
+        for t in [1, 18] {
+            let convert = |threads: usize| {
+                let limits = Limits {
+                    max_threads: threads,
+                    ..limits()
+                };
+                let conv = Converter::new(9, t, false, 8, &limits).unwrap();
+                let mut out = vec![0u16; 3 * w * h];
+                let f = frame([&y, &c, &c], w, h);
+                assert_eq!(conv.convert(&f, &mut out, &STOP), Err(Error::Cancelled));
+                conv.convert(&f, &mut out, &GO).unwrap();
+                out
+            };
+            let one = convert(1);
+            for threads in [0, 2, 3, 8, 100] {
+                assert_eq!(convert(threads), one, "transfer {t}, {threads} threads");
+            }
         }
     }
 

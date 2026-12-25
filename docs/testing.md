@@ -354,6 +354,11 @@ frames. Code 2 is passed as 709 for both matrix and transfer.
 requires at least **50 dB** PSNR per channel against zscale, with a peak of 65535. It prints the
 PSNR of R, G and B and the largest difference in codes of every case.
 
+`fixture_fifth_roots_of_every_f32` (no files; with the fixture tests for its time, in release)
+takes HLG's `Ys^0.2`, as the conversion computes it in vector code, for every `f32` from 0 to 2,
+and requires the bits of the fdlibm `pow` port. `fifth_roots_of_sampled_f32` does every 4099th
+one in the unit tests, on arm64 too.
+
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 
 The `oracle` stage of the Dockerfile runs on the Debian 12.0 image with apt on the 2023-06-12
