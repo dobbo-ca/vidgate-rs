@@ -319,11 +319,11 @@ The `fixture-tests` stage also runs the `fixture_` unit tests, which need the `f
   not run.
 - `fixture_reference_limits_and_cancel`: a `max_alloc` of 1 MiB is `LimitExceeded`, and a set
   cancel flag is `Cancelled`.
-- `fixture_reference_cost`: `check` over `m4a_full` and `m4_full` and their copies with 1 and 4
-  threads. Every reference check passes, and the log gives the milliseconds per kept frame of
-  the source decode, the rest of the source side (read, SEI scan, scale and hash), the copy
-  decode, the conversion of both frames, SSIMULACRA2 and the whole path (`docs/reference.md`,
-  Cost).
+- `fixture_reference_cost`: `check` over `m4a_full`, `m4_full` and the HLG `hdr` and their
+  copies with 1 and 4 threads. Every reference check passes, and the log gives the milliseconds
+  per kept frame of the source decode, the rest of the source side (read, SEI scan, scale and
+  hash), the copy decode, the conversion of both frames, SSIMULACRA2 and the whole path
+  (`docs/reference.md`, Cost).
 
 ## Colour conversion (`src/colour.rs`, `tests/oracle/colour.sh`, job `fixtures`)
 
@@ -353,6 +353,11 @@ frames. Code 2 is passed as 709 for both matrix and transfer.
 `fixture_colour_against_zscale` (`VIDGATE_COLOUR`) converts each frame with the crate and
 requires at least **50 dB** PSNR per channel against zscale, with a peak of 65535. It prints the
 PSNR of R, G and B and the largest difference in codes of every case.
+
+`fixture_fifth_roots_of_every_f32` (no files; with the fixture tests for its time, in release)
+takes HLG's `Ys^0.2`, as the conversion computes it in vector code, for every `f32` from 0 to 2,
+and requires the bits of the fdlibm `pow` port. `fifth_roots_of_sampled_f32` does every 4099th
+one in the unit tests, on arm64 too.
 
 ## Oracle (`tests/oracle/run.sh`, job `oracle`)
 

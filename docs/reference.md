@@ -244,7 +244,9 @@ later from results on real videos:
 
 - `Limits` gains `max_threads` (finite default 1). The stages run one after another per frame,
   so each library call gets `max_threads` threads; none runs beside another. The SSIMULACRA2
-  scorer and the AV1 decoder get them too and use at most 8 (`ssimulacra2::MAX_THREADS`).
+  scorer and the AV1 decoder get them too and use at most 8 (`ssimulacra2::MAX_THREADS`), as
+  does the conversion, which splits the rows of a frame into one band for each thread. Its
+  thread stacks are those the SSIMULACRA2 part allows for, as the two never run together.
   `Limits::new(max_alloc)` sets 1. Above 1, yuvscale-rs runs its bands on its process-wide pool,
   at most `max_threads - 1` of its workers per call.
 - **Split.** The base is `max_alloc` less what the record already holds (the `unequal` paths, as

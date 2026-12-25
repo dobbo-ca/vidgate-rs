@@ -68,7 +68,7 @@ const THREAD_EXTRA: usize = 16 << 10;
 /// Stages that read fewer pixels run on the calling thread, where a thread costs more than it
 /// saves (the downsample into a scale is split by the size of the scale it reads).
 /// The split never changes a value.
-const SMALL: usize = 64 * 64;
+pub(crate) const SMALL: usize = 64 * 64;
 
 /// The SSIMULACRA2 scorer for one frame size. It owns every buffer a score needs (about
 /// `48 * width * height` bytes, `docs/ssimulacra2.md`), allocated once by [`Ssimulacra2::new`] and
@@ -305,7 +305,7 @@ impl Job for PlaneJob<'_> {
 /// `MAX_THREADS - 1`) each on a new thread, any left after them on the calling thread; each
 /// result goes to `merge`. Errors: the first a job returns, or [`Error::LimitExceeded`] when
 /// the OS refuses a thread. A single job opens no scope, so it allocates nothing.
-fn parallel<J, R>(
+pub(crate) fn parallel<J, R>(
     simd: Option<Simd>,
     jobs: impl Iterator<Item = J>,
     mut merge: impl FnMut(R),
