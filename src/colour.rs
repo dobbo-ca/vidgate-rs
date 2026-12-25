@@ -26,11 +26,18 @@
 //!   both sides of `E' = 0.5`). The final sRGB OETF has a second derivative of at most 2.4e3 above
 //!   its knee at 0.0031308 and none below. The OOTF factor `Ys^0.2` is not smooth near 0, so it is
 //!   one direct [`pow`] per pixel and no table.
+//!
+//! A row is converted in blocks of [`BLOCK`] pixels in fixed arrays: the samples, the matrix and
+//! the table positions compile to vector code (AVX2 on x86_64 through the trampoline of
+//! `ssimulacra2::simd`, unless `VIDGATE_SIMD=scalar`; NEON on aarch64), and the table reads stay
+//! one at a time. No operation changes or changes order, so the codes are the same.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hash::Samples;
 use crate::reference::Frame;
+use crate::ssimulacra2::Job;
+use crate::ssimulacra2::simd::{Simd, run};
 use crate::{Error, Feature, Limits};
 
 const COLOUR: Error = Error::Unsupported(Feature::Colour);
@@ -341,15 +348,27 @@ fn table(f: impl Fn(f64) -> f64, span: f64) -> Result<Vec<f32>, Error> {
     Ok(t)
 }
 
+/// The interval of node position `pos`, held to `[0, NODES]` at the end, and the position in it.
+#[inline(always)]
+fn place(pos: f32) -> (u32, f32) {
+    let pos = pos.min(NODES_F);
+    let i = (pos as i32).clamp(0, NODES as i32 - 1);
+    (i as u32, pos - i as f32)
+}
+
+/// The value `f` of the way from node `i` of a table to the next.
+#[inline(always)]
+fn between(t: &[f32; NODES + 1], i: u32, f: f32) -> f32 {
+    // `i` is below `NODES` already: the bound drops the index checks.
+    let i = (i as usize).min(NODES - 1);
+    let (a, b) = (t[i], t[i + 1]);
+    a + (b - a) * f
+}
+
 /// Linear interpolation in a table at node position `pos`, held to `[0, NODES]` at the end.
 fn lerp(t: &[f32], pos: f32) -> f32 {
-    let pos = pos.min(NODES_F);
-    let i = (pos as usize).min(NODES - 1);
-    let f = pos - i as f32;
-    match t.get(i..i + 2) {
-        Some(&[a, b]) => a + (b - a) * f,
-        _ => 0.0,
-    }
+    let (i, f) = place(pos);
+    t.first_chunk().map_or(0.0, |t| between(t, i, f))
 }
 
 // ---- The converter ----
@@ -487,29 +506,101 @@ impl Converter {
             return Ok(());
         }
         let cw = w.div_ceil(2);
+        let simd = Simd::get();
         for (row, px) in out.chunks_exact_mut(3 * w).enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            let (y0, c0) = (row * w, (row / 2) * cw);
-            for (x, o) in px.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let ci = c0 + x / 2;
-                let ly = (at(y, y0 + x) - self.y_off) / self.y_range;
-                let pb = (at(cb, ci) - self.c_off) / self.c_range;
-                let pr = (at(cr, ci) - self.c_off) / self.c_range;
-                let e = [
-                    ly + self.rv * pr,
-                    ly + self.gu * pb + self.gv * pr,
-                    ly + self.bu * pb,
-                ];
-                let codes = self.encode(e.map(|c| c.clamp(0.0, 1.0)));
-                for (d, v) in o.iter_mut().zip(codes) {
+            let job = RowJob {
+                conv: self,
+                planes: &frame.planes,
+                y0: row * w,
+                c0: (row / 2) * cw,
+                out: px,
+            };
+            run(simd, job);
+        }
+        Ok(())
+    }
+
+    /// The RGB16 of one row of pixels into `out`, from luma sample `y0` and chroma sample `c0`.
+    /// The lanes of the last block past the row's end are computed and dropped.
+    #[inline(always)]
+    fn row(&self, planes: &[Samples<'_>; 3], y0: usize, c0: usize, out: &mut [u16]) {
+        let Some(first) = self.first.first_chunk::<{ NODES + 1 }>() else {
+            return;
+        };
+        let [y, cb, cr] = planes;
+        for (b, block) in out.chunks_mut(3 * BLOCK).enumerate() {
+            let x = b * BLOCK;
+            let mut luma = [0.0f32; BLOCK];
+            let (mut blue, mut red) = ([0.0f32; BLOCK / 2], [0.0f32; BLOCK / 2]);
+            load(y, y0 + x, &mut luma);
+            load(cb, c0 + x / 2, &mut blue);
+            load(cr, c0 + x / 2, &mut red);
+            // The chroma terms of the matrix, once per chroma sample.
+            let mut r_pr = [0.0f32; BLOCK / 2];
+            let (mut g_pb, mut g_pr, mut b_pb) = (r_pr, r_pr, r_pr);
+            for (j, (&u, &v)) in blue.iter().zip(&red).enumerate() {
+                let pb = (u - self.c_off) / self.c_range;
+                let pr = (v - self.c_off) / self.c_range;
+                r_pr[j] = self.rv * pr;
+                g_pb[j] = self.gu * pb;
+                g_pr[j] = self.gv * pr;
+                b_pb[j] = self.bu * pb;
+            }
+            let mut e = [[0.0f32; BLOCK]; 3];
+            for (k, &v) in luma.iter().enumerate() {
+                let ly = (v - self.y_off) / self.y_range;
+                let j = k / 2;
+                e[0][k] = (ly + r_pr[j]).clamp(0.0, 1.0);
+                e[1][k] = (ly + g_pb[j] + g_pr[j]).clamp(0.0, 1.0);
+                e[2][k] = (ly + b_pb[j]).clamp(0.0, 1.0);
+            }
+            let pixels = block.as_chunks_mut::<3>().0;
+            if self.transfer == Transfer::Hlg {
+                let [r, g, b] = &e;
+                for (o, ((&r, &g), &b)) in pixels.iter_mut().zip(r.iter().zip(g).zip(b)) {
                     // Saturates at 65535.
-                    *d = (v + 0.5) as u16;
+                    *o = self.encode([r, g, b]).map(|v| (v + 0.5) as u16);
+                }
+                continue;
+            }
+            let mut node = [[0u32; BLOCK]; 3];
+            let mut part = [[0.0f32; BLOCK]; 3];
+            for ((e, node), part) in e.iter().zip(&mut node).zip(&mut part) {
+                for (k, &v) in e.iter().enumerate() {
+                    (node[k], part[k]) = place(v * self.scale);
+                }
+            }
+            for (k, o) in (0..BLOCK).zip(pixels) {
+                for ((d, node), part) in o.iter_mut().zip(&node).zip(&part) {
+                    // Saturates at 65535.
+                    *d = (between(first, node[k], part[k]) + 0.5) as u16;
                 }
             }
         }
-        Ok(())
+    }
+}
+
+/// Pixels of a row the conversion takes at a time.
+const BLOCK: usize = 16;
+
+/// [`Converter::row`] as a [`Job`], so that it compiles with AVX2 on x86_64.
+struct RowJob<'a, 'f> {
+    conv: &'a Converter,
+    planes: &'a [Samples<'f>; 3],
+    y0: usize,
+    c0: usize,
+    out: &'a mut [u16],
+}
+
+impl Job for RowJob<'_, '_> {
+    type Out = ();
+
+    #[inline(always)]
+    fn go(self, _: Option<Simd>) {
+        self.conv.row(self.planes, self.y0, self.c0, self.out);
     }
 }
 
@@ -521,11 +612,31 @@ fn len(s: &Samples<'_>) -> usize {
     }
 }
 
-/// Sample `i` of a plane; the sizes are checked before, so the 0 is never read.
-fn at(s: &Samples<'_>, i: usize) -> f32 {
+/// The samples of a plane from `start`, into `out`; past the plane's end `out` stays as it is.
+#[inline(always)]
+fn load<const N: usize>(s: &Samples<'_>, start: usize, out: &mut [f32; N]) {
     match s {
-        Samples::U8(v) => v.get(i).map_or(0.0, |&b| f32::from(b)),
-        Samples::U16(v) => v.get(i).map_or(0.0, |&b| f32::from(b)),
+        Samples::U8(v) => widen(v, start, out),
+        Samples::U16(v) => widen(v, start, out),
+    }
+}
+
+/// [`load`] of one sample type.
+#[inline(always)]
+fn widen<T: Copy + Into<f32>, const N: usize>(v: &[T], start: usize, out: &mut [f32; N]) {
+    let tail = v.get(start..).unwrap_or(&[]);
+    match tail.first_chunk::<N>() {
+        // A whole block: a fixed count, so it compiles to vector code.
+        Some(block) => {
+            for (o, &s) in out.iter_mut().zip(block) {
+                *o = s.into();
+            }
+        }
+        None => {
+            for (o, &s) in out.iter_mut().zip(tail) {
+                *o = s.into();
+            }
+        }
     }
 }
 
@@ -788,6 +899,63 @@ mod tests {
         let f = frame([&y, &cb, &cb], 1, 5);
         c.convert(&f, &mut out, &GO).unwrap();
         assert_eq!(out[12..], pixel(&c, [1, 128, 128]));
+    }
+
+    /// The blocks of `convert` give the codes of the formula taken one pixel at a time, at widths
+    /// around [`BLOCK`], both sample types, every transfer group, samples above the depth included.
+    #[test]
+    fn blocks_match_the_pixel_formula() {
+        let h = 3usize;
+        for (t, full) in [(1, false), (13, true), (16, false), (18, true)] {
+            for depth in [8u8, 10] {
+                let c = conv(9, t, full, depth);
+                for w in [1usize, 2, 15, 16, 17, 31, 32, 49] {
+                    let cw = w.div_ceil(2);
+                    let sample = |i: usize| ((i * 617 + 31) % (5 << (depth - 2))) as u16;
+                    let y: Vec<u16> = (0..w * h).map(sample).collect();
+                    let cb: Vec<u16> = (0..cw * 2).map(|i| sample(i + 7)).collect();
+                    let cr: Vec<u16> = (0..cw * 2).map(|i| sample(i + 77)).collect();
+                    let clip = |p: &[u16]| -> Vec<u8> {
+                        p.iter().map(|&v| v.min(255) as u8).collect()
+                    };
+                    let narrow = [clip(&y), clip(&cb), clip(&cr)];
+                    let planes = if depth == 8 {
+                        [&narrow[0][..], &narrow[1][..], &narrow[2][..]].map(Samples::U8)
+                    } else {
+                        [&y[..], &cb[..], &cr[..]].map(Samples::U16)
+                    };
+                    let value = |p: &Samples<'_>, i: usize| match p {
+                        Samples::U8(v) => f32::from(v[i]),
+                        Samples::U16(v) => f32::from(v[i]),
+                    };
+                    let frame = Frame {
+                        index: 0,
+                        planes,
+                        width: w,
+                        height: h,
+                        depth,
+                    };
+                    let mut out = vec![0u16; 3 * w * h];
+                    c.convert(&frame, &mut out, &GO).unwrap();
+                    for (i, got) in out.as_chunks::<3>().0.iter().enumerate() {
+                        let ci = (i / w / 2) * cw + (i % w) / 2;
+                        let [y, cb, cr] = &frame.planes;
+                        let ly = (value(y, i) - c.y_off) / c.y_range;
+                        let pb = (value(cb, ci) - c.c_off) / c.c_range;
+                        let pr = (value(cr, ci) - c.c_off) / c.c_range;
+                        let e = [
+                            ly + c.rv * pr,
+                            ly + c.gu * pb + c.gv * pr,
+                            ly + c.bu * pb,
+                        ];
+                        let want = c
+                            .encode(e.map(|v| v.clamp(0.0, 1.0)))
+                            .map(|v| (v + 0.5) as u16);
+                        assert_eq!(*got, want, "transfer {t}, depth {depth}, width {w}, {i}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

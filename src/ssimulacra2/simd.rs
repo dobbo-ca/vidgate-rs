@@ -15,20 +15,20 @@ use super::{Blur, Job};
 /// the kernels use and `VIDGATE_SIMD=scalar` is not set.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Clone, Copy)]
-pub(super) struct Simd {
+pub(crate) struct Simd {
     _token: (),
 }
 
 /// On other architectures there are no kernels, so there is no token.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[derive(Clone, Copy)]
-pub(super) enum Simd {}
+pub(crate) enum Simd {}
 
 impl Simd {
     /// The token, when the kernels may run; decided once. `None` under `VIDGATE_SIMD=scalar`, on
     /// x86_64 without AVX2 and FMA, and on architectures with no kernels.
     /// `is_x86_feature_detected!` is true only when the OS saves the AVX state.
-    pub(super) fn get() -> Option<Simd> {
+    pub(crate) fn get() -> Option<Simd> {
         static SIMD: OnceLock<Option<Simd>> = OnceLock::new();
         *SIMD.get_or_init(|| {
             if std::env::var("VIDGATE_SIMD").is_ok_and(|v| v == "scalar") {
@@ -62,7 +62,7 @@ fn native() -> Option<Simd> {
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[inline(always)]
-pub(super) fn run<J: Job>(simd: Option<Simd>, job: J) -> J::Out {
+pub(crate) fn run<J: Job>(simd: Option<Simd>, job: J) -> J::Out {
     if simd.is_some() {
         // SAFETY: a `Simd` exists only after `Simd::get` detected avx2 and fma, the features
         // `with_fma` enables.
@@ -83,7 +83,7 @@ fn with_fma<J: Job>(job: J, simd: Option<Simd>) -> J::Out {
 /// Runs `job`: on other architectures there is no trampoline (FMA is baseline on aarch64).
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
-pub(super) fn run<J: Job>(simd: Option<Simd>, job: J) -> J::Out {
+pub(crate) fn run<J: Job>(simd: Option<Simd>, job: J) -> J::Out {
     job.go(simd)
 }
 
