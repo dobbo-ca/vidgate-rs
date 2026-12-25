@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       max_total_time:
-        description: CPU seconds per target
+        description: Seconds per target
         default: '600'
   # A short run of every target on a PR, from a /ci comment (pr.yml).
   workflow_call:
@@ -43,7 +43,8 @@ jobs:
             type=gha,scope=vidgate-rs-fixtures
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=vidgate-rs-fuzz' || '' }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with: { name: fuzz-build, path: out, retention-days: 1, overwrite: true }
+        # Kept as long as GitHub allows "re-run failed jobs", which downloads it again.
+        with: { name: fuzz-build, path: out, retention-days: 30, overwrite: true }
 
   fuzz:
     needs: build
@@ -54,7 +55,7 @@ jobs:
         target: [source, pair, record, ssimulacra2, rules]
     timeout-minutes: 90
     env:
-      # CPU seconds per target. record's saved corpus alone takes most of 120 s to run once.
+      # record's saved corpus alone takes most of 120 s to run once.
       MAX_TOTAL_TIME: ${{ inputs.max_total_time || (inputs.ref && (matrix.target == 'record' && '300' || '120')) || '600' }}
       T: ${{ matrix.target }}
       # As cargo fuzz sets it.
@@ -71,62 +72,40 @@ jobs:
           path: corpus
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
-      # One libFuzzer process per CPU, each for MAX_TOTAL_TIME / CPUs seconds: the same CPU
-      # seconds in less time. The saved corpus is dealt out between them, each file to one
-      # process, so every saved input still runs; every process runs all the seeds (tests/fuzz/
-      # seeds, made in the image build). A crash, timeout or OOM in any process fails the job.
-      # The seconds from the start to INITED (its inputs run once) and the run counts of each
-      # process go to the job summary: a process whose inputs fill its time mutates nothing,
+      # One libFuzzer process per target, not one per CPU: its input length limit grows with its
+      # own run count, and it mutates from everything it has found so far.
+      # Seeds: tests/fuzz/seeds, made in the image build (mkdir: the artifact drops empty
+      # directories); new inputs go to the first corpus dir.
+      # The seconds from the start to INITED (every saved input and seed run once) and the run
+      # counts go to the job summary: a target whose corpus fills MAX_TOTAL_TIME mutates nothing,
       # and stays green.
       - shell: bash
         run: |
-          shopt -s nullglob
-          n=$(nproc) i=0
           mkdir -p "corpus/$T" "seeds/$T" crashers
           chmod +x "bin/$T"
-          for ((k = 0; k < n; k++)); do mkdir "w$k"; done
-          for f in "corpus/$T"/*; do mv "$f" "w$((i++ % n))/"; done
-          # Nothing may be left out of the processes' corpora.
-          [ -z "$(ls -A "corpus/$T")" ]
-          seeds=("seeds/$T"/*)
-          t=$(((MAX_TOTAL_TIME + n - 1) / n))
-          echo "corpus seeds $T: ${#seeds[@]}; saved corpus: $i files; $n processes of $t s"
-          fuzz() {
-            "./bin/$T" "w$1" "seeds/$T" -max_total_time="$t" -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512 -artifact_prefix=crashers/ 2>&1 |
-              while IFS= read -r l; do
-                printf '%s| %s\n' "$1" "$l"
-                case $l in
-                  *INITED*) echo "$((EPOCHSECONDS - start)) ${l%%[[:space:]]*}" > "init$1.txt" ;;
-                  Done\ *\ runs\ in*) echo "$l" > "done$1.txt" ;;
-                esac
-              done
-          }
-          start=$EPOCHSECONDS pids=()
-          for ((k = 0; k < n; k++)); do fuzz "$k" & pids+=("$!"); done
-          rc=0
-          for p in "${pids[@]}"; do wait "$p" || rc=1; done
-          exit "$rc"
+          echo "corpus seeds $T: $(find "seeds/$T" -type f | wc -l)"
+          start=$EPOCHSECONDS
+          "./bin/$T" "corpus/$T" "seeds/$T" -max_total_time="$MAX_TOTAL_TIME" -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512 -artifact_prefix=crashers/ 2>&1 |
+            while IFS= read -r l; do
+              printf '%s\n' "$l"
+              case $l in
+                *INITED*) echo "$((EPOCHSECONDS - start)) ${l%%[[:space:]]*}" > init.txt ;;
+                Done\ *\ runs\ in*) echo "$l" > done.txt ;;
+              esac
+            done
       - if: always()
         shell: bash
         run: |
-          # The processes' corpora become one again (file names are content hashes).
-          mkdir -p "corpus/$T"
-          find . -path './w[0-9]*' -type f -exec mv -f -t "corpus/$T" {} +
-          n=$(nproc)
-          t=$(((MAX_TOTAL_TIME + n - 1) / n))
-          for ((k = 0; k < n; k++)); do
-            if read -r s r < "init$k.txt" 2>/dev/null; then
-              r=${r#\#}
-              d=$(cut -d' ' -f2 "done$k.txt" 2>/dev/null) || d=
-              m='?'; [ -z "$d" ] || m=$((d - r))
-              line="$T process $k: its corpus and the seeds run once (INITED) after $s s at run $r; then $m mutation runs ($t s in all)"
-              [ "$((2 * s))" -lt "$t" ] || echo "::warning title=Slow corpus::$line"
-            else
-              line="$T process $k: INITED not reached in $t s (its corpus and the seeds did not all run)"
-              echo "::warning title=Slow corpus::$line"
-            fi
-            echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
-          done
+          if read -r s n < init.txt 2>/dev/null; then
+            n=${n#\#} d=$(cut -d' ' -f2 done.txt 2>/dev/null)
+            m='?'; [ -z "$d" ] || m=$((d - n))
+            line="$T: corpus and seeds run once (INITED) after $s s at run $n; then $m mutation runs ($MAX_TOTAL_TIME s in all)"
+            [ $((2 * s)) -lt "$MAX_TOTAL_TIME" ] || echo "::warning title=Slow corpus::$line"
+          else
+            line="$T: INITED not reached in $MAX_TOTAL_TIME s (the corpus and seeds did not all run)"
+            echo "::warning title=Slow corpus::$line"
+          fi
+          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
       # On main, a run that passes then minimises the corpus (as cargo fuzz cmin does, with
       # libFuzzer -merge=1), so the saved corpus does not grow with inputs that add no coverage.
       - if: ${{ !inputs.ref && github.ref == 'refs/heads/main' }}
