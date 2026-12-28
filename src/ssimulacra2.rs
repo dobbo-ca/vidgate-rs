@@ -68,7 +68,7 @@ const THREAD_EXTRA: usize = 16 << 10;
 /// Stages that read fewer pixels run on the calling thread, where a thread costs more than it
 /// saves (the downsample into a scale is split by the size of the scale it reads).
 /// The split never changes a value.
-pub(crate) const SMALL: usize = 64 * 64;
+const SMALL: usize = 64 * 64;
 
 /// The SSIMULACRA2 scorer for one frame size. It owns every buffer a score needs (about
 /// `48 * width * height` bytes, `docs/ssimulacra2.md`), allocated once by [`Ssimulacra2::new`] and

@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::hash::Samples;
 use crate::reference::Frame;
 use crate::ssimulacra2::simd::Simd;
-use crate::ssimulacra2::{Job, MAX_THREADS, SMALL, parallel};
+use crate::ssimulacra2::{Job, MAX_THREADS, parallel};
 use crate::{Error, Feature, Limits};
 
 const COLOUR: Error = Error::Unsupported(Feature::Colour);
@@ -527,10 +527,23 @@ impl Converter {
         s.map(out)
     }
 
+    /// The threads that convert a frame of `pixels` pixels: one for each 16384 pixels (4096
+    /// for HLG, whose pixels cost about twice as much and which splits well from there), at
+    /// least one and at most `threads`. With less work than that a thread costs more to
+    /// start than it saves.
+    fn threads_for(&self, pixels: usize) -> usize {
+        let log2 = if self.transfer == Transfer::Hlg {
+            12
+        } else {
+            14
+        };
+        (pixels >> log2).clamp(1, self.threads)
+    }
+
     /// Converts `frame` to interleaved RGB16 in `out`, which the caller owns: `3 * width *
     /// height` values, rows packed. The cancel flag is read once per row. The rows are split in
-    /// equal bands, one for each thread; a frame of fewer than [`SMALL`] pixels stays on the
-    /// calling thread.
+    /// equal bands, one for each thread; a small frame uses fewer threads than the limit, or the
+    /// calling thread only ([`Converter::threads_for`]).
     ///
     /// Errors: [`Error::SizeMismatch`] for a luma plane that is not `width * height` samples, a
     /// chroma plane that is not `width.div_ceil(2) * height.div_ceil(2)`, or an `out` of another
@@ -558,8 +571,7 @@ impl Converter {
         if luma == 0 {
             return Ok(());
         }
-        let threads = if luma < SMALL { 1 } else { self.threads };
-        let band = h.div_ceil(threads);
+        let band = h.div_ceil(self.threads_for(luma));
         let jobs = out
             .chunks_mut(3 * w * band)
             .enumerate()
@@ -900,11 +912,33 @@ mod tests {
         assert_eq!(run(Simd::get(), Roots(one - 8, one + 8)), 0);
     }
 
+    /// The thread count follows the work: small frames stay on the calling thread.
+    #[test]
+    fn threads_follow_the_work() {
+        let limits = Limits {
+            max_threads: 8,
+            ..limits()
+        };
+        let threads = |t: u8, pixels: usize| {
+            let conv = Converter::new(9, t, false, 8, &limits).unwrap();
+            conv.threads_for(pixels)
+        };
+        assert_eq!(
+            [96 * 64, 160 * 90, 320 * 180].map(|p| threads(1, p)),
+            [1, 1, 3]
+        );
+        assert_eq!(
+            [96 * 64, 160 * 90, 320 * 180].map(|p| threads(18, p)),
+            [1, 3, 8]
+        );
+        assert_eq!(threads(1, 1920 * 1080), 8);
+    }
+
     /// Threads split the rows and change no code; the cancel flag stops them.
     #[test]
     fn threads_give_the_codes_of_one_thread() {
-        // Above SMALL pixels, with an odd height, so the bands differ in size.
-        let (w, h) = (97usize, 71usize);
+        // Enough pixels for 8 threads, with an odd height, so the bands differ in size.
+        let (w, h) = (481usize, 273usize);
         let y: Vec<u8> = (0..w * h).map(|i| (i * 7 % 251) as u8).collect();
         let c: Vec<u8> = (0..w.div_ceil(2) * h.div_ceil(2))
             .map(|i| (i * 13 % 241) as u8)
