@@ -87,8 +87,9 @@ pub struct Limits {
     pub max_alloc: usize,
     /// The most threads a call may use, the calling thread included; 0 is read as 1. The
     /// reference path (`docs/reference.md`) gives it to hevc-rs, to yuvscale-rs, to av1-rs's
-    /// decoder and to SSIMULACRA2 (the last two use at most 8), which run one after another;
-    /// every other check runs on the calling thread. [`Limits::new`] sets 1.
+    /// decoder, to its own conversion to RGB and to SSIMULACRA2 (the last three use at most 8),
+    /// which run one after another; every other check runs on the calling thread.
+    /// [`Limits::new`] sets 1.
     pub max_threads: usize,
 }
 

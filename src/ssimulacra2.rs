@@ -305,7 +305,7 @@ impl Job for PlaneJob<'_> {
 /// `MAX_THREADS - 1`) each on a new thread, any left after them on the calling thread; each
 /// result goes to `merge`. Errors: the first a job returns, or [`Error::LimitExceeded`] when
 /// the OS refuses a thread. A single job opens no scope, so it allocates nothing.
-fn parallel<J, R>(
+pub(crate) fn parallel<J, R>(
     simd: Option<Simd>,
     jobs: impl Iterator<Item = J>,
     mut merge: impl FnMut(R),
