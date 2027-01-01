@@ -36,6 +36,8 @@ const TABLES: [&[u8; 4]; 8] = [
 ];
 /// The sample group boxes (8.9.2, 8.9.3).
 const GROUPS: [&[u8; 4]; 2] = [b"sgpd", b"sbgp"];
+/// The most `sbgp` boxes a source `stbl` may have: each one walks the copy again.
+const MAX_SBGP: usize = 16;
 /// The Dolby Vision sample entry types.
 const DV_ENTRIES: [&[u8; 4]; 5] = [b"dvh1", b"dvhe", b"dav1", b"dvav", b"dva1"];
 /// The Dolby Vision configuration boxes.
@@ -224,7 +226,8 @@ struct Source<'m> {
 /// cannot read, and [`Error::Malformed`] for an HEVC or AV1 sample whose framing does not tile it;
 /// `Unsupported(EditList)` for an edit list shape other than `[]`, `[edit]` or `[empty, edit]`;
 /// `Unsupported(Timing)` for an empty edit on a track that is not video in a movie of timescale 0;
-/// [`Error::Malformed`] for an `mvhd`, `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read;
+/// [`Error::Malformed`] for an `mvhd`, `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read,
+/// and `Unsupported(SampleTable)` for a `stbl` with more than 16 `sbgp` boxes;
 /// then, in one walk of the top-level boxes, `Unsupported(SampleTable)` for a `minf` `hdlr` that is
 /// not a QuickTime data handler (`dhlr`) and [`Error::Malformed`] for one too short to say or a
 /// damaged tail; `Unsupported(AudioCodec)` for an audio `mp4a` entry of version 1 or 2 that cannot
@@ -543,11 +546,15 @@ fn source_checks<'m, S: Read + Seek, C>(
         boxes::timed(&mut r, &t.tkhd, 8)?;
         boxes::timed(&mut r, &t.mdhd, 4)?;
         let stbl = t.other_boxes.get(..t.fragment_other_from);
-        for (_, e) in stbl
+        for (i, (_, e)) in stbl
             .unwrap_or_default()
             .iter()
             .filter(|(k, _)| k.0 == *b"sbgp")
+            .enumerate()
         {
+            if i >= MAX_SBGP {
+                return Err(SAMPLE_TABLE);
+            }
             let h = whole(&mut r, *e)?;
             boxes::sbgp(&mut r, &h)?;
         }
@@ -1720,6 +1727,11 @@ struct Node {
 }
 
 impl Node {
+    /// The order [`find`] searches: type, key, then position.
+    fn order(&self) -> ([u8; 4], u32, u64) {
+        (self.kind, self.key, self.start)
+    }
+
     fn children(&self) -> Children {
         Children::of(&Header {
             kind: self.kind,
@@ -1776,16 +1788,17 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
             &mut self.budget,
             self.cancel,
         )?;
-        let b = list(
+        let mut b = list(
             &mut self.copy,
             c,
             (lv, video, false),
             &mut self.budget,
             self.cancel,
         )?;
+        b.sort_unstable_by_key(Node::order);
         for n in &a {
             let p = step(path, lv, n);
-            let Some(m) = b.iter().find(|m| (m.kind, m.key) == (n.kind, n.key)) else {
+            let Some(m) = find(&b, n) else {
                 self.note(p)?;
                 continue;
             };
@@ -1816,8 +1829,11 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
                 }
             }
         }
+        let mut a = a;
+        a.sort_unstable_by_key(Node::order);
+        b.sort_unstable_by_key(|n| n.start);
         for m in &b {
-            if a.iter().any(|n| (n.kind, n.key) == (m.kind, m.key)) {
+            if find(&a, m).is_some() {
                 continue;
             }
             // The writer gives an audio track an `smhd` when the source has no media header.
@@ -1845,9 +1861,10 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
     /// are charged to the budget.
     fn stsd_same(&mut self, n: &Node, m: &Node) -> Result<bool, Error> {
         let mut src = Vec::new();
-        // At most half the budget; the expected box (never longer than the source) and the copy
-        // must fit in what is left, or the result is `LimitExceeded`.
-        read_into(&mut self.src, n.whole(), &mut src, self.budget / 2)?;
+        // At most a third of the budget: the rewrite and the expected box (neither longer than
+        // the source) are held beside it, and the copy must fit in what is left, or the result
+        // is `LimitExceeded`.
+        read_into(&mut self.src, n.whole(), &mut src, self.budget / 3)?;
         let Some(want) = quicktime_stsd(&src) else {
             return same_box(
                 &mut self.src,
@@ -1890,10 +1907,11 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
         };
         let lv = (Level::Item, false, false);
         let a = list(&mut self.src, s, lv, &mut self.budget, self.cancel)?;
-        let b = list(&mut self.copy, c, lv, &mut self.budget, self.cancel)?;
+        let mut b = list(&mut self.copy, c, lv, &mut self.budget, self.cancel)?;
+        b.sort_unstable_by_key(Node::order);
         for x in &a {
             let p = path.with(x.kind, x.key);
-            let Some(y) = b.iter().find(|y| (y.kind, y.key) == (x.kind, x.key)) else {
+            let Some(y) = find(&b, x) else {
                 boxes::push(&mut self.items, p, &mut self.budget)?;
                 continue;
             };
@@ -1913,8 +1931,11 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
                 boxes::push(&mut self.items, p, &mut self.budget)?;
             }
         }
+        let mut a = a;
+        a.sort_unstable_by_key(Node::order);
+        b.sort_unstable_by_key(|n| n.start);
         for y in &b {
-            if !a.iter().any(|x| (x.kind, x.key) == (y.kind, y.key)) {
+            if find(&a, y).is_none() {
                 let p = path.with(y.kind, y.key);
                 boxes::push(&mut self.items, p, &mut self.budget)?;
             }
@@ -2125,8 +2146,7 @@ fn list<R: Read + Seek>(
             let tkhd = boxes::child(r, &h, b"tkhd", cancel)?.ok_or(Error::Malformed)?;
             boxes::tkhd_id(r, &tkhd)?
         } else {
-            let n = out.iter().filter(|n| n.kind == h.kind).count();
-            u32::try_from(n).unwrap_or(u32::MAX)
+            0
         };
         let node = Node {
             kind: h.kind,
@@ -2137,16 +2157,33 @@ fn list<R: Read + Seek>(
         };
         boxes::push(&mut out, node, budget)?;
     }
+    // The other keys count the earlier boxes of the type: sorted by type, then back.
+    out.sort_unstable_by_key(|n| (n.kind, n.start));
+    for same in out.chunk_by_mut(|x, y| x.kind == y.kind) {
+        if lv == Level::Moov && same.first().is_some_and(|n| n.kind == *b"trak") {
+            continue;
+        }
+        for (i, n) in (0u32..).zip(same) {
+            n.key = i;
+        }
+    }
+    out.sort_unstable_by_key(|n| n.start);
     Ok(out)
+}
+
+/// The first box of the type and key of `n` in `sorted`, which is in [`Node::order`].
+fn find<'a>(sorted: &'a [Node], n: &Node) -> Option<&'a Node> {
+    let i = sorted.partition_point(|m| (m.kind, m.key) < (n.kind, n.key));
+    sorted.get(i).filter(|m| (m.kind, m.key) == (n.kind, n.key))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::boxes::build::{
-        Dim, Extra, RATE1, SPS, Sps, Timed, Vui, be, bx, cat, chan, entry as visual, esds_asc, fbx,
-        frag, head_bytes, hvcc, hvcc_sps, moov, mp4a, mp4a_with, mvex, nclc, nclx, sbgp_box, sgpd,
-        t35, tapt, trak_extra, udta_meta,
+        Counted, Dim, Extra, RATE1, SPS, Sps, Timed, Vui, be, bx, cat, chan, entry as visual,
+        esds_asc, fbx, frag, head_bytes, hvcc, hvcc_sps, moov, mp4a, mp4a_with, mvex, nclc, nclx,
+        overlapping, sbgp_box, sgpd, t35, tapt, trak_extra, udta_meta,
     };
     use crate::dovi_carry::tests::{dm_rpu, nal_of};
     use std::io::Cursor;
@@ -3846,6 +3883,70 @@ mod tests {
         }
         assert!(at(hi).is_ok());
         assert_eq!(at(lo), Err(Error::LimitExceeded));
+    }
+
+    /// The bytes `check` of `src` and `c` reads, whatever its result, over the bytes of the two.
+    fn reads_per_byte(src: &[u8], c: &[u8]) -> usize {
+        let read = std::cell::Cell::new(0);
+        let counted = |f| Counted {
+            file: Cursor::new(f),
+            read: &read,
+        };
+        let _ = check(counted(src), counted(c), &L, &GO);
+        read.get() / (src.len() + c.len())
+    }
+
+    #[test]
+    fn overlapping_samples_do_not_multiply_the_reads() {
+        // 1000 samples that are all the same 1000 NAL units of 5 bytes: a 9.5 KB file.
+        let data = [0, 0, 0, 1, 2].repeat(1000);
+        let one = overlapping(&visual(b"hvc1", &[hvcc()]), &data, 1);
+        assert!(reads_per_byte(&one, &one) < 16);
+        let f = overlapping(&visual(b"hvc1", &[hvcc()]), &data, 1000);
+        let n = reads_per_byte(&f, &f);
+        assert!(n < 16, "{n} bytes read per byte of the files");
+    }
+
+    #[test]
+    fn many_sample_group_boxes_do_not_multiply_the_reads() {
+        // `s` empty groups in the source, each of its own type, and `f` empty boxes in the copy.
+        let files = |s: u32, f: usize| {
+            let group = |i: u32| sbgp_box(&i.to_be_bytes(), &[]);
+            let audio = |stbl| {
+                let t = Timed {
+                    stts: Vec::new(),
+                    ..audio()
+                };
+                trak_extra(
+                    &t,
+                    &Extra {
+                        stbl,
+                        ..Extra::default()
+                    },
+                )
+            };
+            let v = trak_extra(&video(&kids()), &video_extra());
+            (
+                file(&[v.clone(), audio((0..s).map(group).collect())]),
+                [file(&[v, audio(Vec::new())]), bx(b"free", &[]).repeat(f)].concat(),
+            )
+        };
+        let (src, c) = files(1, 1500);
+        assert!(reads_per_byte(&src, &c) < 16);
+        let (src, c) = files(1500, 1500);
+        let n = reads_per_byte(&src, &c);
+        assert!(n < 16, "{n} bytes read per byte of the files");
+    }
+
+    #[test]
+    fn many_unpaired_boxes_are_paired_in_time() {
+        // 15,000 empty top-level boxes in each file (120 KB), of a type the other does not have.
+        // Linear work takes well under a second here; the pairs of boxes are 4.5e8.
+        let pad = |kind| [source(), bx(kind, &[]).repeat(15_000)].concat();
+        let t = std::time::Instant::now();
+        let _ = go(&pad(b"aaaa"), &pad(b"bbbb"));
+        let t = t.elapsed();
+        assert!(t.as_secs() < 2, "{t:?}");
     }
 
     #[test]

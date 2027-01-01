@@ -444,16 +444,28 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     })
 }
 
-/// Reads a movie, charging what isobmff-rs keeps to `budget`.
+/// Reads a movie, charging what isobmff-rs keeps to `budget`. Samples of more than twice the
+/// file's bytes in all are `Malformed`: every later walk reads each sample, so samples that share
+/// bytes would multiply its work.
 pub(crate) fn movie<R: Read + Seek>(
     r: &mut R,
     budget: &mut usize,
     cancel: &AtomicBool,
 ) -> Result<Movie, Error> {
-    let m = isobmff::read_movie(r, &boxes::iso_limits(*budget), cancel).map_err(boxes::iso_err)?;
+    let m = isobmff::read_movie(&mut *r, &boxes::iso_limits(*budget), cancel)
+        .map_err(boxes::iso_err)?;
     *budget = budget
         .checked_sub(m.stats.alloc)
         .ok_or(Error::LimitExceeded)?;
+    let mut left = boxes::len(r)?.saturating_mul(2);
+    let iso = boxes::iso_limits(*budget);
+    for t in &m.tracks {
+        for s in t.samples(&mut *r, &iso, cancel) {
+            // The walk that needs the sample reports its error.
+            let Ok(s) = s else { break };
+            left = left.checked_sub(s.range.length).ok_or(Error::Malformed)?;
+        }
+    }
     Ok(m)
 }
 

@@ -6,7 +6,7 @@
 //! picture of its sample. The mapping follows H.265 D.2 and AV1 5.8 and 6.7. An H.264 source's
 //! messages are read the same way and take the same mapping (`docs/av1.md`, H.264 sources).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Seek};
 use std::sync::atomic::AtomicBool;
 
@@ -58,11 +58,50 @@ pub(crate) struct Message {
     pub(crate) payload: Vec<u8>,
 }
 
-/// The bytes a list of messages holds.
-fn cost(list: &Vec<Message>) -> usize {
-    let slots = list.capacity().saturating_mul(size_of::<Message>());
-    list.iter()
-        .fold(slots, |a, m| a.saturating_add(m.payload.capacity()))
+/// A list of messages with the sum of their payload bytes, so that its sizes take no walk: they
+/// are read at every NAL unit.
+#[derive(Debug, Default)]
+pub(crate) struct Messages {
+    list: Vec<Message>,
+    bytes: usize,
+}
+
+impl Messages {
+    fn push(&mut self, m: Message) {
+        self.bytes = self.bytes.saturating_add(m.payload.capacity());
+        self.list.push(m);
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Message) -> bool) {
+        self.list.retain(keep);
+        self.bytes = self
+            .list
+            .iter()
+            .fold(0, |a, m| a.saturating_add(m.payload.capacity()));
+    }
+
+    /// The bytes the list holds.
+    fn cost(&self) -> usize {
+        let slots = self.list.capacity().saturating_mul(size_of::<Message>());
+        slots.saturating_add(self.bytes)
+    }
+
+    /// The bytes of `max_metadata` the list takes: [`meta`] of each message.
+    fn meta(&self) -> usize {
+        let each = size_of::<::hevc::SeiMessage>();
+        self.list
+            .len()
+            .saturating_mul(each)
+            .saturating_add(self.bytes)
+    }
+}
+
+impl std::ops::Deref for Messages {
+    type Target = Vec<Message>;
+
+    fn deref(&self) -> &Vec<Message> {
+        &self.list
+    }
 }
 
 /// An MDCV (type 137) or CLL (144) message must equal the payload of the source entry's `mdcv`
@@ -94,19 +133,14 @@ fn meta(payload: &[u8]) -> usize {
         .saturating_add(size_of::<::hevc::SeiMessage>())
 }
 
-/// The bytes of `max_metadata` a list of messages takes.
-fn meta_of(list: &[Message]) -> usize {
-    list.iter()
-        .fold(0, |a, m| a.saturating_add(meta(&m.payload)))
-}
-
 /// `from` moved to the end of `into`, as hevc-rs appends a prefix SEI that comes between two
 /// slice segments: a message that would take `into` past [`MAX_METADATA`] is dropped.
-fn append(into: &mut Vec<Message>, from: &mut Vec<Message>) -> Result<(), Error> {
-    let mut used = meta_of(into);
-    into.try_reserve_exact(from.len())
+fn append(into: &mut Messages, from: &mut Messages) -> Result<(), Error> {
+    let mut used = into.meta();
+    into.list
+        .try_reserve_exact(from.len())
         .map_err(|_| Error::LimitExceeded)?;
-    for m in std::mem::take(from) {
+    for m in std::mem::take(from).list {
         let c = used.saturating_add(meta(&m.payload));
         if c <= MAX_METADATA {
             used = c;
@@ -433,7 +467,7 @@ fn dropped_hash(rbsp: &[u8], used: usize) -> bool {
 /// that would take `into` past [`MAX_METADATA`] is dropped, except that with `hashes` a dropped
 /// decoded picture hash is `Unsupported(Sei)`. Its RBSP copy and the messages it adds may take
 /// `cap` bytes.
-fn sei(nal: &[u8], into: &mut Vec<Message>, cap: usize, hashes: bool) -> Result<(), Error> {
+fn sei(nal: &[u8], into: &mut Messages, cap: usize, hashes: bool) -> Result<(), Error> {
     let payload = nal.get(2..).unwrap_or_default();
     messages(payload, into, cap, hashes).map(drop)
 }
@@ -441,7 +475,7 @@ fn sei(nal: &[u8], into: &mut Vec<Message>, cap: usize, hashes: bool) -> Result<
 /// The messages of the H.264 SEI NAL unit `nal`, appended to `into`. h264-rs keeps every one,
 /// so one that would take `into` past [`MAX_METADATA`] is `LimitExceeded`, not dropped. A
 /// malformed unit is `Unsupported(Sei)`, as vidcopy-rs reports it.
-fn avc_sei(nal: &[u8], into: &mut Vec<Message>, cap: usize) -> Result<(), Error> {
+fn avc_sei(nal: &[u8], into: &mut Messages, cap: usize) -> Result<(), Error> {
     match messages(nal.get(1..).unwrap_or_default(), into, cap, false) {
         Ok(false) => Ok(()),
         Ok(true) => Err(Error::LimitExceeded),
@@ -451,12 +485,7 @@ fn avc_sei(nal: &[u8], into: &mut Vec<Message>, cap: usize) -> Result<(), Error>
 }
 
 /// [`sei`] of the escaped `payload` after a NAL unit header; `true` when a message was dropped.
-fn messages(
-    payload: &[u8],
-    into: &mut Vec<Message>,
-    cap: usize,
-    hashes: bool,
-) -> Result<bool, Error> {
+fn messages(payload: &[u8], into: &mut Messages, cap: usize, hashes: bool) -> Result<bool, Error> {
     let left = cap.checked_sub(payload.len()).ok_or(Error::LimitExceeded)?;
     let mut rbsp = Vec::new();
     rbsp.try_reserve_exact(payload.len())
@@ -465,7 +494,7 @@ fn messages(
     if !well_formed(&rbsp) {
         return Err(Error::Malformed);
     }
-    let start = meta_of(into);
+    let start = into.meta();
     if hashes && dropped_hash(&rbsp, start) {
         return Err(SEI);
     }
@@ -475,7 +504,8 @@ fn messages(
     if n.saturating_mul(size_of::<Message>()).saturating_add(bytes) > left {
         return Err(Error::LimitExceeded);
     }
-    into.try_reserve_exact(n)
+    into.list
+        .try_reserve_exact(n)
         .map_err(|_| Error::LimitExceeded)?;
     for (ty, p) in kept(&rbsp, start) {
         let mut v = Vec::new();
@@ -493,7 +523,7 @@ pub(crate) struct Scan {
     len: u8,
     first: First,
     /// Prefix SEI messages waiting for the next picture.
-    pending: Vec<Message>,
+    pending: Messages,
     /// The last SPS NAL unit of each `sps_seq_parameter_set_id`, and whether a picture has used
     /// it, so it is checked once.
     sps: [Option<(Vec<u8>, bool)>; 16],
@@ -531,7 +561,7 @@ impl Scan {
         let s = Scan {
             len,
             first,
-            pending: Vec::new(),
+            pending: Messages::default(),
             sps: Default::default(),
             pps: [None; 64],
             hdr,
@@ -586,7 +616,7 @@ impl Scan {
         let mut s = Scan {
             len,
             first,
-            pending: Vec::new(),
+            pending: Messages::default(),
             sps: Default::default(),
             pps: [None; 64],
             hdr,
@@ -633,7 +663,7 @@ impl Scan {
     pub(crate) fn held(&self) -> usize {
         let hdr_bytes = self.hdr.iter().flatten().map(Vec::capacity).sum::<usize>();
         self.sps.iter().flatten().fold(
-            cost(&self.pending).saturating_add(hdr_bytes),
+            self.pending.cost().saturating_add(hdr_bytes),
             |a, (v, _)| a.saturating_add(v.capacity()),
         )
     }
@@ -642,9 +672,11 @@ impl Scan {
     /// `hashes`, a payloadType 132 there is no hash (H.265 D.2.1 reserves it in a prefix SEI) and
     /// is not given to the caller, but it still takes its bytes of [`MAX_METADATA`], as in hevc-rs.
     fn prefix(&mut self, nal: &[u8], cap: usize) -> Result<(), Error> {
+        let before = self.pending.len();
         sei(nal, &mut self.pending, cap, false)?;
         if self.hashes {
-            for m in self.pending.iter_mut().filter(|m| m.ty == HASH) {
+            let new = self.pending.list.iter_mut().skip(before);
+            for m in new.filter(|m| m.ty == HASH) {
                 m.ty = PREFIX_HASH;
             }
         }
@@ -706,10 +738,10 @@ impl Scan {
         used: usize,
         cap: usize,
         cancel: &AtomicBool,
-    ) -> Result<Vec<Message>, Error> {
+    ) -> Result<Messages, Error> {
         let end = e.end().ok_or(Error::Malformed)?;
         let mut pos = e.offset;
-        let mut pic: Option<Vec<Message>> = None;
+        let mut pic: Option<Messages> = None;
         // A picture is open: hevc-rs's current picture.
         let mut open = false;
         while pos < end {
@@ -727,7 +759,7 @@ impl Scan {
                 .ok_or(Error::Malformed)?;
             let held = used
                 .saturating_add(self.held())
-                .saturating_add(pic.as_ref().map_or(0, cost));
+                .saturating_add(pic.as_ref().map_or(0, Messages::cost));
             let room = cap.saturating_sub(held);
             if let Some(pasp) = self.avc {
                 let [h]: [u8; 1] = boxes::bytes(r, start, pos)?;
@@ -796,7 +828,7 @@ impl Scan {
                         (PREFIX_SEI, _) => self.prefix(&nal, left)?,
                         (_, Some(p)) if open => sei(&nal, p, left, self.hashes)?,
                         _ => {
-                            let mut lost = Vec::new();
+                            let mut lost = Messages::default();
                             sei(&nal, &mut lost, left, true)?;
                             if lost.iter().any(|m| m.ty == HASH) {
                                 return Err(Error::Malformed);
@@ -890,6 +922,8 @@ impl State {
     pub(crate) fn update(&mut self, msgs: &[Message]) -> Result<Vec<Vec<u8>>, Error> {
         let mut next: [Option<Vec<u8>>; 4] = Default::default();
         let mut own = Vec::new();
+        // The type and payload of each 5 and 136 in `own`.
+        let mut seen = HashSet::new();
         for m in msgs {
             let p = m.payload.as_slice();
             let (slot, payload) = match m.ty {
@@ -909,10 +943,12 @@ impl State {
             match slot.and_then(|i| next.get_mut(i)) {
                 Some(s) => *s = Some(payload),
                 // An exact repeat of a 5 or 136 on this picture is carried once.
-                None if own.contains(&payload) => {}
                 None => {
-                    own.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
-                    own.push(payload);
+                    seen.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
+                    if seen.insert((m.ty, p)) {
+                        own.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
+                        own.push(payload);
+                    }
                 }
             }
         }
@@ -996,7 +1032,7 @@ pub(crate) struct Frames<'a, I, R> {
     scan: Scan,
     state: State,
     /// The messages of the samples in the heap, by decode index.
-    held: VecDeque<(u64, Vec<Message>)>,
+    held: VecDeque<(u64, Messages)>,
     /// The last frame out of the heap; the next one decides it.
     waiting: Option<Expected>,
     index: u64,
@@ -1055,7 +1091,7 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
         let held = self
             .held
             .iter()
-            .fold(0usize, |a, (_, m)| a.saturating_add(cost(m)));
+            .fold(0usize, |a, (_, m)| a.saturating_add(m.cost()));
         held.saturating_add(self.state.bytes())
             .saturating_add(self.waiting.as_ref().map_or(0, Expected::bytes))
     }
@@ -1137,7 +1173,10 @@ impl<'a, I: Iterator<Item = Result<Sample, isobmff::Error>>, R: Read + Seek> Fra
                 }
                 d.next(i)?;
             }
-            self.fits(cost(&msgs).saturating_add(prev.as_ref().map_or(0, Expected::bytes)))?;
+            self.fits(
+                msgs.cost()
+                    .saturating_add(prev.as_ref().map_or(0, Expected::bytes)),
+            )?;
             if let Some((_, true)) = decided {
                 self.count = self.count.saturating_add(1);
                 return Ok(prev);
@@ -1295,12 +1334,12 @@ pub(crate) mod tests {
         assert_eq!(walk(&v).collect::<Vec<_>>(), [(144, &[7][..])]);
         // A payload of 0, 0, 1, 0, 0, 2, 0, 0 is sent as 0, 0, 3, 1, 0, 0, 3, 2, 0, 0.
         let nal = [0x4E, 0x01, 5, 8, 0, 0, 3, 1, 0, 0, 3, 2, 0, 0, 0x80];
-        let mut out = Vec::new();
+        let mut out = Messages::default();
         sei(&nal, &mut out, 1 << 10, false).unwrap();
-        assert_eq!(out, [msg(5, &[0, 0, 1, 0, 0, 2, 0, 0])]);
+        assert_eq!(*out, [msg(5, &[0, 0, 1, 0, 0, 2, 0, 0])]);
         assert_eq!(sei(&nal, &mut out, 4, false), Err(Error::LimitExceeded));
         // An extended type 256 becomes Sei.
-        let mut out = Vec::new();
+        let mut out = Messages::default();
         sei(
             &[0x4E, 0x01, 0xFF, 0x01, 1, 9, 0x80],
             &mut out,
@@ -1308,7 +1347,7 @@ pub(crate) mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(out, [msg(256, &[9])]);
+        assert_eq!(*out, [msg(256, &[9])]);
         assert_eq!(State::default().update(&out), Err(SEI));
     }
 
@@ -1334,7 +1373,7 @@ pub(crate) mod tests {
         for b in bad {
             assert!(!well_formed(b), "{b:?}");
             let nal = [&[0x4E, 0x01][..], b].concat();
-            let mut out = Vec::new();
+            let mut out = Messages::default();
             assert_eq!(
                 sei(&nal, &mut out, 1 << 10, false),
                 Err(Error::Malformed),
@@ -1349,10 +1388,10 @@ pub(crate) mod tests {
         // 64 empty messages (type 1, size 0) take 64 message slots: past 200 bytes.
         let nal = [vec![0x4E, 0x01], [1u8, 0].repeat(64), vec![0x80]].concat();
         assert_eq!(
-            sei(&nal, &mut Vec::new(), 200, false),
+            sei(&nal, &mut Messages::default(), 200, false),
             Err(Error::LimitExceeded)
         );
-        let mut out = Vec::new();
+        let mut out = Messages::default();
         sei(&nal, &mut out, 1 << 12, false).unwrap();
         assert_eq!(out.len(), 64);
         // Two messages of 600 KiB: the second passes 1 MiB and is dropped, as by hevc-rs.
@@ -1362,10 +1401,11 @@ pub(crate) mod tests {
         *one.last_mut().unwrap() = (len % 255) as u8;
         one.extend(vec![0x11; len]);
         let nal = [vec![0x4E, 0x01, 5], one.clone(), vec![5], one, vec![0x80]].concat();
-        let mut out = Vec::new();
+        let mut out = Messages::default();
         sei(&nal, &mut out, 8 << 20, false).unwrap();
         assert_eq!(out.len(), 1);
-        let mut pending = out.clone();
+        let mut pending = Messages::default();
+        pending.push(out[0].clone());
         append(&mut out, &mut pending).unwrap();
         assert_eq!((out.len(), pending.len()), (1, 0));
     }
@@ -1378,10 +1418,11 @@ pub(crate) mod tests {
         let full = vec![msg(5, &big)];
         let hash = [0x50, 0x01, 132, 1, 0, 0x80];
         let other = [0x50, 0x01, 5, 1, 0, 0x80];
-        let mut out = full.clone();
+        let mut out = Messages::default();
+        out.push(full[0].clone());
         sei(&hash, &mut out, 8 << 20, false).unwrap();
         sei(&other, &mut out, 8 << 20, true).unwrap();
-        assert_eq!(out, full);
+        assert_eq!(*out, full);
         assert_eq!(sei(&hash, &mut out, 8 << 20, true), Err(SEI));
     }
 
@@ -1394,7 +1435,7 @@ pub(crate) mod tests {
                 size: (64, 64),
                 colour: (1, 1, 1, false, 0),
             },
-            pending: Vec::new(),
+            pending: Messages::default(),
             sps: Default::default(),
             pps: [None; 64],
             hdr: [None, None],
@@ -1413,7 +1454,8 @@ pub(crate) mod tests {
             length: data.len() as u64,
         };
         let go = AtomicBool::new(false);
-        s.sample(&mut std::io::Cursor::new(data), at, 0, 8 << 20, &go)
+        let got = s.sample(&mut std::io::Cursor::new(data), at, 0, 8 << 20, &go);
+        got.map(|m| m.list)
     }
 
     #[test]
@@ -1453,6 +1495,35 @@ pub(crate) mod tests {
         let prefix = [vec![0x4E, 0x01, 132], size, vec![1; len], vec![0x80]].concat();
         assert_eq!(scan(true, &[&prefix, idr, suffix]), Err(SEI));
         assert_eq!(scan(true, &[&prefix, idr]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn many_user_data_messages_are_merged_in_time() {
+        // Different 2-byte messages up to MAX_METADATA: the most one picture holds. Linear work
+        // takes well under a second here.
+        let n = MAX_METADATA / meta(&[0; 2]);
+        let msgs: Vec<Message> = (0..n as u16).map(|i| msg(5, &i.to_be_bytes())).collect();
+        let t = std::time::Instant::now();
+        let got = State::default().update(&msgs).unwrap();
+        let t = t.elapsed();
+        assert_eq!(got.len(), n);
+        assert!(t.as_secs() < 1, "{t:?}");
+    }
+
+    #[test]
+    fn nal_units_after_many_waiting_messages_scan_in_time() {
+        // 30,000 empty messages wait for the picture (60 KB), then 20,000 NAL units of a reserved
+        // type come before it (120 KB).
+        let sei = [vec![0x4E, 0x01], [6, 0].repeat(30_000), vec![0x80]].concat();
+        let idr: &[u8] = &[0x26, 0x01, 0xA0, 0x80];
+        let mut nals: Vec<&[u8]> = vec![&[41 << 1, 1]; 20_002];
+        nals[0] = &sei;
+        nals[20_001] = idr;
+        let t = std::time::Instant::now();
+        let got = scan(false, &nals).unwrap();
+        let t = t.elapsed();
+        assert_eq!(got.len(), 30_000);
+        assert!(t.as_secs() < 1, "{t:?}");
     }
 
     #[test]

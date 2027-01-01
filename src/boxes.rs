@@ -1096,6 +1096,39 @@ pub(crate) mod build {
         bx(b"trak", &[tkhd, x.trak.concat(), edts, mdia].concat())
     }
 
+    /// A file whose one video track, of the entry `entry`, has `n` samples that are each the whole
+    /// `mdat` payload `data`: one chunk a sample, every chunk offset 24.
+    pub(crate) fn overlapping(entry: &[u8], data: &[u8], n: u32) -> Vec<u8> {
+        let size = u32::try_from(data.len()).unwrap();
+        let tables = [
+            fbx(b"stts", 0, &be(&[1, n, 20])),
+            fbx(b"stsc", 0, &be(&[1, 1, 1, 1])),
+            fbx(b"stsz", 0, &be(&[size, n])),
+            fbx(b"stco", 0, &[be(&[n]), be(&vec![24; n as usize])].concat()),
+        ];
+        [head_bytes(data), moov(&[trak(1, b"vide", entry, &tables)])].concat()
+    }
+
+    /// A file that adds the bytes read from it to `read`.
+    pub(crate) struct Counted<'a> {
+        pub(crate) file: std::io::Cursor<&'a [u8]>,
+        pub(crate) read: &'a std::cell::Cell<usize>,
+    }
+
+    impl std::io::Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.file.read(buf)?;
+            self.read.set(self.read.get() + n);
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for Counted<'_> {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+
     /// `mvex` with a `trex` of no defaults for each track id.
     pub(crate) fn mvex(ids: &[u32]) -> Vec<u8> {
         let trex: Vec<Vec<u8>> = ids

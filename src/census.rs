@@ -5,10 +5,12 @@
 //! (`Track::samples`) counts the samples it gives and adds their lengths. The two must agree. A
 //! sample that either reader skips or doubles shows as a difference; a wrong timestamp does not.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::sync::atomic::AtomicBool;
 
 use crate::boxes::{self, Children, Header};
+use crate::rate;
 use crate::{Error, Limits};
 
 /// One track's sample count and total sample bytes.
@@ -42,8 +44,8 @@ impl Census {
 /// The census of the file `src`. A difference between the readers is [`Census::pass`] false,
 /// not an error.
 ///
-/// Memory: the tallies and the `trex` defaults (a few bytes per track) and what isobmff-rs
-/// charges (its `moov` and `moof` copies and 4 KiB walk windows), all within
+/// Memory: the tallies, their index and the `trex` defaults (under 100 bytes per track) and what
+/// isobmff-rs charges (its `moov` and `moof` copies and 4 KiB walk windows), all within
 /// `limits.max_alloc`; sample tables are read in 4 KiB pieces from `src`. The cancel flag is
 /// checked at every box and every 4 KiB of a table.
 ///
@@ -92,7 +94,7 @@ fn own<R: Read + Seek>(
     cancel: &AtomicBool,
 ) -> Result<Vec<Tally>, Error> {
     let len = boxes::len(r)?;
-    let (mut tracks, mut trex) = (Vec::new(), Vec::new());
+    let (mut tracks, mut trex) = (Vec::new(), HashMap::new());
     let mut moov = false;
     let mut top = Children::file(len);
     while let Some(h) = top.next(r, cancel)? {
@@ -104,17 +106,33 @@ fn own<R: Read + Seek>(
             read_moov(r, &h, (&mut tracks, &mut trex), budget, cancel)?;
         }
     }
+    // The tally of each track id, the first of an id.
+    let mut index = HashMap::new();
+    for (i, t) in tracks.iter().enumerate() {
+        insert(&mut index, t.id, i, budget)?;
+    }
     let mut top = Children::file(len);
     while let Some(h) = top.next(r, cancel)? {
         if h.kind == *b"moof" {
-            read_moof(r, &h, &mut tracks, &trex, budget, cancel)?;
+            read_moof(r, &h, (&mut tracks, &mut index), &trex, budget, cancel)?;
         }
     }
     Ok(tracks)
 }
 
-/// The tracks of `moov` and the `trex` defaults (track id, default sample size) of its `mvex`.
-type Moov<'a> = (&'a mut Vec<Tally>, &'a mut Vec<(u32, u32)>);
+/// The tracks of `moov` and the `trex` defaults (default sample size by track id) of its `mvex`.
+type Moov<'a> = (&'a mut Vec<Tally>, &'a mut HashMap<u32, u32>);
+
+/// `v` under `id`, unless `id` has a value. Charges three entries to `budget`, for the table's
+/// spare slots and its growth.
+fn insert<V>(map: &mut HashMap<u32, V>, id: u32, v: V, budget: &mut usize) -> Result<(), Error> {
+    if !map.contains_key(&id) {
+        rate::charge::<(u32, V)>(3, budget)?;
+        map.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
+        map.insert(id, v);
+    }
+    Ok(())
+}
 
 fn read_moov<R: Read + Seek>(
     r: &mut R,
@@ -132,7 +150,8 @@ fn read_moov<R: Read + Seek>(
             let mut m = Children::of(&h);
             while let Some(x) = m.next(r, cancel)? {
                 if x.kind == *b"trex" {
-                    boxes::push(trex, boxes::trex(r, &x)?, budget)?;
+                    let (id, size) = boxes::trex(r, &x)?;
+                    insert(trex, id, size, budget)?;
                 }
             }
         }
@@ -179,8 +198,8 @@ fn read_trak<R: Read + Seek>(
 fn read_moof<R: Read + Seek>(
     r: &mut R,
     moof: &Header,
-    tracks: &mut Vec<Tally>,
-    trex: &[(u32, u32)],
+    (tracks, index): (&mut Vec<Tally>, &mut HashMap<u32, usize>),
+    trex: &HashMap<u32, u32>,
     budget: &mut usize,
     cancel: &AtomicBool,
 ) -> Result<(), Error> {
@@ -191,9 +210,9 @@ fn read_moof<R: Read + Seek>(
         }
         let tfhd = boxes::child(r, &traf, b"tfhd", cancel)?.ok_or(Error::Malformed)?;
         let (id, size) = boxes::tfhd(r, &tfhd)?;
-        let default = size.or_else(|| trex.iter().find(|t| t.0 == id).map(|t| t.1));
-        let i = match tracks.iter().position(|t| t.id == id) {
-            Some(i) => i,
+        let default = size.or_else(|| trex.get(&id).copied());
+        let i = match index.get(&id) {
+            Some(&i) => i,
             None => {
                 let t = Tally {
                     id,
@@ -201,7 +220,9 @@ fn read_moof<R: Read + Seek>(
                     bytes: 0,
                 };
                 boxes::push(tracks, t, budget)?;
-                tracks.len().saturating_sub(1)
+                let i = tracks.len().saturating_sub(1);
+                insert(index, id, i, budget)?;
+                i
             }
         };
         let mut runs = Children::of(&traf);
@@ -345,6 +366,20 @@ mod tests {
         assert_eq!(c.own, [tally(1, 3, 33), tally(2, 3, 6), tally(9, 1, 7)]);
         assert_eq!(c.walk, [tally(1, 3, 33), tally(2, 3, 6)]);
         assert!(!c.pass());
+    }
+
+    #[test]
+    fn many_trafs_of_no_track_are_counted_in_time() {
+        // 60,000 `traf` boxes (1.4 MB), each of another track id. Linear work takes well under a
+        // second here.
+        let f = movie(&[10, 11, 12], |_, _| {
+            let traf = |id| bx(b"traf", &fbx(b"tfhd", 0x2_0000, &be(&[id])));
+            bx(b"moof", &(10..60_010).flat_map(traf).collect::<Vec<u8>>())
+        });
+        let t = std::time::Instant::now();
+        let _ = run(&f, &L);
+        let t = t.elapsed();
+        assert!(t.as_secs() < 2, "{t:?}");
     }
 
     #[test]
