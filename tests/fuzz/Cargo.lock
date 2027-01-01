@@ -37,7 +37,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "dovi"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/dovi-rs?rev=3fe7e1ea96471beadb1f91366925cf329c15425a#3fe7e1ea96471beadb1f91366925cf329c15425a"
+source = "git+https://github.com/dobbo-ca/dovi-rs?rev=f4476a0f46247d85550f3e70db03723f1edb19ab#f4476a0f46247d85550f3e70db03723f1edb19ab"
 
 [[package]]
 name = "find-msvc-tools"
@@ -64,20 +64,20 @@ source = "git+https://github.com/dobbo-ca/h264-rs?rev=0e15174e76716b309ad55c4e26
 [[package]]
 name = "hevc"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/hevc-rs?rev=c148cdc2f5e2b50044946fe36dcd9cbb177e1d16#c148cdc2f5e2b50044946fe36dcd9cbb177e1d16"
+source = "git+https://github.com/dobbo-ca/hevc-rs?rev=500f1debe2841858b733282cd2236e73b0325cc7#500f1debe2841858b733282cd2236e73b0325cc7"
 dependencies = [
- "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a)",
+ "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=3234df9063cacce1d728731a526167957c205960)",
 ]
 
 [[package]]
 name = "isobmff"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a#9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a"
+source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=3234df9063cacce1d728731a526167957c205960#3234df9063cacce1d728731a526167957c205960"
 
 [[package]]
 name = "isobmff"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=2cf031163211ab7c254b9a5c5db89a2a4ba73bf5#2cf031163211ab7c254b9a5c5db89a2a4ba73bf5"
+source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a#9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a"
 
 [[package]]
 name = "jobserver"
@@ -125,7 +125,7 @@ dependencies = [
  "dovi",
  "h264",
  "hevc",
- "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=2cf031163211ab7c254b9a5c5db89a2a4ba73bf5)",
+ "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=3234df9063cacce1d728731a526167957c205960)",
  "yuvscale",
 ]
 
@@ -133,12 +133,12 @@ dependencies = [
 name = "vidgate-fuzz"
 version = "0.0.0"
 dependencies = [
- "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=2cf031163211ab7c254b9a5c5db89a2a4ba73bf5)",
+ "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=3234df9063cacce1d728731a526167957c205960)",
  "libfuzzer-sys",
  "vidgate",
- ]
+]
 
 [[package]]
 name = "yuvscale"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/yuvscale-rs?rev=2943356e592b63e25345e99e3fa1dd24482e6564#2943356e592b63e25345e99e3fa1dd24482e6564"
+source = "git+https://github.com/dobbo-ca/yuvscale-rs?rev=24e963f904a1af1dd3272decc2fc6d2260c4fc12#24e963f904a1af1dd3272decc2fc6d2260c4fc12"
