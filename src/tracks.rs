@@ -36,7 +36,8 @@ const TABLES: [&[u8; 4]; 8] = [
 ];
 /// The sample group boxes (8.9.2, 8.9.3).
 const GROUPS: [&[u8; 4]; 2] = [b"sgpd", b"sbgp"];
-/// The most `sbgp` boxes a source `stbl` may have: each one walks the copy again.
+/// The most `sbgp` boxes the `stbl` of a source track that is not video may have: each one walks
+/// the copy track again.
 const MAX_SBGP: usize = 16;
 /// The Dolby Vision sample entry types.
 const DV_ENTRIES: [&[u8; 4]; 5] = [b"dvh1", b"dvhe", b"dav1", b"dvav", b"dva1"];
@@ -204,12 +205,13 @@ struct Source<'m> {
 ///
 /// Memory: what isobmff-rs charges for the two movies, the child lists of the two video sample
 /// entries, the per-level child lists of the metadata walk and its item walk (32 bytes a box),
-/// the `unequal` and `items` paths and the isobmff-rs walk windows, all within
+/// the `unequal` and `items` paths, the index of the copy's `traf` boxes of the tracks that are
+/// not video and the isobmff-rs walk windows, all within
 /// `limits.max_alloc`; the source and copy sample walks run side by side and each gets half of
 /// what is left. Counting the copy's items allocates nothing. Two 4 KiB stack buffers compare
-/// bytes. Nothing grows with the number of samples or fragments. The cancel flag is checked at
-/// every box of the own reader, every 4 KiB of a compare, every sample and in every isobmff-rs
-/// walk.
+/// bytes. Nothing grows with the number of samples, and only the `traf` index with the number of
+/// fragments. The cancel flag is checked at every box of the own reader, every 4 KiB of a
+/// compare, every sample and in every isobmff-rs walk.
 ///
 /// A copy that breaks a rule fails a [`Check`]. With no video track in the copy, `tracks` fails
 /// and `colour`, `entry`, `aperture`, `sidx` and `dolby` do not run.
@@ -227,7 +229,8 @@ struct Source<'m> {
 /// `Unsupported(EditList)` for an edit list shape other than `[]`, `[edit]` or `[empty, edit]`;
 /// `Unsupported(Timing)` for an empty edit on a track that is not video in a movie of timescale 0;
 /// [`Error::Malformed`] for an `mvhd`, `tkhd`, `mdhd` or `stbl` `sbgp` the own reader cannot read,
-/// and `Unsupported(SampleTable)` for a `stbl` with more than 16 `sbgp` boxes;
+/// and `Unsupported(SampleTable)` for a `stbl` with more than 16 `sbgp` boxes on a track that is
+/// not video;
 /// then, in one walk of the top-level boxes, `Unsupported(SampleTable)` for a `minf` `hdlr` that is
 /// not a QuickTime data handler (`dhlr`) and [`Error::Malformed`] for one too short to say or a
 /// damaged tail; `Unsupported(AudioCodec)` for an audio `mp4a` entry of version 1 or 2 that cannot
@@ -301,19 +304,21 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     // Samples of the tracks that are not video, and their `mdhd` durations.
     let mut sm = Fails::default();
     let mut hd = Fails::default();
+    let mut left = budget;
+    let trafs = trafs(&mut cr, video.id, end, &mut left, cancel)?;
     for st in src.tracks.iter().filter(|t| t.id != video.id) {
         let Some(ct) = dst.track(st.id) else {
             continue;
         };
         let at = id(st);
-        let sum = pair(&io, (st, ct), budget, &mut sm, at)?;
+        let sum = pair(&io, (st, ct), left, &mut sm, at)?;
         if u128::from(ct.duration) != sum {
             hd.fail(4, at);
         }
         if !is_audio(st) && !edit_kept(&st.edits, &ct.edits)? {
             sm.fail(8, at);
         }
-        if !groups(&io, st, ct, end)? {
+        if !groups(&io, st, ct, &trafs)? {
             sm.fail(6, at);
         }
         if listed(&ct.other_boxes, &TABLES) {
@@ -552,7 +557,7 @@ fn source_checks<'m, S: Read + Seek, C>(
             .filter(|(k, _)| k.0 == *b"sbgp")
             .enumerate()
         {
-            if i >= MAX_SBGP {
+            if t.id != video.id && i >= MAX_SBGP {
                 return Err(SAMPLE_TABLE);
             }
             let h = whole(&mut r, *e)?;
@@ -823,21 +828,29 @@ fn pair<S: Read + Seek, C: Read + Seek>(
 /// (`samples` bit 6): for each `sbgp` of the source `stbl`, the runs of the source (padded with
 /// index 0 to the sample count) and of the copy (each `traf`'s `sbgp` of that type, padded with
 /// 0 to the `traf`'s `trun` samples), adjacent runs of one index merged, are equal; no copy
-/// `traf` has an `sgpd`, an `sbgp` of another type, or runs past its samples.
+/// `traf` has an `sgpd`, an `sbgp` of another type, or runs past its samples. `trafs` is that of
+/// [`trafs`].
 fn groups<S: Read + Seek, C: Read + Seek>(
     io: &Io<'_, S, C>,
     st: &Track,
     ct: &Track,
-    end: u64,
+    trafs: &[(u32, Header)],
 ) -> Result<bool, Error> {
     let mut sr = io.s();
     let stbl = st
         .other_boxes
         .get(..st.fragment_other_from)
         .unwrap_or_default();
-    for (_, e) in stbl.iter().filter(|(k, _)| k.0 == *b"sbgp") {
+    let from = trafs.partition_point(|&(id, _)| id < ct.id);
+    let to = trafs.partition_point(|&(id, _)| id <= ct.id);
+    let trafs = trafs.get(from..to).unwrap_or_default();
+    // At most `MAX_SBGP` of them.
+    let mut keys = [None; MAX_SBGP];
+    let boxes = stbl.iter().filter(|(k, _)| k.0 == *b"sbgp");
+    for ((_, e), key) in boxes.zip(&mut keys) {
         let h = whole(&mut sr, *e)?;
         let g = boxes::sbgp(&mut sr, &h)?;
+        *key = Some(g.key);
         let mut a = Merged::new(SrcRuns {
             r: io.s(),
             cancel: io.cancel,
@@ -850,10 +863,8 @@ fn groups<S: Read + Seek, C: Read + Seek>(
         let mut b = Merged::new(CopyRuns {
             r: io.c(),
             cancel: io.cancel,
-            id: ct.id,
             key: g.key,
-            top: Children::file(end),
-            moof: None,
+            trafs: trafs.iter(),
             at: 0,
             end: 0,
             left: 0,
@@ -871,28 +882,48 @@ fn groups<S: Read + Seek, C: Read + Seek>(
         }
     }
     let mut cr = io.c();
-    let mut top = Children::file(end);
-    while let Some(moof) = top.next(&mut cr, io.cancel)? {
-        if moof.kind != *b"moof" {
-            continue;
-        }
-        let mut trafs = Children::of(&moof);
-        while let Some(traf) = trafs.next(&mut cr, io.cancel)? {
-            if traf.kind != *b"traf" || traf_id(&mut cr, &traf, io.cancel)? != ct.id {
-                continue;
+    for (_, traf) in trafs {
+        let mut c = Children::of(traf);
+        while let Some(h) = c.next(&mut cr, io.cancel)? {
+            if h.kind == *b"sgpd" {
+                return Ok(false);
             }
-            let mut c = Children::of(&traf);
-            while let Some(h) = c.next(&mut cr, io.cancel)? {
-                if h.kind == *b"sgpd" {
-                    return Ok(false);
-                }
-                if h.kind == *b"sbgp" && !has_sbgp(&mut sr, stbl, boxes::sbgp(&mut cr, &h)?.key)? {
-                    return Ok(false);
-                }
+            if h.kind == *b"sbgp" && !keys.contains(&Some(boxes::sbgp(&mut cr, &h)?.key)) {
+                return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+/// The `traf` boxes of the copy tracks other than `video`, with their track ids, sorted by id and
+/// then file order. One walk, so that no track walks the file again; charged to `budget`.
+fn trafs<R: Read + Seek>(
+    r: &mut R,
+    video: u32,
+    end: u64,
+    budget: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<(u32, Header)>, Error> {
+    let mut out = Vec::new();
+    let mut top = Children::file(end);
+    while let Some(moof) = top.next(r, cancel)? {
+        if moof.kind != *b"moof" {
+            continue;
+        }
+        let mut c = Children::of(&moof);
+        while let Some(traf) = c.next(r, cancel)? {
+            if traf.kind != *b"traf" {
+                continue;
+            }
+            let id = traf_id(r, &traf, cancel)?;
+            if id != video {
+                boxes::push(&mut out, (id, traf), budget)?;
+            }
+        }
+    }
+    out.sort_unstable_by_key(|(id, h)| (*id, h.start));
+    Ok(out)
 }
 
 /// The box whose whole extent is `e`.
@@ -904,21 +935,6 @@ fn whole<R: Read + Seek>(r: &mut R, e: Extent) -> Result<Header, Error> {
 fn traf_id<R: Read + Seek>(r: &mut R, traf: &Header, cancel: &AtomicBool) -> Result<u32, Error> {
     let tfhd = boxes::child(r, traf, b"tfhd", cancel)?.ok_or(Error::Malformed)?;
     Ok(boxes::tfhd(r, &tfhd)?.0)
-}
-
-/// An `sbgp` of `key` is among the boxes `stbl`.
-fn has_sbgp<R: Read + Seek>(
-    r: &mut R,
-    stbl: &[(FourCc, Extent)],
-    key: ([u8; 4], Option<u32>),
-) -> Result<bool, Error> {
-    for (_, e) in stbl.iter().filter(|(k, _)| k.0 == *b"sbgp") {
-        let h = whole(r, *e)?;
-        if boxes::sbgp(r, &h)?.key == key {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// A stream of sample group runs.
@@ -990,15 +1006,13 @@ impl<S: Read + Seek> Runs for SrcRuns<'_, S> {
     }
 }
 
-/// The runs of the copy track `id`: each `traf` in file order, its `sbgp` of `key`, then index 0
+/// The runs of a copy track: each of its `trafs` in file order, its `sbgp` of `key`, then index 0
 /// up to its `trun` samples.
 struct CopyRuns<'a, C> {
     r: Shared<'a, C>,
     cancel: &'a AtomicBool,
-    id: u32,
     key: ([u8; 4], Option<u32>),
-    top: Children,
-    moof: Option<Children>,
+    trafs: std::slice::Iter<'a, (u32, Header)>,
     /// The next entry of the current `sbgp`, and the end of that box.
     at: u64,
     end: u64,
@@ -1012,38 +1026,25 @@ struct CopyRuns<'a, C> {
 impl<C: Read + Seek> CopyRuns<'_, C> {
     /// Moves to the next `traf` of the track; false after the last.
     fn next_traf(&mut self) -> Result<bool, Error> {
-        loop {
-            if let Some(m) = &mut self.moof {
-                if let Some(traf) = m.next(&mut self.r, self.cancel)? {
-                    if traf.kind != *b"traf" || traf_id(&mut self.r, &traf, self.cancel)? != self.id
-                    {
-                        continue;
-                    }
-                    let (mut n, mut found) = (0u64, false);
-                    let mut c = Children::of(&traf);
-                    while let Some(h) = c.next(&mut self.r, self.cancel)? {
-                        if h.kind == *b"trun" {
-                            let samples = boxes::trun(&mut self.r, &h, Some(0), self.cancel)?.0;
-                            n = n.saturating_add(samples);
-                        } else if h.kind == *b"sbgp" && !found {
-                            let g = boxes::sbgp(&mut self.r, &h)?;
-                            if g.key == self.key {
-                                (self.at, self.end, self.left) = (g.at, h.end, g.count);
-                                found = true;
-                            }
-                        }
-                    }
-                    self.pad = n;
-                    return Ok(true);
+        let Some((_, traf)) = self.trafs.next() else {
+            return Ok(false);
+        };
+        let (mut n, mut found) = (0u64, false);
+        let mut c = Children::of(traf);
+        while let Some(h) = c.next(&mut self.r, self.cancel)? {
+            if h.kind == *b"trun" {
+                let samples = boxes::trun(&mut self.r, &h, Some(0), self.cancel)?.0;
+                n = n.saturating_add(samples);
+            } else if h.kind == *b"sbgp" && !found {
+                let g = boxes::sbgp(&mut self.r, &h)?;
+                if g.key == self.key {
+                    (self.at, self.end, self.left) = (g.at, h.end, g.count);
+                    found = true;
                 }
-                self.moof = None;
-            }
-            match self.top.next(&mut self.r, self.cancel)? {
-                Some(h) if h.kind == *b"moof" => self.moof = Some(Children::of(&h)),
-                Some(_) => {}
-                None => return Ok(false),
             }
         }
+        self.pad = n;
+        Ok(true)
     }
 }
 
@@ -3936,6 +3937,55 @@ mod tests {
         let (src, c) = files(1500, 1500);
         let n = reads_per_byte(&src, &c);
         assert!(n < 16, "{n} bytes read per byte of the files");
+    }
+
+    #[test]
+    fn many_tracks_do_not_multiply_the_reads() {
+        // `n` audio tracks of no samples, each with `s` empty groups in the source, and `f` empty
+        // boxes in the copy.
+        let files = |n: u32, s: u32, f: usize| {
+            let group = |i: u32| sbgp_box(&i.to_be_bytes(), &[]);
+            let tracks = |stbl: Vec<Vec<u8>>| {
+                let x = Extra {
+                    stbl,
+                    ..Extra::default()
+                };
+                let mut v = vec![trak_extra(&video(&kids()), &video_extra())];
+                v.extend((0..n).map(|i| {
+                    let t = Timed {
+                        id: 2 + i,
+                        stts: Vec::new(),
+                        ..audio()
+                    };
+                    trak_extra(&t, &x)
+                }));
+                file(&v)
+            };
+            (
+                tracks((0..s).map(group).collect()),
+                [tracks(Vec::new()), bx(b"free", &[]).repeat(f)].concat(),
+            )
+        };
+        for (n, s, f) in [(50, 16, 2000), (100, 0, 10_000)] {
+            let (src, c) = files(n, s, f);
+            let n = reads_per_byte(&src, &c);
+            assert!(n < 16, "{n} bytes read per byte of the files");
+        }
+    }
+
+    #[test]
+    fn video_sample_group_boxes_are_not_limited() {
+        let video = Extra {
+            stbl: (0..17u32)
+                .map(|i| sbgp_box(&i.to_be_bytes(), &[]))
+                .collect(),
+            ..video_extra()
+        };
+        let src = file(&[
+            trak_extra(&self::video(&kids()), &video),
+            trak_extra(&audio(), &audio_extra()),
+        ]);
+        assert!(go(&src, &copy(&source())).is_ok());
     }
 
     #[test]

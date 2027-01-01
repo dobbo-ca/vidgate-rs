@@ -58,8 +58,8 @@ record's JSON as it is.
    one each of `clef`, `prof` and `enof` of 20 bytes (with nothing else): `Unsupported(ApertureBox)`.
 5. A track that is not video with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or
    `saio`, or with an `sgpd` or `sbgp` in a `traf`: `Unsupported(SampleTable)`. The copy does
-   not carry them. Also a `stbl` of any track with more than 16 `sbgp` boxes: each one walks
-   the copy again.
+   not carry them. Also a `stbl` of such a track with more than 16 `sbgp` boxes: each one walks
+   the copy track again.
 6. Dolby Vision. Only a Dolby Vision 8.4 source (HLG base layer, RPU only) is read; every other
    Dolby Vision signal is `Unsupported(DolbyVision)`:
    - a Dolby Vision entry (`dvh1`, `dvhe`, `dav1`, `dvav`, `dva1`);
@@ -381,15 +381,16 @@ AV1 4.1 a copy above level 06 is one wider than 3840 (level 11).
 What isobmff-rs charges for the two movies, the child lists of the two video sample entries, the
 child list of each level of the metadata walk (32 bytes a box, kept only for boxes that are not
 skipped, given back after the level) and of each box of the item walk, and the `unequal` and
-`items` paths, all charged to `Limits::max_alloc`. A Dolby Vision 8.4 source also charges
+`items` paths, and the index of the copy's `traf` boxes of the tracks that are not video (32
+bytes a box), all charged to `Limits::max_alloc`. A Dolby Vision 8.4 source also charges
 128 KiB for its RPU NAL unit buffer and the payload dovi-rs unescapes from it, and 1 MiB for the
 dovi-rs call that reads it, and reads its `hvcC` within what is left while its base layer is
 read. The sample walks of source and copy run side by side and each gets half of what is left.
 Counting the copy's items allocates nothing. Two 4 KiB stack buffers compare bytes. Nothing
-grows with the number of samples or fragments. A file whose samples hold more than twice its
-bytes in all (samples that share bytes) is `Malformed`, here and in every check that reads a
-movie. The cancel flag is checked at every box of the
-crate's own reader, every 4 KiB of a compare, every sample, and in every isobmff-rs walk.
+grows with the number of samples, and only the `traf` index with the number of fragments. A
+file whose samples hold more than twice its bytes in all (samples that share bytes) is
+`Malformed`, here and in every check that reads a movie. The cancel flag is checked at every box
+of the crate's own reader, every 4 KiB of a compare, every sample, and in every isobmff-rs walk.
 
 ## Choices
 
