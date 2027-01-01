@@ -181,3 +181,82 @@ fn decode_peak_386x7682() {
 fn decode_peak_1920x1080() {
     within_part(1920, 1080, 10);
 }
+
+/// A box of type `kind`.
+fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let size = (body.len() as u32 + 8).to_be_bytes();
+    [&size[..], kind, body].concat()
+}
+
+fn be(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_be_bytes()).collect()
+}
+
+/// A track of one sample entry and `n` samples of 5 bytes, each at 24.
+fn trak(id: u32, handler: &[u8; 4], entry: &[u8], n: u32) -> Vec<u8> {
+    let full = |kind, body: &[u8]| bx(kind, &[&[0; 4], body].concat());
+    let one = |v: &[u32]| if n == 0 { be(&[0]) } else { be(v) };
+    let stbl = [
+        full(b"stsd", &[&be(&[1]), entry].concat()),
+        full(b"stts", &one(&[1, n, 20])),
+        full(b"stsc", &one(&[1, 1, 1, 1])),
+        full(b"stsz", &be(&[5, n])),
+        full(b"stco", &one(&[1, 24])),
+    ];
+    let mdia = [
+        full(b"mdhd", &be(&[0, 0, 600, n * 20, 0])),
+        full(b"hdlr", &[&[0; 4], &handler[..], &[0; 13]].concat()),
+        bx(b"minf", &bx(b"stbl", &stbl.concat())),
+    ];
+    let tkhd = full(b"tkhd", &[be(&[0, 0, id, 0, 0]), vec![0; 60]].concat());
+    bx(b"trak", &[tkhd, bx(b"mdia", &mdia.concat())].concat())
+}
+
+/// `tracks::check` of a source whose QuickTime `mp4a` entry (version 1) is almost half of
+/// `max_alloc`: the source `stsd` and its rewrite stay within `max_alloc`, or the check is
+/// `LimitExceeded`.
+#[test]
+fn quicktime_stsd_peak() {
+    const MAX: usize = 8 << 20;
+    let mut mp4a = vec![0u8; 44];
+    for (at, v) in [(7, 1), (9, 1), (17, 2), (19, 16), (20, 0xFF), (21, 0xFE)] {
+        mp4a[at] = v;
+    }
+    mp4a[24..26].copy_from_slice(&44_100u16.to_be_bytes());
+    let esds = [
+        0, 0, 0, 0, 3, 22, 0, 1, 0, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0x12,
+        0x10,
+    ];
+    let free = bx(b"free", &vec![0; MAX / 2 - (64 << 10)]);
+    let v1 = bx(b"mp4a", &[mp4a, bx(b"esds", &esds), free].concat());
+    let mut hvcc = [0u8; 23];
+    (hvcc[0], hvcc[21]) = (1, 3);
+    let mut hvc1 = vec![0u8; 78];
+    (hvc1[7], hvc1[25], hvc1[27]) = (1, 64, 48);
+    let hvc1 = bx(b"hvc1", &[hvc1, bx(b"hvcC", &hvcc)].concat());
+    let mvhd = bx(b"mvhd", &[be(&[0, 0, 0, 1000, 0]), vec![0; 80]].concat());
+    let file = |audio: &[u8]| {
+        let traks = [trak(1, b"vide", &hvc1, 1), trak(2, b"soun", audio, 0)];
+        [
+            bx(b"ftyp", b"isom\0\0\0\0"),
+            bx(b"mdat", &[0, 0, 0, 1, 2]),
+            bx(b"moov", &[mvhd.clone(), traks.concat()].concat()),
+        ]
+        .concat()
+    };
+    let mut v0 = [0u8; 28];
+    v0[7] = 1;
+    let (src, copy) = (file(&v1), file(&bx(b"mp4a", &v0)));
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let base = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let (s, c) = (std::io::Cursor::new(&src), std::io::Cursor::new(&copy));
+    let r = vidgate::tracks::check(s, c, &vidgate::Limits::new(MAX), &GO);
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+    let r = r.map(|t| t.metadata.ran);
+    assert!(
+        r == Ok(true) || r == Err(vidgate::Error::LimitExceeded),
+        "{r:?}"
+    );
+    assert!(peak <= MAX, "peak {peak} B, max_alloc {MAX} B, {r:?}");
+}

@@ -82,7 +82,8 @@ The result lists the children and the first failure; a file without a video samp
 ## Limits
 
 Both checks take `&Limits` and a cancel flag. The own reader's vectors (24 bytes per tally or
-child, 8 per `trex`) are charged to `max_alloc` as they grow; what is left is the `max_alloc` of
+child) and maps by track id (the tallies' index and the `trex` defaults) are charged to
+`max_alloc` as they grow; what is left is the `max_alloc` of
 the isobmff-rs calls, whose other limits are its defaults. The cancel flag is checked at every box
 and every 4 KiB of a table. isobmff-rs errors map to `LimitExceeded` (its `max_alloc` and the
 allocator), `Cancelled`, `Io`, or `Container` with its error class.

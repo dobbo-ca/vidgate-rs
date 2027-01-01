@@ -253,7 +253,7 @@ pub fn check<S: Read + Seek, C: Read + Seek>(
     let (_, _, class) = timing::pass1(video, &mut source, &mut order, edit, budget, cancel)?;
     let target = if opt_in { None } else { rate::target(class) };
     let keep = Keep::new(i128::from(video.timescale), target, opt_in);
-    rate::charge::<(u64, Vec<sei::Message>)>(sei::HELD, &mut budget)?;
+    rate::charge::<(u64, sei::Messages)>(sei::HELD, &mut budget)?;
     // A Dolby Vision 8.4 source: its RPUs are read with the SEI messages of its samples.
     let dv = video.entries.first().and_then(dovi_carry::nal_size);
     let carry = match dv {
@@ -1534,8 +1534,8 @@ fn btrt_bits(b: Option<Btrt>, rates: (u64, u64, u128), ts: u32, duration: u64) -
 pub(crate) mod tests {
     use super::*;
     use crate::boxes::build::{
-        Bits, SPS, Sps, Timed, Vui, bx, entry as visual, escape, head_bytes, hvcc, hvcc_sps, moov,
-        mp4a_with, nclc, nclx, trak_timed,
+        Bits, Counted, SPS, Sps, Timed, Vui, bx, entry as visual, escape, head_bytes, hvcc,
+        hvcc_sps, moov, mp4a_with, nclc, nclx, overlapping, trak_timed,
     };
     use crate::dovi_carry::Rpu;
     use crate::dovi_carry::tests::{copy_obu, dm_rpu, nal_of, padded_obu};
@@ -3231,6 +3231,26 @@ pub(crate) mod tests {
             let (s, c) = (Cursor::new(src.as_slice()), Cursor::new(c.as_slice()));
             assert_eq!(check(s, c, &P24, &L, &stop), Err(Error::Cancelled));
         }
+    }
+
+    #[test]
+    fn overlapping_samples_do_not_multiply_the_reads() {
+        // `n` samples that are all the same 1000 filler NAL units and a slice: 11 KB for 1000.
+        let data = [au(&[&[41 << 1, 1]]).repeat(1000), au(&[&SLICE[..]])].concat();
+        let reads_per_byte = |n| {
+            let f = overlapping(&visual(b"hvc1", &[hvcc_with(&[])]), &data, n);
+            let read = std::cell::Cell::new(0);
+            let counted = || Counted {
+                file: Cursor::new(&f),
+                read: &read,
+            };
+            let r = check(counted(), counted(), &P24, &L, &GO);
+            (r.map(|_| ()), read.get() / f.len())
+        };
+        let (r, n) = reads_per_byte(1);
+        assert!(r.is_ok() && n < 16, "{r:?} {n}");
+        let (_, n) = reads_per_byte(1000);
+        assert!(n < 16, "{n} bytes read per byte of the file");
     }
 
     // The metadata OBUs against the source's SEI messages.
