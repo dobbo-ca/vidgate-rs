@@ -146,7 +146,7 @@ record's JSON as it is.
        Anything else (96 kHz included) is refused.
 
     The entry the copy holds for a version 1 or 2 entry is: size and `mp4a`; 6 zero bytes; the
-    source's `data_reference_index`; 8 zero bytes; the channel count (u16); sample size 16; 4 zero
+    `data_reference_index` 1; 8 zero bytes; the channel count (u16); sample size 16; 4 zero
     bytes; the rate shifted left by 16 (u32); then the source's children in order, each byte for
     byte, with `wave` replaced by the `esds` it holds. `av1::check` runs the rule just before
     the `chan` rule, so that rule sees only entries this one accepts.
@@ -311,8 +311,10 @@ other box the walk does not list is compared too, so one in one file only is une
 The `stsd` of a track that is not video is compared byte for byte when every source entry is an
 `mp4a` of version 0 or another entry. When the source `stsd` holds an `mp4a` entry of version 1 or
 2, the copy's `stsd` must be version 0, flags 0, one entry, and that entry the rewrite of the
-source entry (source check 10); a source `stsd` with more than one entry then never matches. A
-mismatch is the unequal path `.../stsd#0`, as for any other box.
+source entry (source check 10); a source `stsd` with more than one entry then never matches. In
+both cases the `data_reference_index` of each entry in the copy must be 1, whatever the source
+has, because the copy's `dref` has one entry. A mismatch is the unequal path `.../stsd#0`, as for
+any other box.
 
 For a `meta` or `tmcd` track the same walk compares, byte for byte, the `hdlr`, the sample
 entry, the media header (`gmhd` with every child, `nmhd` or `sthd`) and the `tref`; the `tref` of
@@ -485,7 +487,9 @@ bytes built in memory (RPUs written by dovi-rs from values built there):
   passes; the copy with one byte of its entry changed, the copy that keeps the version 1 entry
   and a copy `stsd` of version 1 each give one unequal `stsd#0`; `quicktime_stsd` of an entry of
   version 0 is `None`, of version 1 the `stsd` of its rewrite, and of two entries or a refused
-  entry never matches; a refused source gives `Unsupported(AudioCodec)` before the copy is read,
+  entry never matches; for a source entry with `data_reference_index` 2, of version 0 and 1, the
+  copy with 1 passes and the copy with 2 does not; a refused source gives
+  `Unsupported(AudioCodec)` before the copy is read,
   in `tracks::check` and in `av1::check`. In `src/record.rs`: the codecs string of a version 1
   source with the `esds` in `wave`. In `tests/copies.rs`: `quicktime_aac_copies`
   (`docs/testing.md`, Copies).
