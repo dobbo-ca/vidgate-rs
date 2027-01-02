@@ -1858,22 +1858,28 @@ impl<S: Read + Seek, C: Read + Seek> Meta<'_, S, C> {
     }
 
     /// Whether the `stsd` `m` of the copy is the one the source's `n` gives: byte for byte,
-    /// unless a source entry is an `mp4a` of version 1 or 2 ([`quicktime_stsd`]). The bytes read
-    /// are charged to the budget.
+    /// unless a source entry is an `mp4a` of version 1 or 2 ([`quicktime_stsd`]) or has a
+    /// `data_reference_index` other than 1 ([`first_reference`]). The bytes read are charged to
+    /// the budget.
     fn stsd_same(&mut self, n: &Node, m: &Node) -> Result<bool, Error> {
         let mut src = Vec::new();
         // At most a third of the budget: the rewrite and the expected box (neither longer than
         // the source) are held beside it, and the copy must fit in what is left, or the result
         // is `LimitExceeded`.
         read_into(&mut self.src, n.whole(), &mut src, self.budget / 3)?;
-        let Some(want) = quicktime_stsd(&src) else {
-            return same_box(
-                &mut self.src,
-                n.whole(),
-                &mut self.copy,
-                m.whole(),
-                self.cancel,
-            );
+        let changed = first_reference(&mut src);
+        let want = match quicktime_stsd(&src) {
+            Some(want) => want,
+            None if changed => std::mem::take(&mut src),
+            None => {
+                return same_box(
+                    &mut self.src,
+                    n.whole(),
+                    &mut self.copy,
+                    m.whole(),
+                    self.cancel,
+                );
+            }
         };
         let left = self
             .budget
@@ -2077,6 +2083,24 @@ fn balance<R: Read + Seek>(r: &mut R, n: &Node) -> Result<Option<[u8; 2]>, Error
     }
     // After the version and the flags.
     boxes::bytes(r, n.body.saturating_add(4), n.end).map(Some)
+}
+
+/// Sets the `data_reference_index` of every entry of the `stsd` `s` (the whole box) to 1, as the
+/// copy has it: its `dref` has one entry. Whether one had another value.
+fn first_reference(s: &mut [u8]) -> bool {
+    let mut changed = false;
+    let mut rest = s.get_mut(16..).unwrap_or_default();
+    while let Some(len) = chan::split(rest).map(|(_, entry, _)| entry.len()) {
+        let Some((entry, after)) = rest.split_at_mut_checked(len) else {
+            break;
+        };
+        if let Some(index) = entry.get_mut(14..16) {
+            changed |= *index != [0, 1];
+            index.copy_from_slice(&[0, 1]);
+        }
+        rest = after;
+    }
+    changed
 }
 
 /// The `stsd` the copy holds for the source `stsd` `s` (the whole box) when one of its entries is
@@ -2646,6 +2670,28 @@ mod tests {
             go(&bad, &good),
             Err(Error::Unsupported(Feature::AudioCodec))
         );
+    }
+
+    /// The copy's `dref` has one entry, so the copy's sample entry has `data_reference_index` 1
+    /// whatever the source has.
+    #[test]
+    fn source_data_reference_index() {
+        let (v1, v0) = quicktime_entries();
+        let with = |entry: &[u8], index: u8| {
+            let mut entry = entry.to_vec();
+            entry[15] = index;
+            let a = Timed { entry, ..audio() };
+            src_of(&video(&kids()), &video_extra(), &a, &audio_extra())
+        };
+        let good = copy(&with(&v0, 2));
+        let mut kept = good.clone();
+        let p = find(&kept, b"mp4a", 0) + 11;
+        assert_eq!(std::mem::replace(&mut kept[p], 2), 1);
+        for entry in [&v0, &v1] {
+            let unequal = |c: &[u8]| go(&with(entry, 2), c).unwrap().unequal.len();
+            assert_eq!(unequal(&good), 0);
+            assert_eq!(unequal(&kept), 1);
+        }
     }
 
     /// An `apac` audio track (its entry made up here: the gate reads nothing in it) is compared

@@ -5,9 +5,9 @@ version = 4
 [[package]]
 name = "av1"
 version = "0.4.0"
-source = "git+https://github.com/dobbo-ca/av1-rs?rev=1cf9514ba3ce610aa562af66b63667f857f64d6c#1cf9514ba3ce610aa562af66b63667f857f64d6c"
+source = "git+https://github.com/dobbo-ca/av1-rs?rev=7f2764c4f52f92f79be78da1b7d40e83ae83a0f4#7f2764c4f52f92f79be78da1b7d40e83ae83a0f4"
 dependencies = [
- "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a)",
+ "isobmff",
 ]
 
 [[package]]
@@ -18,25 +18,20 @@ source = "git+https://github.com/dobbo-ca/dovi-rs?rev=f4476a0f46247d85550f3e70db
 [[package]]
 name = "h264"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/h264-rs?rev=0e15174e76716b309ad55c4e26b782d9f27510a5#0e15174e76716b309ad55c4e26b782d9f27510a5"
+source = "git+https://github.com/dobbo-ca/h264-rs?rev=7fcc8ab20ebb7a48807be149fd5a10f37c6164c8#7fcc8ab20ebb7a48807be149fd5a10f37c6164c8"
 
 [[package]]
 name = "hevc"
 version = "0.1.0"
 source = "git+https://github.com/dobbo-ca/hevc-rs?rev=500f1debe2841858b733282cd2236e73b0325cc7#500f1debe2841858b733282cd2236e73b0325cc7"
 dependencies = [
- "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=3234df9063cacce1d728731a526167957c205960)",
+ "isobmff",
 ]
 
 [[package]]
 name = "isobmff"
 version = "0.1.0"
 source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=3234df9063cacce1d728731a526167957c205960#3234df9063cacce1d728731a526167957c205960"
-
-[[package]]
-name = "isobmff"
-version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a#9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a"
 
 [[package]]
 name = "vidgate"
@@ -46,7 +41,7 @@ dependencies = [
  "dovi",
  "h264",
  "hevc",
- "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=3234df9063cacce1d728731a526167957c205960)",
+ "isobmff",
  "yuvscale",
 ]
 

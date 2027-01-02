@@ -136,9 +136,11 @@ fn copy(w: u32, h: u32, depth: u8) -> Vec<Vec<u8>> {
             force_key: false,
             metadata: &[],
         };
-        units.push(e.encode(&frame, &limits, &GO).unwrap().sample().to_vec());
+        units.extend(e.encode(&frame, &limits, &GO).unwrap());
     }
-    units
+    units.extend(e.flush(&limits, &GO).unwrap());
+    assert_eq!(units.len(), usize::from(FRAMES));
+    units.iter().map(|u| u.sample().to_vec()).collect()
 }
 
 /// Decodes a `w` x `h` copy as the reference path does and checks that the peak heap of the

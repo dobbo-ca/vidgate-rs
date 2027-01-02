@@ -331,7 +331,7 @@ fn sps(nal: &[u8], first: &First, cap: usize) -> Result<(), Error> {
 /// holds it: another depth, `ChromaOrDepth`; another cropped size, `Size`; no VUI, or other
 /// colour fields, `Colour`; a sample aspect ratio that `pasp` does not keep, `SampleEntryBox`.
 /// h264-rs refuses another profile or chroma format. `frame_mbs_only_flag` 0 is interlace,
-/// `Codec`, even when every picture is a frame: h264-rs decodes such frames. `cap`: the bytes it
+/// `Codec`, even when every picture is a frame: h264-rs decodes such streams. `cap`: the bytes it
 /// may use.
 fn avc_sps(nal: &[u8], first: &First, pasp: Pasp, cap: usize) -> Result<(), Error> {
     let len = u16::try_from(nal.len()).map_err(|_| Error::Malformed)?;

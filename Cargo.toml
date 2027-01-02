@@ -9,17 +9,17 @@ publish = false
 
 [dependencies]
 isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "3234df9063cacce1d728731a526167957c205960" }
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "1cf9514ba3ce610aa562af66b63667f857f64d6c" }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "7f2764c4f52f92f79be78da1b7d40e83ae83a0f4" }
 hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "500f1debe2841858b733282cd2236e73b0325cc7" }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "24e963f904a1af1dd3272decc2fc6d2260c4fc12", default-features = false }
 # H.264 (`avc1`) sources.
-h264 = { git = "https://github.com/dobbo-ca/h264-rs", rev = "0e15174e76716b309ad55c4e26b782d9f27510a5" }
+h264 = { git = "https://github.com/dobbo-ca/h264-rs", rev = "7fcc8ab20ebb7a48807be149fd5a10f37c6164c8" }
 # Only src/dovi_carry.rs names it (a CI step checks).
 dovi = { git = "https://github.com/dobbo-ca/dovi-rs", rev = "f4476a0f46247d85550f3e70db03723f1edb19ab" }
 
 # The tests build inter copies with av1-rs's video encoder.
 [dev-dependencies]
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "1cf9514ba3ce610aa562af66b63667f857f64d6c", features = ["unstable-video"] }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "7f2764c4f52f92f79be78da1b7d40e83ae83a0f4", features = ["unstable-video"] }
 
 [features]
 # The fixture tests (tests/census.rs, tests/entry.rs, tests/copies.rs and the `fixture_` unit tests)
