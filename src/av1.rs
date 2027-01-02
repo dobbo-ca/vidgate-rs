@@ -2291,12 +2291,21 @@ pub(crate) mod tests {
         let grown = avc_source(&sps, &[], &[&avc_sps(0, 4, None), idr]);
         assert_eq!(run(grown), err(Feature::Size));
         // frame_mbs_only_flag 0 is interlace, with MBAFF or without, in the record or in a
-        // sample, though every picture here is a frame.
+        // sample, though every picture here is a frame. The reference path refuses it too:
+        // h264-rs decodes field pairs and MBAFF frames.
+        let reference = |src: &[u8]| {
+            let src = Cursor::new(src);
+            crate::reference::source(src, None, &P24, &L, 0, &GO, |_, _| Ok(())).map(|_| ())
+        };
+        // The bare slice header does not decode, so `Codec` below comes before the decoder.
+        assert_eq!(reference(&plain(&[])), Err(Error::Malformed));
         for mbaff in [false, true] {
             let fields = avc_sps(0, 3, Some(mbaff));
             let record = avc_source(&fields, &[], &[idr]);
+            assert_eq!(reference(&record), err(Feature::Codec), "{mbaff}");
             assert_eq!(run(record), err(Feature::Codec), "{mbaff}");
             let sample = avc_source(&sps, &[], &[&fields, idr]);
+            assert_eq!(reference(&sample), err(Feature::Codec), "{mbaff}");
             assert_eq!(run(sample), err(Feature::Codec), "{mbaff}");
         }
         // SEI: pic_timing (1) and type 132 are not given to the copy; frame packing (45), a
@@ -3460,10 +3469,14 @@ pub(crate) mod tests {
                 force_key: false,
                 metadata: m,
             };
-            let u = e.encode(&frame, &limits, &GO).unwrap();
-            units.push((u.key, u.sample().to_vec()));
+            units.extend(e.encode(&frame, &limits, &GO).unwrap());
         }
-        (units, [&e.av1c()[..], e.sequence_header()].concat())
+        units.extend(e.flush(&limits, &GO).unwrap());
+        let units = units.iter().map(|u| (u.key, u.sample().to_vec()));
+        (
+            units.collect(),
+            [&e.av1c()[..], e.sequence_header()].concat(),
+        )
     }
 
     /// A copy of the units of [`video`] for `src`: key units sync, the others inter.

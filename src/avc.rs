@@ -159,7 +159,7 @@ mod tests {
             (E::Unsupported("profile_idc"), chroma),
             (E::Unsupported("chroma_format_idc"), chroma),
             (E::Unsupported("bit depth"), chroma),
-            (E::Unsupported("interlace"), code(Feature::Codec)),
+            (E::Unsupported("FMO"), code(Feature::Codec)),
             (
                 E::Unsupported("first picture is not IDR"),
                 code(Feature::Codec),

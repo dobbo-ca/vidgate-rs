@@ -678,7 +678,7 @@ fn h264_refusals() {
         refused(Feature::ChromaOrDepth)
     );
     // An interlaced `fiel`, if the muxer wrote one, is made progressive, so the refusal is the
-    // decoder's and not the sample-entry walk's.
+    // SPS rule's and not the sample-entry walk's.
     let mut f = source("h264_i.mov");
     if let Some(at) = f.windows(4).rposition(|w| w == b"fiel") {
         f[at + 4..at + 6].copy_from_slice(&[1, 0]);
